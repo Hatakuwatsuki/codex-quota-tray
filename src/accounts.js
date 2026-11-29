@@ -46,19 +46,26 @@ function assertPath(p) {
 }
 // Node's lstat identifies symlinks/junctions, but not every Windows reparse tag.
 // Ask Windows for attributes as well; an unavailable check fails closed.
-function rejectWindowsReparse(paths) {
+function rejectWindowsReparse(paths, checked) {
   if (process.platform !== 'win32') return;
   const all = new Set();
   for (const p of paths) {
     let current = path.resolve(p);
-    for (;;) { all.add(current); const parent = path.dirname(current); if (parent === current) break; current = parent; }
+    for (;;) {
+      if (!checked || !checked.has(current)) all.add(current);
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
   }
+  if (all.size === 0) return;
   const input = JSON.stringify(Array.from(all));
   const helper = process.env.QUOTA_PATH_CHECKER;
   if (helper) {
     const result = childProcess.spawnSync(helper, ['--check-account-paths'],
       {input, encoding:'utf8', windowsHide:true, timeout:10000, maxBuffer:4096});
     if (result.error || result.status !== 0) fail('unsafe_path');
+    if (checked) for (const item of all) checked.add(item);
     return;
   }
   const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT;
@@ -67,6 +74,7 @@ function rejectWindowsReparse(paths) {
   const script = '$ErrorActionPreference="Stop"; [Console]::InputEncoding=[Text.Encoding]::UTF8; try { $paths=ConvertFrom-Json ([Console]::In.ReadToEnd()); foreach($p in $paths) { if(Test-Path -LiteralPath $p) { $a=(Get-Item -Force -LiteralPath $p).Attributes; if(($a -band [IO.FileAttributes]::ReparsePoint) -ne 0) {exit 3} } }; exit 0 } catch { exit 4 }';
   const result = childProcess.spawnSync(powershell,['-NoLogo','-NoProfile','-NonInteractive','-Command',script],{input,encoding:'utf8',windowsHide:true,timeout:10000,maxBuffer:4096});
   if (result.error || result.status !== 0) fail('unsafe_path');
+  if (checked) for (const item of all) checked.add(item);
 }
 function ensureDirectory(p) { assertPath(p); fs.mkdirSync(p, {recursive:true}); assertPath(p); if (!fs.statSync(p).isDirectory()) fail('unsafe_path'); }
 function ensureConfig(home) {
@@ -326,7 +334,12 @@ async function run(command,slot,options = {}) {
     const base = options.root || (process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA,'CodexQuotaTray','accounts'));
     if (!base) fail('missing_environment');
     const root = path.resolve(base);
-    rejectWindowsReparse([root,...SLOTS.map(s => path.join(root,'home-'+s)),path.join(root,'accounts.json'),path.join(root,'.lock')]);
+    const checkedReparse = new Set();
+    const initialPaths = [root,...SLOTS.map(s => path.join(root,'home-'+s)),path.join(root,'accounts.json'),path.join(root,'.lock')];
+    if (SLOTS.includes(slot)) {
+      initialPaths.push(path.join(root,'home-'+slot,'config.toml'),path.join(root,'home-'+slot,'auth.json'));
+    }
+    rejectWindowsReparse(initialPaths, checkedReparse);
     ensureDirectory(root);
     // For safety all state and all credentials operations are globally serialized.
     try { lock = acquire(root,command,slot); }
@@ -370,13 +383,13 @@ async function run(command,slot,options = {}) {
     const newHome = command === 'login' && entry && entry.connected ? 'home-' + slot + '-' + crypto.randomBytes(16).toString('hex') : null;
     const home = useCurrent ? (['discover','bind-current'].includes(command) ? currentLocation(options) : assertPath(selected.currentHome)) : path.join(root,newHome || (selected && selected.home) || 'home-'+slot);
     if (useCurrent) {
-      rejectWindowsReparse([home]);
+      rejectWindowsReparse([home], checkedReparse);
       if (!fs.existsSync(home) || !fs.statSync(home).isDirectory()) fail('auth_failed');
     } else {
       const others = SLOTS.filter(s => s !== slot).map(s => path.join(root,'home-'+s));
       ensureDirectory(home);
       for (const other of others) assertPath(other);
-      rejectWindowsReparse([home,...others,path.join(home,'config.toml'),path.join(home,'auth.json'),path.join(root,'accounts.json'),lock.dir]);
+      rejectWindowsReparse([home,...others,path.join(home,'config.toml'),path.join(home,'auth.json'),path.join(root,'accounts.json'),lock.dir], checkedReparse);
       const realHome = fs.realpathSync(home).toLowerCase();
       for (const other of others) if (fs.existsSync(other) && realHome === fs.realpathSync(other).toLowerCase()) fail('unsafe_path');
       ensureConfig(home);

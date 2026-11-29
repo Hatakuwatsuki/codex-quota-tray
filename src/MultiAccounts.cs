@@ -31,14 +31,15 @@ namespace QuotaTrayApp
     {
         internal string Slot, Label, Body, Sound, EmailMask;
         internal bool Compact, PlainTitle;
+        internal int? DailyPaceRemaining;
     }
     internal sealed class AccountToastQueue
     {
         private readonly Queue<AccountToastEntry> entries = new Queue<AccountToastEntry>();
         internal void Enqueue(string label, string body, string sound) { Enqueue(null, label, body, sound); }
-        internal void Enqueue(string slot, string label, string body, string sound, string emailMask = null, bool compact = false, bool plainTitle = false)
+        internal void Enqueue(string slot, string label, string body, string sound, string emailMask = null, bool compact = false, bool plainTitle = false, int? dailyPaceRemaining = null)
         {
-            entries.Enqueue(new AccountToastEntry { Slot = slot, Label = label, Body = body, Sound = sound, EmailMask = emailMask, Compact = compact, PlainTitle = plainTitle });
+            entries.Enqueue(new AccountToastEntry { Slot = slot, Label = label, Body = body, Sound = sound, EmailMask = emailMask, Compact = compact, PlainTitle = plainTitle, DailyPaceRemaining = dailyPaceRemaining });
         }
         internal void Remove(string slot)
         {
@@ -126,6 +127,7 @@ namespace QuotaTrayApp
         private string groupError;
         private readonly DailyPaceTracker dailyPace;
         private readonly ResetCreditTracker resetCreditsTracker;
+        private readonly PollCadencePolicy pollCadence = new PollCadencePolicy();
         internal bool Managed { get; private set; }
         internal bool HasOpenWindows { get { return overviewForm != null && !overviewForm.IsDisposed; } }
 
@@ -200,6 +202,7 @@ namespace QuotaTrayApp
                 }
                 else if (canQuery && (single != null || all))
                 {
+                    DateTime pollStart = DateTime.UtcNow;
                     bool manualRefresh = single != null || manualAll;
                     List<ConnectedSlot> snapshot = new List<ConnectedSlot>();
                     var detailFlags = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -215,14 +218,42 @@ namespace QuotaTrayApp
                         }
                     }
                     snapshot.Sort(delegate(ConnectedSlot a, ConnectedSlot b) { return string.CompareOrdinal(a.slot, b.slot); });
+                    var samples = new List<PollSample>();
+                    bool hadError = false;
                     foreach (ConnectedSlot account in snapshot)
                     {
                         if (stopped) break;
                         bool includeDetails = detailFlags.ContainsKey(account.slot) && detailFlags[account.slot];
                         ConnectionReply reply = Execute("query", account.slot, includeDetails);
                         lock (gate) results.Enqueue(new WorkResult { command = "query", slot = account.slot, expected = account.identity, reply = reply, generation = gen, creditDetailsRequested = includeDetails });
+                        bool ok = reply != null && reply.ok && (reply.primary != null || reply.secondary != null);
+                        if (ok)
+                        {
+                            double shortUsed = -1, longUsed = -1;
+                            if (reply.primary != null)
+                            {
+                                if (QuotaWindow.IsLong(reply.primary.windowMins)) longUsed = reply.primary.used;
+                                else shortUsed = reply.primary.used;
+                            }
+                            if (reply.secondary != null)
+                            {
+                                if (QuotaWindow.IsLong(reply.secondary.windowMins)) longUsed = reply.secondary.used;
+                                else shortUsed = reply.secondary.used;
+                            }
+                            samples.Add(new PollSample { Slot = account.slot, ShortUsed = shortUsed, LongUsed = longUsed, Ok = true });
+                        }
+                        else if (reply == null || reply.code != "cancelled")
+                        {
+                            hadError = true;
+                        }
                     }
-                    next = DateTime.UtcNow.AddSeconds(30);
+                    if (snapshot.Count == 0)
+                        next = DateTime.UtcNow.AddSeconds(PollCadencePolicy.IdleSeconds);
+                    else
+                    {
+                        int interval = pollCadence.RecordPoll(samples, hadError, DateTime.UtcNow);
+                        next = PollCadencePolicy.NextPollUtc(pollStart, DateTime.UtcNow, interval);
+                    }
                 }
                 else wake.WaitOne(500);
             }
@@ -446,6 +477,16 @@ namespace QuotaTrayApp
             else if (previous != null && previous != desktopSource)
                 host.SyncMultiDesktop(null);
         }
+        private DailyPaceProgress DailyPaceFor(State s)
+        {
+            WindowInfo longWin = LongQuotaWindow(s == null ? null : s.reply);
+            return longWin == null ? null : dailyPace.Progress(s.account.slot, longWin, DateTimeOffset.UtcNow);
+        }
+        private int? DailyPaceRemainingFor(State s)
+        {
+            DailyPaceProgress pace = DailyPaceFor(s);
+            return pace != null && pace.Available ? (int?)pace.RemainingPercent : null;
+        }
         private static WindowInfo LongQuotaWindow(ConnectionReply reply)
         {
             if (reply == null) return null;
@@ -489,8 +530,8 @@ namespace QuotaTrayApp
             string window = longWindow ? L.F("{0} 天", days) : L.T("5 小时");
             if (n.Recovered && NotifyRules.CanShowRecovery(s.account.plan, days))
                 host.ShowMultiToast(s.account.slot, LabelFor(s), NotifyRules.RecoveryBody(days), TrayContext.RecoverySound, AccountMask(s), true);
-            if (n.Exhausted) host.ShowMultiToast(s.account.slot, LabelFor(s), L.F("{0}额度已耗尽", window), longWindow ? "notify-7d-empty.wav" : "notify-5h-empty.wav", AccountMask(s));
-            else if (t > 0) host.ShowMultiToast(s.account.slot, LabelFor(s), L.F("{0}剩余 {1}%", window, Math.Max(0, 100 - (int)Math.Round(w.used))) + "\n" + TrayContext.MultiTooltipCountdown(w.resetsAt), "notify.wav", AccountMask(s));
+            if (n.Exhausted) host.ShowMultiToast(s.account.slot, LabelFor(s), L.F("{0}额度已耗尽", window), longWindow ? "notify-7d-empty.wav" : "notify-5h-empty.wav", AccountMask(s), false, DailyPaceRemainingFor(s));
+            else if (t > 0) host.ShowMultiToast(s.account.slot, LabelFor(s), L.F("{0}剩余 {1}%", window, Math.Max(0, 100 - (int)Math.Round(w.used))) + "\n" + TrayContext.MultiTooltipCountdown(w.resetsAt), "notify.wav", AccountMask(s), false, DailyPaceRemainingFor(s));
         }
         private void ApplyPreferences()
         {
@@ -508,7 +549,7 @@ namespace QuotaTrayApp
                     icon.MouseDown += delegate { selected = captured.account.slot; host.HideQuotaTip(); host.PrepareMultiMenu(selected, LabelFor(captured)); };
                     icon.MouseMove += delegate
                     {
-                        if (captured.icon.CustomHoverEnabled && !host.ShowQuotaTip(captured.icon, LabelFor(captured), captured.reply, captured.error, captured.lastSuccess))
+                        if (captured.icon.CustomHoverEnabled && !host.ShowQuotaTip(captured.icon, LabelFor(captured), captured.reply, captured.error, captured.lastSuccess, DailyPaceRemainingFor(captured)))
                             captured.icon.DisableCustomHover();
                     };
                     icon.DoubleClick += delegate { selected = captured.account.slot; RefreshSelected(); };
@@ -553,7 +594,7 @@ namespace QuotaTrayApp
                 s.account.emailMask ?? (s.account.identity == null ? null : s.account.identity.emailMask), s.reply, s.error, s.lastSuccess);
             // Keep NIF_TIP absent while custom hover owns the icon; store fallback text internally.
             s.icon.SetFallbackTip(tooltip);
-            if (s.icon.CustomHoverEnabled && !host.RefreshQuotaTip(s.icon, LabelFor(s), s.reply, s.error, s.lastSuccess))
+            if (s.icon.CustomHoverEnabled && !host.RefreshQuotaTip(s.icon, LabelFor(s), s.reply, s.error, s.lastSuccess, DailyPaceRemainingFor(s)))
                 s.icon.DisableCustomHover();
         }
 
@@ -685,7 +726,7 @@ namespace QuotaTrayApp
                 int line = full.IndexOf('\n');
                 string plan=PlanTitle(s.account.plan ?? (s.account.identity == null ? null : s.account.identity.plan));
                 string email=AccountMask(s);
-                rows.Add(new SettingsAccount { Primary = s.reply == null ? null : s.reply.primary, Secondary = s.reply == null ? null : s.reply.secondary, ResetCredits = s.reply == null ? s.cachedResetCredits : (s.reply.resetCredits ?? s.cachedResetCredits), Failed = s.error != null && s.error != "not_checked", Slot = slot, DisplayNumber = SlotNumber(slot), Plan = plan, EmailMask = email, Label = LabelFor(s), Quota = line < 0 ? L.T("正在读取额度…") : full.Substring(line + 1), Visible = prefs != null && Array.IndexOf(prefs.traySlots, slot) >= 0, NotifyLevel = settings.LevelFor(slot), DailyPace = settings.DailyPaceFor(slot), ResetCredit = settings.ResetCreditFor(slot) });
+                rows.Add(new SettingsAccount { Primary = s.reply == null ? null : s.reply.primary, Secondary = s.reply == null ? null : s.reply.secondary, ResetCredits = s.reply == null ? s.cachedResetCredits : (s.reply.resetCredits ?? s.cachedResetCredits), DailyPaceProgress = DailyPaceFor(s), Failed = s.error != null && s.error != "not_checked", Slot = slot, DisplayNumber = SlotNumber(slot), Plan = plan, EmailMask = email, Label = LabelFor(s), Quota = line < 0 ? L.T("正在读取额度…") : full.Substring(line + 1), Visible = prefs != null && Array.IndexOf(prefs.traySlots, slot) >= 0, NotifyLevel = settings.LevelFor(slot), DailyPace = settings.DailyPaceFor(slot), ResetCredit = settings.ResetCreditFor(slot) });
             }
             return rows;
         }

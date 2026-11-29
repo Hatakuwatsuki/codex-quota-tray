@@ -26,7 +26,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
-[assembly: AssemblyVersion("1.9.65.0")]
+[assembly: AssemblyVersion("1.9.66.0")]
 
 namespace QuotaTrayApp
 {
@@ -121,10 +121,13 @@ namespace QuotaTrayApp
                 Application.SetCompatibleTextRenderingDefault(false);
                 UiTheme.RefreshSystem();
                 L.AutoDetect();
+                int? pace = 68;
+                int parsedPace;
+                if (args.Length >= 2 && int.TryParse(args[1], out parsedPace)) pace = parsedPace < 0 ? (int?)null : parsedPace;
                 UiQuotaTip.ShowPreview("账号 1  |  Plus", new QuotaTipLine[] {
                     new QuotaTipLine { Label = L.T("5 小时"), Remaining = 91, Detail = L.T("1 小时 45 分后恢复"), Superseded = true },
                     new QuotaTipLine { Label = L.F("{0} 天", 7), Remaining = 0, Detail = L.T("18 小时 5 分后恢复") }
-                }, 6000);
+                }, 6000, pace);
                 return;
             }
             if (args != null && args.Length >= 2)
@@ -733,6 +736,9 @@ namespace QuotaTrayApp
             En["{0}额度已恢复"] = "{0} quota restored";
             En["今日推荐用量已到"] = "Daily pace reached";
             En["已达今日推荐用量"] = "Daily pace reached";
+            En["今日推荐用量"] = "Today's pace";
+            En["仅参考"] = "Guide";
+            En["按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"] = "Suggested daily share based on your 7-day quota and days until reset. Advisory only, not a hard limit.";
 
             Ja["{0}额度还剩 {1}%｜{2}"] = "{0}の残量: {1}%・{2}";
             Ja["{0}额度只剩 {1}%｜{2}"] = "{0}の残量: 残りわずか{1}%・{2}";
@@ -740,6 +746,9 @@ namespace QuotaTrayApp
             Ja["{0}额度已恢复"] = "{0}の残量が回復しました";
             Ja["今日推荐用量已到"] = "本日の推奨使用量に到達";
             Ja["已达今日推荐用量"] = "本日の推奨使用量に到達";
+            Ja["今日推荐用量"] = "本日の推奨目安";
+            Ja["仅参考"] = "目安";
+            Ja["按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"] = "7日間の残量とリセットまでの日数から算出した1日の目安です。実際の上限ではありません。";
 
             // ---------- 详情窗 ----------
             En["Codex 额度"] = "Codex quota";
@@ -1388,10 +1397,13 @@ namespace QuotaTrayApp
 
         private readonly float dpiScale;
         private readonly string titleText;
+        private readonly int accountNumber;
+        private readonly string titleSuffix;
         private readonly string bodyText;
         private readonly string resetText;
         private readonly string emailMask;
         private readonly bool compact;
+        private readonly int? dailyPaceRemaining;
         private readonly Color accountColor;
         private bool layered = true;
         private readonly UiLiveBackdrop backdrop;
@@ -1399,6 +1411,7 @@ namespace QuotaTrayApp
         private readonly EventHandler themeChanged;
         private readonly Font smallFont;
         private readonly Font titleFont;
+        private readonly Font titleBoldFont;
         private readonly Font bodyFont;
         private readonly System.Windows.Forms.Timer life;
 
@@ -1417,16 +1430,18 @@ namespace QuotaTrayApp
         internal Action<Action> SynchronizeSlideIn { private get; set; }
 
         public ToastForm(string title, string body, string slot = null, string email = null)
-            : this(title, body, slot, email, false)
+            : this(title, body, slot, email, false, null)
         {
         }
 
-        internal ToastForm(string title, string body, string slot, string email, bool compact)
+        internal ToastForm(string title, string body, string slot, string email, bool compact, int? dailyPaceRemaining = null)
         {
             this.compact = compact;
+            this.dailyPaceRemaining = dailyPaceRemaining.HasValue ? (int?)Math.Max(0, Math.Min(100, dailyPaceRemaining.Value)) : null;
             dpiScale = UiTheme.SystemDpiScale();
-            int number = UiTheme.AccountNumber(slot);
-            titleText = number > 0 ? L.F("账号 {0}", number) + (compact ? "" : "  ·  " + title) : title;
+            accountNumber = UiTheme.AccountNumber(slot);
+            titleSuffix = accountNumber > 0 && !compact && !String.IsNullOrEmpty(title) ? "  ·  " + title : "";
+            titleText = accountNumber > 0 ? L.F("账号 {0}", accountNumber) + titleSuffix : title;
             string[] lines = body.Split(new[] { '\n', '｜' }, 2);
             bodyText = lines[0].Trim();
             resetText = lines.Length > 1 ? lines[1].Trim() : "";
@@ -1435,6 +1450,7 @@ namespace QuotaTrayApp
                 System.Text.RegularExpressions.Regex.IsMatch(email, @"^[A-Za-z0-9]{1,2}\*{3}@[A-Za-z0-9.\-]{1,123}$") ? email : "";
             smallFont = UiTheme.UiFont(8.5f);
             titleFont = UiTheme.UiFont(9.25f);
+            titleBoldFont = UiTheme.UiFont(9.25f, FontStyle.Bold);
             bodyFont = UiTheme.UiFont(12f, FontStyle.Bold);
 
             Text = titleText;
@@ -1571,12 +1587,20 @@ namespace QuotaTrayApp
             Dismiss();
         }
 
+        private Color CardBorderColor()
+        {
+            if (accountNumber <= 0) return UiTheme.Border;
+            return UiTheme.Dark
+                ? Color.FromArgb(156, UiTheme.Blend(UiTheme.Border, accountColor, 165))
+                : Color.FromArgb(170, UiTheme.Blend(UiTheme.Border, accountColor, 145));
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             if (layered) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var outline = UiTheme.Round(new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), UiTheme.S(CornerRadius, dpiScale)))
-            using (var edge = new Pen(SystemInformation.HighContrast ? SystemColors.WindowFrame : UiTheme.Border, 1f))
+            using (var edge = new Pen(SystemInformation.HighContrast ? SystemColors.WindowFrame : CardBorderColor(), 1f))
                 e.Graphics.DrawPath(edge, outline);
             PaintContent(e.Graphics);
         }
@@ -1596,7 +1620,16 @@ namespace QuotaTrayApp
                 {
                     graphics.SmoothingMode = SmoothingMode.AntiAlias;
                     RectangleF outline = new RectangleF(1, 1, Width - 2, Height - 2);
-                    if (!SystemInformation.HighContrast) UiBackdrop.DrawGlassEdge(graphics, outline, radius - 1);
+                    if (!SystemInformation.HighContrast)
+                    {
+                        UiBackdrop.DrawGlassEdge(graphics, outline, radius - 1);
+                        if (accountNumber > 0)
+                        {
+                            using (var shape = UiTheme.Round(outline, radius - 1))
+                            using (var rim = new Pen(CardBorderColor(), Math.Max(1f, dpiScale)))
+                                graphics.DrawPath(rim, shape);
+                        }
+                    }
                     else
                     {
                         using (var shape = UiTheme.Round(outline, radius - 1))
@@ -1626,17 +1659,91 @@ namespace QuotaTrayApp
             Color detailColor = SystemInformation.HighContrast ? SystemColors.WindowText :
                 (UiTheme.Dark ? UiBackdrop.PopupTextColor : UiTheme.GlassMuted);
             Color textColor = SystemInformation.HighContrast ? SystemColors.WindowText : UiBackdrop.PopupTextColor;
-            int barX = UiTheme.S(13, dpiScale), barW = Math.Max(3, UiTheme.S(3, dpiScale)), textLeft = UiTheme.S(TextInset, dpiScale);
-            int rightPad = UiTheme.S(33, dpiScale), tailPad = UiTheme.S(16, dpiScale);
-            UiTheme.Fill(g, new Rectangle(barX, barX, barW, ClientSize.Height - barX * 2), accountColor, null);
+            int textLeft;
+            if (dailyPaceRemaining.HasValue)
+            {
+                int barX = UiTheme.S(13, dpiScale), barW = Math.Max(4, UiTheme.S(5, dpiScale)), barY = UiTheme.S(12, dpiScale);
+                int barH = Math.Max(barW * 2, ClientSize.Height - barY * 2);
+                RectangleF trackRect = new RectangleF(barX, barY, barW, barH);
+                Color trackBg = UiTheme.Dark ? Color.FromArgb(48, 255, 255, 255) : Color.FromArgb(36, 28, 36, 48);
+                Color trackRim = dailyPaceRemaining.Value <= 0
+                    ? Color.FromArgb(145, 211, 83, 96)
+                    : (UiTheme.Dark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(28, 28, 36, 48));
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath trackPath = UiTheme.Round(trackRect, barW / 2f))
+                using (var trackBrush = new SolidBrush(trackBg))
+                using (var rimPen = new Pen(trackRim, 1f))
+                {
+                    g.FillPath(trackBrush, trackPath);
+                    g.DrawPath(rimPen, trackPath);
+                }
+                if (dailyPaceRemaining.Value > 0)
+                {
+                    float fillH = Math.Min(barH, Math.Max(barW, (float)Math.Round(barH * dailyPaceRemaining.Value / 100.0)));
+                    RectangleF fillRect = new RectangleF(barX, barY + barH - fillH, barW, fillH);
+                    Color fillColor = UiTheme.QuotaColor(dailyPaceRemaining.Value);
+                    Color fillTop = ControlPaint.Light(fillColor, .18f);
+                    Color fillBottom = ControlPaint.Dark(fillColor, .14f);
+                    using (GraphicsPath fillPath = UiTheme.Round(fillRect, barW / 2f))
+                    using (var fillBrush = new LinearGradientBrush(fillRect, fillTop, fillBottom, 90f))
+                        g.FillPath(fillBrush, fillPath);
+                }
+                textLeft = UiTheme.S(TextInset, dpiScale);
+            }
+            else
+            {
+                textLeft = UiTheme.S(16, dpiScale);
+            }
 
-            int titleWidth = Math.Min(ClientSize.Width - textLeft - rightPad,
-                TextRenderer.MeasureText(g, titleText, titleFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + UiTheme.S(3, dpiScale));
-            DrawToastText(g, titleText, titleFont, new Rectangle(textLeft, UiTheme.S(9, dpiScale), titleWidth, UiTheme.S(21, dpiScale)),
-                textColor);
-            int emailLeft = textLeft + titleWidth + UiTheme.S(8, dpiScale);
-            if (emailMask.Length > 0 && emailLeft < ClientSize.Width - rightPad)
-                DrawToastText(g, emailMask, smallFont, new Rectangle(emailLeft, UiTheme.S(9, dpiScale), ClientSize.Width - emailLeft - rightPad, UiTheme.S(21, dpiScale)),
+            int rightPad = UiTheme.S(33, dpiScale), tailPad = UiTheme.S(16, dpiScale);
+            int headerY = UiTheme.S(9, dpiScale), headerH = UiTheme.S(21, dpiScale);
+            int rightLimit = ClientSize.Width - rightPad;
+            int cursorX = textLeft;
+
+            if (accountNumber > 0)
+            {
+                int dotSize = Math.Max(6, UiTheme.S(7, dpiScale));
+                int dotY = headerY + (headerH - dotSize) / 2;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var dotBrush = new SolidBrush(accountColor))
+                    g.FillEllipse(dotBrush, cursorX, dotY, dotSize, dotSize);
+                cursorX += dotSize + UiTheme.S(6, dpiScale);
+
+                string acctLabel = L.F("账号 {0}", accountNumber);
+                int acctW;
+                using (var fmt = new StringFormat(StringFormat.GenericTypographic))
+                {
+                    fmt.FormatFlags |= StringFormatFlags.NoWrap;
+                    acctW = (int)Math.Ceiling(g.MeasureString(acctLabel, titleBoldFont, PointF.Empty, fmt).Width) + UiTheme.S(2, dpiScale);
+                }
+                acctW = Math.Min(Math.Max(1, rightLimit - cursorX), acctW);
+                DrawToastText(g, acctLabel, titleBoldFont, new Rectangle(cursorX, headerY, acctW, headerH), accountColor);
+                cursorX += acctW;
+
+                if (!String.IsNullOrEmpty(titleSuffix) && cursorX < rightLimit)
+                {
+                    int sufW;
+                    using (var fmt = new StringFormat(StringFormat.GenericTypographic))
+                    {
+                        fmt.FormatFlags |= StringFormatFlags.NoWrap;
+                        sufW = (int)Math.Ceiling(g.MeasureString(titleSuffix, titleFont, PointF.Empty, fmt).Width) + UiTheme.S(2, dpiScale);
+                    }
+                    sufW = Math.Min(Math.Max(1, rightLimit - cursorX), sufW);
+                    DrawToastText(g, titleSuffix, titleFont, new Rectangle(cursorX, headerY, sufW, headerH), textColor);
+                    cursorX += sufW;
+                }
+            }
+            else
+            {
+                int titleWidth = Math.Min(Math.Max(1, rightLimit - textLeft),
+                    TextRenderer.MeasureText(g, titleText, titleFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + UiTheme.S(3, dpiScale));
+                DrawToastText(g, titleText, titleFont, new Rectangle(textLeft, headerY, titleWidth, headerH), textColor);
+                cursorX = textLeft + titleWidth;
+            }
+
+            int emailLeft = cursorX + UiTheme.S(8, dpiScale);
+            if (emailMask.Length > 0 && emailLeft < rightLimit)
+                DrawToastText(g, emailMask, smallFont, new Rectangle(emailLeft, headerY, rightLimit - emailLeft, headerH),
                     detailColor);
             var bodyBounds = new Rectangle(textLeft, UiTheme.S(33, dpiScale), ClientSize.Width - textLeft - tailPad, UiTheme.S(28, dpiScale));
             DrawToastText(g, bodyText, bodyFont, bodyBounds, textColor, compact);
@@ -1692,6 +1799,7 @@ namespace QuotaTrayApp
                 if (anim != null) { anim.Dispose(); anim = null; }
                 smallFont.Dispose();
                 titleFont.Dispose();
+                titleBoldFont.Dispose();
                 bodyFont.Dispose();
             }
             base.Dispose(disposing);
@@ -2795,7 +2903,7 @@ namespace QuotaTrayApp
             AccountToastEntry next = accountToasts.Take(toast != null && !toast.IsDisposed);
             if (next == null) return;
             string title = next.PlainTitle ? next.Label : (next.Slot == null ? next.Label + " · " + L.T("额度提醒") : L.T("额度提醒"));
-            ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.Compact);
+            ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.Compact, next.DailyPaceRemaining);
         }
 
         internal void SetMultiMode(bool enabled)
@@ -2923,9 +3031,9 @@ namespace QuotaTrayApp
             UpdateDesktopIcon(shortWindow == null ? -1 : shortWindow.used, longWindow == null ? -1 : longWindow.used);
         }
 
-        internal void ShowMultiToast(string slot, string label, string body, string soundFile, string emailMask, bool compact = false)
+        internal void ShowMultiToast(string slot, string label, string body, string soundFile, string emailMask, bool compact = false, int? dailyPaceRemaining = null)
         {
-            accountToasts.Enqueue(slot, label, body, soundFile, emailMask, compact);
+            accountToasts.Enqueue(slot, label, body, soundFile, emailMask, compact, false, dailyPaceRemaining);
         }
 
         private UiQuotaTip quotaTip;
@@ -2962,7 +3070,7 @@ namespace QuotaTrayApp
                     Detail = L.T("最后成功") + " " + (lastSuccess == DateTime.MinValue ? L.T("暂无") : lastSuccess.ToString("MM-dd HH:mm")) });
             return rows.ToArray();
         }
-        internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess)
+        internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess, int? dailyPaceRemaining = null)
         {
             if (QuotaTipBlockedByMenu()) return true;
             try
@@ -2970,7 +3078,7 @@ namespace QuotaTrayApp
                 QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess);
                 if (rows.Length == 0) { HideQuotaTip(); return true; }
                 if (quotaTip == null || quotaTip.IsDisposed) quotaTip = new UiQuotaTip();
-                quotaTip.Present(icon, header, rows);
+                quotaTip.Present(icon, header, rows, null, dailyPaceRemaining);
                 return true;
             }
             catch
@@ -2981,10 +3089,10 @@ namespace QuotaTrayApp
             }
         }
         internal void HideQuotaTip() { if (quotaTip != null && !quotaTip.IsDisposed) quotaTip.Dismiss(); }
-        internal bool RefreshQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess)
+        internal bool RefreshQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess, int? dailyPaceRemaining = null)
         {
             if (quotaTip == null || quotaTip.IsDisposed || !quotaTip.PrepareRefresh(icon)) return true;
-            return ShowQuotaTip(icon, header, reply, error, lastSuccess);
+            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining);
         }
 
         internal void EnsureMultiShortcut(ConnectionReply reply)
@@ -3196,7 +3304,7 @@ namespace QuotaTrayApp
         internal const string NoSound = "";
 
         // 自绘弹窗，按设置决定是否在滑入时播放提示音
-        private void ShowToast(string title, string body, string soundFile, string slot = null, string emailMask = null, bool compact = false)
+        private void ShowToast(string title, string body, string soundFile, string slot = null, string emailMask = null, bool compact = false, int? dailyPaceRemaining = null)
         {
             try
             {
@@ -3205,7 +3313,7 @@ namespace QuotaTrayApp
                     try { toast.Close(); toast.Dispose(); } catch { }
                     toast = null;
                 }
-                toast = new ToastForm(title, body, slot, emailMask, compact);
+                toast = new ToastForm(title, body, slot, emailMask, compact, dailyPaceRemaining);
                 if (soundFile != NoSound) AttachToastSound(toast, root, soundFile, Log, settings.notifySound, settings.notifyVolume);
                 toast.Show();
             }
@@ -4179,7 +4287,14 @@ namespace QuotaTrayApp
                 sound = "notify.wav";
             }
 
-            using (ToastForm form = new ToastForm(L.T("额度提醒"), body, slot, "22***@example.com", compactToast))
+            int? demoPace = null;
+            if (kind == "5h-empty") demoPace = 24;
+            else if (kind == "7d-empty") demoPace = 0;
+            else if (kind == "25") demoPace = 64;
+            else if (kind == "10") demoPace = 18;
+            else if (kind == "7d-25") demoPace = 32;
+
+            using (ToastForm form = new ToastForm(L.T("额度提醒"), body, slot, "22***@example.com", compactToast, demoPace))
             {
                 AttachToastSound(form, dir, sound, Console.Error.WriteLine, prefs.notifySound, prefs.notifyVolume);
                 Application.Run(form);

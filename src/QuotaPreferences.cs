@@ -88,6 +88,133 @@ namespace QuotaTrayApp
         internal string Reason;
     }
 
+    internal sealed class DailyPaceProgress
+    {
+        internal bool Available;
+        internal bool FinalDay;
+        internal bool LongExhausted;
+        internal int RemainingPercent;
+        internal double DailyBudget;
+        internal double TodayUsed;
+    }
+
+    internal sealed class PollSample
+    {
+        internal string Slot;
+        internal double ShortUsed = -1;
+        internal double LongUsed = -1;
+        internal bool Ok;
+    }
+
+    // 自适应安全轮询策略：有显著消耗时 15s 刷新，微弱变化 30s，静置/平缓 60s；失败指数退避至 300s。
+    internal sealed class PollCadencePolicy
+    {
+        internal const int ActiveSeconds = 15;
+        internal const int GentleSeconds = 30;
+        internal const int IdleSeconds = 60;
+        internal const int MinCooldownSeconds = 5;
+        internal const int ActiveHoldSeconds = 120;
+        internal const int GentleHoldSeconds = 180;
+        internal const int MaxBackoffSeconds = 300;
+
+        private sealed class Snapshot
+        {
+            internal double ShortUsed;
+            internal double LongUsed;
+        }
+
+        private readonly Dictionary<string, Snapshot> previous = new Dictionary<string, Snapshot>(StringComparer.Ordinal);
+        private DateTime lastChangeUtc = DateTime.MinValue;
+        private DateTime lastActiveUtc = DateTime.MinValue;
+        private int consecutiveChangePolls;
+        private int consecutiveFailures;
+
+        internal int RecordPoll(IList<PollSample> samples, bool hadError, DateTime nowUtc)
+        {
+            if (hadError)
+            {
+                consecutiveFailures++;
+                consecutiveChangePolls = 0;
+                int shift = Math.Min(3, consecutiveFailures - 1);
+                return Math.Min(MaxBackoffSeconds, IdleSeconds * (1 << shift));
+            }
+
+            consecutiveFailures = 0;
+            double maxBurn = 0.0;
+            bool anyChanged = false;
+
+            if (samples != null)
+            {
+                foreach (PollSample sample in samples)
+                {
+                    if (sample == null || !sample.Ok || string.IsNullOrEmpty(sample.Slot)) continue;
+                    Snapshot prev;
+                    if (!previous.TryGetValue(sample.Slot, out prev))
+                    {
+                        previous[sample.Slot] = new Snapshot { ShortUsed = sample.ShortUsed, LongUsed = sample.LongUsed };
+                        continue;
+                    }
+
+                    if (prev.ShortUsed >= 0.0 && sample.ShortUsed >= 0.0)
+                    {
+                        double diff = sample.ShortUsed - prev.ShortUsed;
+                        if (Math.Abs(diff) > 1e-6) anyChanged = true;
+                        if (diff > maxBurn) maxBurn = diff;
+                    }
+                    else if (prev.ShortUsed != sample.ShortUsed)
+                    {
+                        anyChanged = true;
+                    }
+
+                    if (prev.LongUsed >= 0.0 && sample.LongUsed >= 0.0)
+                    {
+                        double diff = sample.LongUsed - prev.LongUsed;
+                        if (Math.Abs(diff) > 1e-6) anyChanged = true;
+                        if (diff > maxBurn) maxBurn = diff;
+                    }
+                    else if (prev.LongUsed != sample.LongUsed)
+                    {
+                        anyChanged = true;
+                    }
+
+                    prev.ShortUsed = sample.ShortUsed;
+                    prev.LongUsed = sample.LongUsed;
+                }
+            }
+
+            if (maxBurn >= 2.0)
+            {
+                consecutiveChangePolls++;
+                lastActiveUtc = nowUtc;
+                lastChangeUtc = nowUtc;
+            }
+            else if (maxBurn > 0.0)
+            {
+                consecutiveChangePolls++;
+                lastChangeUtc = nowUtc;
+                if (consecutiveChangePolls >= 2) lastActiveUtc = nowUtc;
+            }
+            else
+            {
+                consecutiveChangePolls = 0;
+                if (anyChanged) lastChangeUtc = nowUtc;
+            }
+
+            if (lastActiveUtc != DateTime.MinValue && (nowUtc - lastActiveUtc).TotalSeconds < ActiveHoldSeconds)
+                return ActiveSeconds;
+            if (lastChangeUtc != DateTime.MinValue && (nowUtc - lastChangeUtc).TotalSeconds < GentleHoldSeconds)
+                return GentleSeconds;
+            return IdleSeconds;
+        }
+
+        internal static DateTime NextPollUtc(DateTime pollStartUtc, DateTime pollEndUtc, int intervalSeconds)
+        {
+            DateTime fromStart = pollStartUtc.AddSeconds(intervalSeconds);
+            DateTime minAfterEnd = pollEndUtc.AddSeconds(MinCooldownSeconds);
+            return fromStart > minAfterEnd ? fromStart : minAfterEnd;
+        }
+    }
+
     internal sealed class DailyPaceSlotState
     {
         internal double CycleResetsAt;
@@ -239,6 +366,75 @@ namespace QuotaTrayApp
             decision.Reason = "below_budget";
             if (decision.StateChanged) SaveIfConfigured();
             return decision;
+        }
+
+        // 只读计算今日推荐用量剩余比例，不修改状态也不写盘。
+        internal DailyPaceProgress Progress(string slot, WindowInfo longWindow, DateTimeOffset nowUtc)
+        {
+            if (longWindow == null || double.IsNaN(longWindow.used) || double.IsInfinity(longWindow.used) ||
+                longWindow.used < 0.0 || longWindow.used > 100.0 ||
+                double.IsNaN(longWindow.resetsAt) || double.IsInfinity(longWindow.resetsAt) || longWindow.resetsAt <= 0.0)
+            {
+                return new DailyPaceProgress { Available = false };
+            }
+
+            double remaining = Math.Max(0.0, Math.Min(100.0, 100.0 - longWindow.used));
+            if (QuotaWindow.Remaining(longWindow.used) <= 0 || remaining <= 0.0)
+            {
+                return new DailyPaceProgress
+                {
+                    Available = true,
+                    LongExhausted = true,
+                    RemainingPercent = 0,
+                    DailyBudget = 0.0,
+                    TodayUsed = 0.0
+                };
+            }
+
+            double secondsLeft = longWindow.resetsAt - nowUtc.ToUnixTimeSeconds();
+            if (secondsLeft <= 0.0)
+                return new DailyPaceProgress { Available = false };
+
+            string dayKey = nowUtc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            DailyPaceSlotState state;
+            double dayStartRemaining = remaining;
+            if (states.TryGetValue(SafeSlot(slot), out state) &&
+                state.CycleResetsAt > 0.0 &&
+                Math.Abs(longWindow.resetsAt - state.CycleResetsAt) <= CycleResetToleranceSeconds &&
+                state.DayKey == dayKey)
+            {
+                dayStartRemaining = Math.Max(state.DayStartRemaining, remaining);
+            }
+
+            double todayUsed = Math.Max(0.0, dayStartRemaining - remaining);
+            if (secondsLeft <= SecondsPerDay)
+            {
+                double budget = dayStartRemaining;
+                int pct = budget <= 0.0 ? 0 : (int)Math.Round(Math.Max(0.0, Math.Min(1.0, remaining / budget)) * 100.0);
+                return new DailyPaceProgress
+                {
+                    Available = true,
+                    FinalDay = true,
+                    RemainingPercent = pct,
+                    DailyBudget = budget,
+                    TodayUsed = todayUsed
+                };
+            }
+
+            int remainingDays = Math.Max(2, (int)Math.Ceiling(secondsLeft / SecondsPerDay));
+            double dailyBudget = dayStartRemaining / (double)remainingDays;
+            int remainingPercent = (dailyBudget <= 0.0 || todayUsed + 1e-6 >= dailyBudget)
+                ? 0
+                : Math.Max(0, Math.Min(100, (int)Math.Round(((dailyBudget - todayUsed) / dailyBudget) * 100.0)));
+
+            return new DailyPaceProgress
+            {
+                Available = true,
+                FinalDay = false,
+                RemainingPercent = remainingPercent,
+                DailyBudget = dailyBudget,
+                TodayUsed = todayUsed
+            };
         }
 
         internal static DailyPaceTracker Load(string root)
