@@ -26,7 +26,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
-[assembly: AssemblyVersion("1.9.66.0")]
+[assembly: AssemblyVersion("1.9.69.0")]
 
 namespace QuotaTrayApp
 {
@@ -215,9 +215,10 @@ namespace QuotaTrayApp
                 ReleaseUpdates.RunWindow(Application.ExecutablePath, args[1]);
                 return;
             }
-            if (args != null && args.Length == 4 && args[0] == "--update-silent")
+            if (args != null && args.Length > 0 && args[0] == "--update-silent")
             {
-                ReleaseUpdates.RunSilent(Application.ExecutablePath, args[1], args[2], args[3]);
+                if (args.Length == 6)
+                    ReleaseUpdates.RunSilent(Application.ExecutablePath, args[1], args[2], args[3], args[4], args[5]);
                 return;
             }
             if ((args == null || args.Length == 0) && PortableUpgrade.TryRun(Application.ExecutablePath)) return;
@@ -435,8 +436,10 @@ namespace QuotaTrayApp
             }
         }
 
-        internal static void ApplyVerified(string source, string target, Version previous, Action beforeRestart)
+        internal static void ApplyVerified(string source, string target, Version previous, ReleaseAsset expected,
+            Action beforeRestart, Action onRollback = null)
         {
+            if (expected == null) throw new ArgumentNullException("expected");
             using (var guard = new Mutex(false, "CodexQuotaTrayPortableUpgrade"))
             {
                 try
@@ -447,37 +450,58 @@ namespace QuotaTrayApp
                 try
                 {
                     using (Process running = FindRunning(target))
-                        Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }), beforeRestart);
+                        Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }),
+                            beforeRestart, expected, onRollback);
                 }
                 finally { guard.ReleaseMutex(); }
             }
         }
 
-        internal static void Replace(Process process, string source, string target, Version previous, string exitSignal, Action beforeRestart = null)
+        internal static void Replace(Process process, string source, string target, Version previous, string exitSignal,
+            Action beforeRestart = null, ReleaseAsset expected = null, Action onRollback = null)
         {
             string pending = target + "." + Guid.NewGuid().ToString("N") + ".update";
             string backup = pending + ".backup";
+            bool requestedExit = false;
             try
             {
                 File.Copy(source, pending);
-                StopTarget(process, previous, exitSignal);
-                if (ReadVersion(target) != previous)
-                    throw new IOException("The target executable changed during update.");
+                using (var candidate = new FileStream(pending, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (expected != null)
+                    {
+                        ReleaseUpdates.VerifyAsset(candidate, expected);
+                        if (ReadVersion(pending) != expected.Version)
+                            throw new InvalidDataException("The staged EXE version does not match the release.");
+                    }
+                    requestedExit = true;
+                    StopTarget(process, previous, exitSignal);
+                    if (ReadVersion(target) != previous)
+                        throw new IOException("The target executable changed during update.");
+                }
                 File.Replace(pending, target, backup);
-                if (beforeRestart != null) beforeRestart();
-                StartTarget(target, "--startup");
+                using (var installed = expected == null ? null : new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (installed != null) ReleaseUpdates.VerifyAsset(installed, expected);
+                    if (beforeRestart != null) beforeRestart();
+                    StartTarget(target, "--startup");
+                }
             }
             catch (Exception error)
             {
                 try
                 {
-                    if (File.Exists(backup))
+                    try { if (onRollback != null) onRollback(); }
+                    finally
                     {
-                        if (File.Exists(target)) File.Replace(backup, target, null);
-                        else File.Move(backup, target);
+                        if (File.Exists(backup))
+                        {
+                            if (File.Exists(target)) File.Replace(backup, target, null);
+                            else File.Move(backup, target);
+                        }
+                        if (requestedExit && process != null && process.HasExited && File.Exists(target))
+                            StartTarget(target, "--startup");
                     }
-                    if (process != null && process.HasExited && File.Exists(target))
-                        StartTarget(target, "--startup");
                 }
                 catch (Exception restoreError)
                 {
@@ -737,6 +761,15 @@ namespace QuotaTrayApp
             En["今日推荐用量已到"] = "Daily pace reached";
             En["已达今日推荐用量"] = "Daily pace reached";
             En["今日推荐用量"] = "Today's pace";
+            En["等待额度对比"] = "Waiting for readings";
+            En["近 {0} 用掉 {1}%"] = "Used {1}% in {0}";
+            En["近 {0} 额度未变化"] = "No change in {0}";
+            En["{0} 秒"] = "{0}s";
+            En["{0} 小时"] = "{0}h";
+            En["近 {0} 天用掉 {1}%"] = "Used {1}% in {0}d";
+            En["近 {0} 天额度未变化"] = "No change in {0}d";
+            En["根据 7 天剩余额度和距恢复的天数估算。按 Windows 本地时间 00:00 换日，午夜后首次成功查询时更新。"] =
+                "Based on your remaining 7-day quota and days until reset. A new day starts at 00:00 Windows local time. Updated on the first successful check after midnight.";
             En["仅参考"] = "Guide";
             En["按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"] = "Suggested daily share based on your 7-day quota and days until reset. Advisory only, not a hard limit.";
 
@@ -747,6 +780,15 @@ namespace QuotaTrayApp
             Ja["今日推荐用量已到"] = "本日の推奨使用量に到達";
             Ja["已达今日推荐用量"] = "本日の推奨使用量に到達";
             Ja["今日推荐用量"] = "本日の推奨目安";
+            Ja["等待额度对比"] = "比較用の取得待ち";
+            Ja["近 {0} 用掉 {1}%"] = "直近{0}で{1}%消費";
+            Ja["近 {0} 额度未变化"] = "直近{0}は変化なし";
+            Ja["{0} 秒"] = "{0}秒";
+            Ja["{0} 小时"] = "{0}時間";
+            Ja["近 {0} 天用掉 {1}%"] = "直近{0}日で{1}%消費";
+            Ja["近 {0} 天额度未变化"] = "直近{0}日は変化なし";
+            Ja["根据 7 天剩余额度和距恢复的天数估算。按 Windows 本地时间 00:00 换日，午夜后首次成功查询时更新。"] =
+                "7日枠の残量とリセットまでの日数が基準です。Windowsの現地時刻00:00で日付が変わり、深夜0時以降の最初の取得成功時に更新します。";
             Ja["仅参考"] = "目安";
             Ja["按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"] = "7日間の残量とリセットまでの日数から算出した1日の目安です。実際の上限ではありません。";
 
@@ -1080,10 +1122,16 @@ namespace QuotaTrayApp
             int value;
             return slot != null && accountLevels.TryGetValue(slot, out value) ? value : notifyLevel;
         }
-        internal void SetAccountLevel(string slot, int level)
+        internal bool SetAccountLevel(string root, string slot, int level)
         {
-            if (!DisplayPolicy.ValidSlot(slot) || level < -1 || level > 2) throw new ArgumentException("Invalid reminder preference");
+            if (!DisplayPolicy.ValidSlot(slot) || level < -1 || level > 2) return false;
+            int previous;
+            bool hadOverride = accountLevels.TryGetValue(slot, out previous);
             accountLevels[slot] = level;
+            if (Save(root)) return true;
+            if (hadOverride) accountLevels[slot] = previous;
+            else accountLevels.Remove(slot);
+            return false;
         }
         internal bool ApplyGlobalLevel(string root, int level)
         {
@@ -1391,7 +1439,7 @@ namespace QuotaTrayApp
     // 不走系统通知中心，也不抢焦点。
     internal class ToastForm : Form
     {
-        private const int CardW = 376;
+        private const int CardW = 320, CardH = 88;
         private const int TextInset = 27;
         private const int CornerRadius = UiTheme.WindowRadius;
 
@@ -1402,8 +1450,9 @@ namespace QuotaTrayApp
         private readonly string bodyText;
         private readonly string resetText;
         private readonly string emailMask;
-        private readonly bool compact;
+        private readonly bool updateNotice;
         private readonly int? dailyPaceRemaining;
+        private readonly QuotaActivity activity;
         private readonly Color accountColor;
         private bool layered = true;
         private readonly UiLiveBackdrop backdrop;
@@ -1430,24 +1479,25 @@ namespace QuotaTrayApp
         internal Action<Action> SynchronizeSlideIn { private get; set; }
 
         public ToastForm(string title, string body, string slot = null, string email = null)
-            : this(title, body, slot, email, false, null)
+            : this(title, body, slot, email, null)
         {
         }
 
-        internal ToastForm(string title, string body, string slot, string email, bool compact, int? dailyPaceRemaining = null)
+        internal ToastForm(string title, string body, string slot, string email, int? dailyPaceRemaining,
+            bool updateNotice = false, float? scale = null, QuotaActivity activity = null)
         {
-            this.compact = compact;
+            this.updateNotice = updateNotice;
+            this.activity = activity != null && activity.Bars > 0 ? activity : null;
             this.dailyPaceRemaining = dailyPaceRemaining.HasValue ? (int?)Math.Max(0, Math.Min(100, dailyPaceRemaining.Value)) : null;
-            dpiScale = UiTheme.SystemDpiScale();
+            dpiScale = scale ?? UiTheme.SystemDpiScale();
             accountNumber = UiTheme.AccountNumber(slot);
-            titleSuffix = accountNumber > 0 && !compact && !String.IsNullOrEmpty(title) ? "  ·  " + title : "";
+            titleSuffix = accountNumber > 0 && !String.IsNullOrEmpty(title) ? " · " + title : "";
             titleText = accountNumber > 0 ? L.F("账号 {0}", accountNumber) + titleSuffix : title;
             string[] lines = body.Split(new[] { '\n', '｜' }, 2);
             bodyText = lines[0].Trim();
             resetText = lines.Length > 1 ? lines[1].Trim() : "";
             accountColor = UiTheme.AccountColor(slot);
-            emailMask = email != null && email.Length <= 128 &&
-                System.Text.RegularExpressions.Regex.IsMatch(email, @"^[A-Za-z0-9]{1,2}\*{3}@[A-Za-z0-9.\-]{1,123}$") ? email : "";
+            emailMask = AccountEmailMask.Safe(email, "");
             smallFont = UiTheme.UiFont(8.5f);
             titleFont = UiTheme.UiFont(9.25f);
             titleBoldFont = UiTheme.UiFont(9.25f, FontStyle.Bold);
@@ -1455,13 +1505,14 @@ namespace QuotaTrayApp
 
             Text = titleText;
             AccessibleName = titleText + " " + emailMask + " " + body;
+            if (this.activity != null) AccessibleDescription = QuotaActivityVisual.Describe(this.activity);
             FormBorderStyle = FormBorderStyle.None;
             AutoScaleMode = AutoScaleMode.None;
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            ClientSize = new Size(UiTheme.S(compact ? CardW / 2 : CardW, dpiScale),
-                UiTheme.S(String.IsNullOrEmpty(resetText) ? 73 : 98, dpiScale));
+            ClientSize = new Size(UiTheme.S(updateNotice ? 188 : CardW, dpiScale),
+                UiTheme.S(updateNotice ? 73 : CardH, dpiScale));
             BackColor = SystemInformation.HighContrast ? SystemColors.Window : UiTheme.Surface;
             DoubleBuffered = true;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint
@@ -1610,6 +1661,7 @@ namespace QuotaTrayApp
             Rectangle area = new Rectangle(0, 0, Width, Height);
             using (var plate = new Bitmap(area.Width, area.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
             {
+                plate.SetResolution(96f * dpiScale, 96f * dpiScale);
                 using (Graphics graphics = Graphics.FromImage(plate))
                 {
                     if (backdrop != null && !SystemInformation.HighContrast) UiBackdrop.PaintOverlay(graphics, area, backdrop);
@@ -1662,7 +1714,7 @@ namespace QuotaTrayApp
             int textLeft;
             if (dailyPaceRemaining.HasValue)
             {
-                int barX = UiTheme.S(13, dpiScale), barW = Math.Max(4, UiTheme.S(5, dpiScale)), barY = UiTheme.S(12, dpiScale);
+                int barX = UiTheme.S(13, dpiScale), barW = Math.Max(4, UiTheme.S(5, dpiScale)), barY = UiTheme.S(16, dpiScale);
                 int barH = Math.Max(barW * 2, ClientSize.Height - barY * 2);
                 RectangleF trackRect = new RectangleF(barX, barY, barW, barH);
                 Color trackBg = UiTheme.Dark ? Color.FromArgb(48, 255, 255, 255) : Color.FromArgb(36, 28, 36, 48);
@@ -1695,10 +1747,13 @@ namespace QuotaTrayApp
                 textLeft = UiTheme.S(16, dpiScale);
             }
 
-            int rightPad = UiTheme.S(33, dpiScale), tailPad = UiTheme.S(16, dpiScale);
+            int rightPad = UiTheme.S(29, dpiScale), tailPad = UiTheme.S(16, dpiScale);
             int headerY = UiTheme.S(9, dpiScale), headerH = UiTheme.S(21, dpiScale);
             int rightLimit = ClientSize.Width - rightPad;
             int cursorX = textLeft;
+            int emailGap = UiTheme.S(8, dpiScale), measurePad = UiTheme.S(2, dpiScale);
+            int emailSpace = emailMask.Length > 0
+                ? emailGap + MeasureToastText(g, emailMask.Substring(0, emailMask.IndexOf('@')) + "…", smallFont) + measurePad : 0;
 
             if (accountNumber > 0)
             {
@@ -1710,53 +1765,94 @@ namespace QuotaTrayApp
                 cursorX += dotSize + UiTheme.S(6, dpiScale);
 
                 string acctLabel = L.F("账号 {0}", accountNumber);
-                int acctW;
-                using (var fmt = new StringFormat(StringFormat.GenericTypographic))
-                {
-                    fmt.FormatFlags |= StringFormatFlags.NoWrap;
-                    acctW = (int)Math.Ceiling(g.MeasureString(acctLabel, titleBoldFont, PointF.Empty, fmt).Width) + UiTheme.S(2, dpiScale);
-                }
+                int acctW = MeasureToastText(g, acctLabel, titleBoldFont) + measurePad;
                 acctW = Math.Min(Math.Max(1, rightLimit - cursorX), acctW);
                 DrawToastText(g, acctLabel, titleBoldFont, new Rectangle(cursorX, headerY, acctW, headerH), accountColor);
                 cursorX += acctW;
 
                 if (!String.IsNullOrEmpty(titleSuffix) && cursorX < rightLimit)
                 {
-                    int sufW;
-                    using (var fmt = new StringFormat(StringFormat.GenericTypographic))
-                    {
-                        fmt.FormatFlags |= StringFormatFlags.NoWrap;
-                        sufW = (int)Math.Ceiling(g.MeasureString(titleSuffix, titleFont, PointF.Empty, fmt).Width) + UiTheme.S(2, dpiScale);
-                    }
-                    sufW = Math.Min(Math.Max(1, rightLimit - cursorX), sufW);
-                    DrawToastText(g, titleSuffix, titleFont, new Rectangle(cursorX, headerY, sufW, headerH), textColor);
+                    int sufW = MeasureToastText(g, titleSuffix, titleFont) + measurePad;
+                    sufW = Math.Min(Math.Max(1, rightLimit - cursorX - emailSpace), sufW);
+                    DrawToastText(g, titleSuffix, titleFont, new Rectangle(cursorX, headerY, sufW, headerH), textColor, fit: true);
                     cursorX += sufW;
                 }
             }
             else
             {
                 int titleWidth = Math.Min(Math.Max(1, rightLimit - textLeft),
-                    TextRenderer.MeasureText(g, titleText, titleFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + UiTheme.S(3, dpiScale));
+                    MeasureToastText(g, titleText, titleFont) + UiTheme.S(3, dpiScale));
                 DrawToastText(g, titleText, titleFont, new Rectangle(textLeft, headerY, titleWidth, headerH), textColor);
                 cursorX = textLeft + titleWidth;
             }
 
-            int emailLeft = cursorX + UiTheme.S(8, dpiScale);
-            if (emailMask.Length > 0 && emailLeft < rightLimit)
-                DrawToastText(g, emailMask, smallFont, new Rectangle(emailLeft, headerY, rightLimit - emailLeft, headerH),
-                    detailColor);
-            var bodyBounds = new Rectangle(textLeft, UiTheme.S(33, dpiScale), ClientSize.Width - textLeft - tailPad, UiTheme.S(28, dpiScale));
-            DrawToastText(g, bodyText, bodyFont, bodyBounds, textColor, compact);
-            if (!String.IsNullOrEmpty(resetText))
-                DrawToastText(g, resetText, smallFont, new Rectangle(textLeft, UiTheme.S(65, dpiScale), ClientSize.Width - textLeft - tailPad, UiTheme.S(18, dpiScale)),
-                    detailColor, compact);
+            int emailLeft = cursorX + emailGap;
+            int emailWidth = rightLimit - emailLeft;
+            if (emailSpace > 0 && emailWidth > 0)
+            {
+                string emailLabel = FitEmailLabel(g, smallFont, emailMask, emailWidth - measurePad);
+                DrawToastText(g, emailLabel, smallFont, new Rectangle(emailLeft, headerY, emailWidth, headerH), detailColor);
+            }
 
+            int contentWidth = ClientSize.Width - textLeft - tailPad;
+            bool hasDetail = !String.IsNullOrEmpty(resetText);
+            int bodyY = updateNotice ? 33 : hasDetail ? 30 : 37;
             int cx = ClientSize.Width - UiTheme.S(17, dpiScale), cy = UiTheme.S(19, dpiScale), arm = UiTheme.S(4, dpiScale);
+            int detailTop = UiTheme.S(updateNotice ? 65 : 57, dpiScale);
+            int detailHeight = UiTheme.S(18, dpiScale);
+            int detailWidth = contentWidth;
+            if (activity != null)
+            {
+                Func<int, int> s = delegate(int value) { return UiTheme.S(value, dpiScale); };
+                int glyphLeft = cx - s(QuotaActivityVisual.GlyphWidth) / 2;
+                detailWidth = Math.Min(contentWidth, glyphLeft - s(10) - textLeft);
+                QuotaActivityVisual.DrawBars(g, glyphLeft, detailTop + detailHeight / 2, s, activity.Bars);
+            }
+            DrawToastText(g, bodyText, bodyFont, new Rectangle(textLeft, UiTheme.S(bodyY, dpiScale),
+                contentWidth, UiTheme.S(28, dpiScale)), textColor, fit: true);
+            if (hasDetail)
+                DrawToastText(g, resetText, smallFont, new Rectangle(textLeft, detailTop, detailWidth, detailHeight),
+                    detailColor, fit: true);
+
             using (Pen pen = new Pen(detailColor, Math.Max(1.1f, 1.2f * dpiScale)))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.DrawLine(pen, cx - arm, cy - arm, cx + arm, cy + arm);
                 g.DrawLine(pen, cx - arm, cy + arm, cx + arm, cy - arm);
+            }
+        }
+
+        internal static string FitEmailLabel(Graphics graphics, Font font, string email, int width)
+        {
+            if (MeasureToastText(graphics, email, font) <= width) return email;
+
+            int maskStart = email.IndexOf("***", StringComparison.Ordinal);
+            string prefix = email.Substring(0, maskStart);
+            string domain = email.Substring(maskStart + 3);
+            for (int count = 2; count >= 1; count--)
+            {
+                string shortened = prefix + new string('*', count) + domain;
+                if (MeasureToastText(graphics, shortened, font) <= width) return shortened;
+            }
+
+            const string ellipsis = "…";
+            if (MeasureToastText(graphics, ellipsis, font) > width) return "";
+            int low = 0, high = email.Length - 1;
+            while (low < high)
+            {
+                int mid = (low + high + 1) / 2;
+                if (MeasureToastText(graphics, email.Substring(0, mid) + ellipsis, font) <= width) low = mid;
+                else high = mid - 1;
+            }
+            return email.Substring(0, low) + ellipsis;
+        }
+
+        internal static int MeasureToastText(Graphics graphics, string text, Font font)
+        {
+            using (var format = new StringFormat(StringFormat.GenericTypographic))
+            {
+                format.FormatFlags |= StringFormatFlags.NoWrap;
+                return (int)Math.Ceiling(graphics.MeasureString(text, font, PointF.Empty, format).Width);
             }
         }
 
@@ -2711,9 +2807,9 @@ namespace QuotaTrayApp
         private void ShowDisplaySettings() { ShowSettingsPage("display"); }
         private void ConsumeUpdatedNotice()
         {
-            Version updated = ReleaseUpdates.ConsumeUpdatedVersion(root);
+            Version updated = ReleaseUpdates.ConsumeUpdatedVersion(root, Assembly.GetExecutingAssembly().GetName().Version);
             if (updated == null) return;
-            accountToasts.Enqueue(null, L.T("额度显示器"), L.F("已更新到 {0}", updated), NoSound, null, true, true);
+            accountToasts.Enqueue(null, L.T("额度显示器"), L.F("已更新到 {0}", updated), NoSound, updateNotice: true);
         }
         private bool IsUiBusyForUpdate()
         {
@@ -2770,8 +2866,10 @@ namespace QuotaTrayApp
             actions.Exit = delegate { Shutdown(); };
             actions.SaveDisplay = delegate(string[] slots, string desktop) { return multiAccounts != null && multiAccounts.SaveDisplay(slots, desktop); };
             actions.SetAccountLevel = delegate(string slot, int level) {
-                settings.SetAccountLevel(slot, level); settings.Save(root); accountToasts.Remove(slot);
+                if (!settings.SetAccountLevel(root, slot, level)) return false;
+                accountToasts.Remove(slot);
                 if (multiAccounts != null) multiAccounts.ResetReminder(slot);
+                return true;
             };
             actions.ApplyGlobalLevel = ApplyGlobalNotifyLevel;
             actions.ApplyGlobalDailyPace = delegate(bool enabled)
@@ -2902,18 +3000,18 @@ namespace QuotaTrayApp
         {
             AccountToastEntry next = accountToasts.Take(toast != null && !toast.IsDisposed);
             if (next == null) return;
-            string title = next.PlainTitle ? next.Label : (next.Slot == null ? next.Label + " · " + L.T("额度提醒") : L.T("额度提醒"));
-            ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.Compact, next.DailyPaceRemaining);
+            string title = next.Slot == null && !next.UpdateNotice ? next.Label + " · " + L.T("额度提醒") : next.Label;
+            ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.DailyPaceRemaining, next.UpdateNotice, next.Activity);
         }
 
         internal void SetMultiMode(bool enabled)
         {
             multiMode = enabled;
             if (enabled) MultiDiscoveryComplete();
-            tray.Visible = !enabled;
             menuAccountHeader.Visible = enabled;
             if (!enabled)
             {
+                SetMultiTrayAvailable(false);
                 accountToasts.Clear();
                 viewAccountLabel = "";
                 viewAccountSlot = null;
@@ -2922,6 +3020,8 @@ namespace QuotaTrayApp
                 refreshNow.Set();
             }
         }
+
+        internal void SetMultiTrayAvailable(bool available) { tray.Visible = !available; }
 
         internal void PrepareMultiMenu(string slot, string label)
         {
@@ -3031,9 +3131,10 @@ namespace QuotaTrayApp
             UpdateDesktopIcon(shortWindow == null ? -1 : shortWindow.used, longWindow == null ? -1 : longWindow.used);
         }
 
-        internal void ShowMultiToast(string slot, string label, string body, string soundFile, string emailMask, bool compact = false, int? dailyPaceRemaining = null)
+        internal void ShowMultiToast(string slot, string plan, string body, string soundFile, string emailMask,
+            int? dailyPaceRemaining = null, QuotaActivity activity = null)
         {
-            accountToasts.Enqueue(slot, label, body, soundFile, emailMask, compact, false, dailyPaceRemaining);
+            accountToasts.Enqueue(slot, plan, body, soundFile, emailMask, dailyPaceRemaining, activity: activity);
         }
 
         private UiQuotaTip quotaTip;
@@ -3043,7 +3144,7 @@ namespace QuotaTrayApp
         {
             return trayMenu != null && trayMenu.PopupVisible;
         }
-        internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess)
+        internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess, QuotaActivities activities = null)
         {
             var rows = new System.Collections.Generic.List<QuotaTipLine>();
             if (reply != null)
@@ -3061,7 +3162,8 @@ namespace QuotaTrayApp
                         Label = isLong ? L.F("{0} 天", QuotaWindow.Days(w.windowMins)) : L.T("5 小时"),
                         Remaining = QuotaWindow.Remaining(w.used),
                         Detail = MultiTooltipCountdown(w.resetsAt),
-                        Superseded = !isLong && longExhausted
+                        Superseded = !isLong && longExhausted,
+                        Activity = activities == null ? null : activities.For(isLong)
                     });
                 }
             }
@@ -3070,12 +3172,13 @@ namespace QuotaTrayApp
                     Detail = L.T("最后成功") + " " + (lastSuccess == DateTime.MinValue ? L.T("暂无") : lastSuccess.ToString("MM-dd HH:mm")) });
             return rows.ToArray();
         }
-        internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess, int? dailyPaceRemaining = null)
+        internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
+            int? dailyPaceRemaining = null, QuotaActivities activities = null)
         {
             if (QuotaTipBlockedByMenu()) return true;
             try
             {
-                QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess);
+                QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess, activities);
                 if (rows.Length == 0) { HideQuotaTip(); return true; }
                 if (quotaTip == null || quotaTip.IsDisposed) quotaTip = new UiQuotaTip();
                 quotaTip.Present(icon, header, rows, null, dailyPaceRemaining);
@@ -3089,10 +3192,11 @@ namespace QuotaTrayApp
             }
         }
         internal void HideQuotaTip() { if (quotaTip != null && !quotaTip.IsDisposed) quotaTip.Dismiss(); }
-        internal bool RefreshQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess, int? dailyPaceRemaining = null)
+        internal bool RefreshQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
+            int? dailyPaceRemaining = null, QuotaActivities activities = null)
         {
             if (quotaTip == null || quotaTip.IsDisposed || !quotaTip.PrepareRefresh(icon)) return true;
-            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining);
+            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining, activities);
         }
 
         internal void EnsureMultiShortcut(ConnectionReply reply)
@@ -3243,7 +3347,7 @@ namespace QuotaTrayApp
                 DailyPaceDecision pace = dailyPace.Evaluate(null, settings.dailyPaceDefault,
                     secondaryUsed, secondaryReset, DateTimeOffset.UtcNow);
                 if (pace.Triggered)
-                    accountToasts.Enqueue(null, L.T("额度显示器"), NotifyRules.DailyPaceBody(), DailyPaceSound, null, true);
+                    accountToasts.Enqueue(L.T("额度显示器"), NotifyRules.DailyPaceBody(), DailyPaceSound);
             }
             if (settings.notifyLevel < 0) return;
             bool singleWindow = primaryUsed < 0;
@@ -3298,13 +3402,14 @@ namespace QuotaTrayApp
         private void NotifyRecovered(int days)
         {
             if (!NotifyRules.CanShowRecovery(plan, days)) return;
-            accountToasts.Enqueue(null, L.T("额度显示器"), NotifyRules.RecoveryBody(days), RecoverySound, null, true);
+            accountToasts.Enqueue(L.T("额度显示器"), NotifyRules.RecoveryBody(days), RecoverySound);
         }
 
         internal const string NoSound = "";
 
         // 自绘弹窗，按设置决定是否在滑入时播放提示音
-        private void ShowToast(string title, string body, string soundFile, string slot = null, string emailMask = null, bool compact = false, int? dailyPaceRemaining = null)
+        private void ShowToast(string title, string body, string soundFile, string slot = null, string emailMask = null,
+            int? dailyPaceRemaining = null, bool updateNotice = false, QuotaActivity activity = null)
         {
             try
             {
@@ -3313,7 +3418,7 @@ namespace QuotaTrayApp
                     try { toast.Close(); toast.Dispose(); } catch { }
                     toast = null;
                 }
-                toast = new ToastForm(title, body, slot, emailMask, compact, dailyPaceRemaining);
+                toast = new ToastForm(title, body, slot, emailMask, dailyPaceRemaining, updateNotice, activity: activity);
                 if (soundFile != NoSound) AttachToastSound(toast, root, soundFile, Log, settings.notifySound, settings.notifyVolume);
                 toast.Show();
             }
@@ -3879,7 +3984,7 @@ namespace QuotaTrayApp
 
         private void ShowBalloon(string title, string text)
         {
-            if (multiMode && multiAccounts != null) { multiAccounts.ShowBalloon(title, text); return; }
+            if (multiMode && multiAccounts != null && multiAccounts.ShowBalloon(title, text)) return;
             try
             {
                 tray.ShowBalloonTip(5000, title, text, ToolTipIcon.Info);
@@ -4250,7 +4355,6 @@ namespace QuotaTrayApp
             bool resetCreditNew = kind == "reset-credit-new";
             bool resetCreditExpiring = kind == "reset-credit-expiring";
             bool restored = kind == "5h-restored" || kind == "7d-restored";
-            bool compactToast = restored || dailyPaceDemo || resetCreditNew || resetCreditExpiring;
             bool exhausted = kind == "5h-empty" || kind == "7d-empty";
             bool weekly = kind == "7d-empty" || kind == "7d-25" || kind == "7d-restored";
             string window = weekly ? L.F("{0} 天", 7) : L.T("5 小时");
@@ -4294,11 +4398,26 @@ namespace QuotaTrayApp
             else if (kind == "10") demoPace = 18;
             else if (kind == "7d-25") demoPace = 32;
 
-            using (ToastForm form = new ToastForm(L.T("额度提醒"), body, slot, "22***@example.com", compactToast, demoPace))
+            string demoPlan = weekly || dailyPaceDemo || resetCreditNew || resetCreditExpiring ? "Pro500" : "Plus";
+            QuotaActivity demoActivity = null;
+            if (kind == "25") demoActivity = new QuotaActivity(300, 2, TimeSpan.FromMinutes(1));
+            else if (kind == "10") demoActivity = new QuotaActivity(300, 2, TimeSpan.FromSeconds(30));
+            else if (kind == "7d-25") demoActivity = new QuotaActivity(10080, 2, TimeSpan.FromMinutes(1));
+            using (ToastForm form = new ToastForm(demoPlan, body, slot, ToastDemoEmail(slot), demoPace, activity: demoActivity))
             {
                 AttachToastSound(form, dir, sound, Console.Error.WriteLine, prefs.notifySound, prefs.notifyVolume);
                 Application.Run(form);
             }
+        }
+
+        internal static string ToastDemoEmail(string slot)
+        {
+            if (slot == "e") return "22***@department.product-development.example.com";
+            if (slot != "d") return "22***@qq.com";
+            // Match the different title and email font metrics in the borderline sample.
+            if (L.Lang == "ja") return "22***@business.com";
+            if (L.Lang == "en") return "22***@department.com";
+            return "22***@regional-service.com";
         }
 
         // 探测本机 codex.exe 落在哪，写进文本，方便远程排查

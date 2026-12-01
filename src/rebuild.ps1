@@ -14,7 +14,10 @@ $out = Join-Path $build $OutName
 $previewFlags = @()
 if ($ToastPreview) {
     if ($UpdateShortcut) { throw '通知样本不能替换桌面额度显示器。' }
-    $out = Join-Path $build 'preview\QuotaRecoveryPreview.exe'
+    $previewRoot = (Join-Path $build 'preview') + [IO.Path]::DirectorySeparatorChar
+    if (!$PSBoundParameters.ContainsKey('OutName')) { $out = Join-Path $previewRoot 'QuotaRecoveryPreview.exe' }
+    $out = [IO.Path]::GetFullPath($out)
+    if (!$out.StartsWith($previewRoot, [StringComparison]::OrdinalIgnoreCase)) { throw '通知样本必须输出到 build\preview。' }
     [IO.Directory]::CreateDirectory((Split-Path -Parent $out)) | Out-Null
     $previewFlags = @('/define:QUOTA_TOAST_PREVIEW')
 }

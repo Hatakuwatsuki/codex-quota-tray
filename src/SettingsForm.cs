@@ -10,7 +10,7 @@ using System.Windows.Forms;
 
 namespace QuotaTrayApp
 {
-    internal sealed class SettingsAccount { internal string Slot, Label, Plan, EmailMask, Quota; internal int DisplayNumber; internal WindowInfo Primary, Secondary; internal ResetCreditsInfo ResetCredits; internal DailyPaceProgress DailyPaceProgress; internal bool Failed; internal bool Visible; internal int NotifyLevel; internal bool DailyPace = true; internal bool ResetCredit = true; }
+    internal sealed class SettingsAccount { internal string Slot, Label, Plan, EmailMask, Quota; internal int DisplayNumber; internal WindowInfo Primary, Secondary; internal ResetCreditsInfo ResetCredits; internal DailyPaceProgress DailyPaceProgress; internal QuotaActivities Activities; internal bool Failed; internal bool Visible; internal int NotifyLevel; internal bool DailyPace = true; internal bool ResetCredit = true; }
     internal sealed class SettingsSnapshot
     {
         internal List<SettingsAccount> Accounts;
@@ -28,7 +28,7 @@ namespace QuotaTrayApp
         internal Func<SettingsSnapshot> Read;
         internal Action ConnectAccounts, RefreshAll, LocateCodex, CreateShortcut, Exit;
         internal Func<string[], string, bool> SaveDisplay;
-        internal Action<string, int> SetAccountLevel;
+        internal Func<string, int, bool> SetAccountLevel;
         internal Func<int, bool> ApplyGlobalLevel;
         internal Func<bool, bool> ApplyGlobalDailyPace;
         internal Func<string, bool, bool> SetAccountDailyPace;
@@ -483,21 +483,20 @@ namespace QuotaTrayApp
                                     ? new Padding(gap, 0, 0, 0)
                                     : new Padding(Math.Max(0, innerWidth - apply.Width), LayoutGap, 0, 0);
                             }
-                            if (row.Name == "meters")
+                            if (row.Name == "account-header")
                             {
-                                int count = row.Controls.Count;
-                                int meterWidth = count == 2 ? (innerWidth - LayoutGap) / 2 : innerWidth;
-                                for (int i = 0; i < count; i++)
+                                Control email = row.Controls["account-email"];
+                                if (email != null)
                                 {
-                                    Control meter = row.Controls[i];
-                                    meter.Width = meterWidth;
-                                    meter.Margin = new Padding(0, 0, count == 2 && i == 0 ? LayoutGap : 0, 0);
+                                    int used = 0;
+                                    foreach (Control part in row.Controls)
+                                        if (part != email) used += part.GetPreferredSize(Size.Empty).Width + part.Margin.Horizontal;
+                                    Size natural = email.GetPreferredSize(Size.Empty);
+                                    email.Size = new Size(Math.Min(natural.Width, Math.Max(1, innerWidth - used)), natural.Height);
                                 }
                             }
-                            if (row.Name == "account-header") row.MaximumSize = new Size(innerWidth, 0);
                         }
-                        if (child is QuotaMeter) child.Width = innerWidth - S(6);
-                        else if (child is DailyPaceBar) { child.Width = innerWidth; child.Height = S(44); }
+                        if (child.Name == "account-quota-summary") LayoutAccountSummary(child, innerWidth);
                     }
                     inner.Width = innerWidth;
                     inner.PerformLayout();
@@ -764,7 +763,15 @@ namespace QuotaTrayApp
             Label number = new UiLabel(); number.AutoSize = true; number.Text = AccountNumber(account); number.Name = "account-number"; number.Tag = account.Slot; number.Font = new Font(Font, FontStyle.Bold); number.Margin = new Padding(0, 0, S(8), 0); row.Controls.Add(number);
             Label divider = new UiLabel(); divider.AutoSize = true; divider.Text = "|"; divider.ForeColor = UiTheme.Border; divider.Margin = new Padding(0, 0, S(8), 0); row.Controls.Add(divider);
             Label plan = new UiLabel(); plan.AutoSize = true; plan.Text = String.IsNullOrEmpty(account.Plan) ? "" : account.Plan; plan.ForeColor = UiTheme.TextColor; plan.Font = new Font(Font, FontStyle.Bold); plan.Margin = new Padding(0, 0, S(8), 0); if (!String.IsNullOrEmpty(plan.Text)) row.Controls.Add(plan);
-            Label email = new UiLabel(); email.AutoSize = true; email.Text = account.EmailMask ?? ""; email.ForeColor = UiTheme.Muted; email.Margin = new Padding(0); if (!String.IsNullOrEmpty(email.Text)) row.Controls.Add(email);
+            Label email = new UiLabel { Name = "account-email", Text = account.EmailMask ?? "", ForeColor = UiTheme.Muted,
+                AutoEllipsis = true, Margin = Padding.Empty };
+            if (!String.IsNullOrEmpty(email.Text))
+            {
+                email.AccessibleName = email.Text;
+                tips.SetToolTip(email, email.Text);
+                email.Size = email.GetPreferredSize(Size.Empty);
+                row.Controls.Add(email);
+            }
             return row;
         }
 
@@ -782,20 +789,32 @@ namespace QuotaTrayApp
                 Label errorLine = TextLine("", false);
                 errorLine.Name = "quota-error";
                 inner.Controls.Add(errorLine);
-                FlowLayoutPanel meters = Row(); meters.Name = "meters"; inner.Controls.Add(meters);
+                var summary = new UiPanel { Name = "account-quota-summary", Margin = Padding.Empty };
+                inner.Controls.Add(summary);
+                FlowLayoutPanel meters = Row();
+                meters.Name = "meters";
+                meters.AutoSize = false;
+                meters.FlowDirection = FlowDirection.TopDown;
+                meters.WrapContents = false;
+                summary.Controls.Add(meters);
+                var insights = new UiPanel { Name = "account-insights" };
+                summary.Controls.Add(insights);
                 var paceBar = new DailyPaceBar();
                 paceBar.Visible = false;
-                paceBar.Margin = Padding.Empty;
-                tips.SetToolTip(paceBar, T("按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"));
-                inner.Controls.Add(paceBar);
+                const string clockHint = "根据 7 天剩余额度和距恢复的天数估算。按 Windows 本地时间 00:00 换日，午夜后首次成功查询时更新。";
+                string explanation = L.T(clockHint);
+                paceBar.AccessibleDescription = explanation;
+                tips.SetToolTip(paceBar, explanation);
+                insights.Controls.Add(paceBar);
                 Label creditLine = TextLine("", false);
                 creditLine.Name = "reset-credits-line";
                 creditLine.Visible = false;
                 creditLine.Margin = Padding.Empty;
+                creditLine.TextAlign = ContentAlignment.MiddleLeft;
                 Font creditFont = new Font(Font.FontFamily, 9.2f);
                 creditLine.Font = creditFont;
                 creditLine.Disposed += delegate { creditFont.Dispose(); };
-                inner.Controls.Add(creditLine);
+                insights.Controls.Add(creditLine);
                 accountQuotaRows[account.Slot] = meters;
                 UpdateAccountQuota(meters, account);
             }
@@ -806,29 +825,53 @@ namespace QuotaTrayApp
             EqualizeActions(row);
             Inner(top).Controls.Add(row);
         }
+
+        private void LayoutAccountSummary(Control summary, int width)
+        {
+            Control meters = summary.Controls["meters"];
+            Control insights = summary.Controls["account-insights"];
+            var pace = (DailyPaceBar)insights.Controls["daily-pace-bar"];
+            Control credits = insights.Controls["reset-credits-line"];
+            bool stack = width < S(430);
+            int gap = S(20);
+            int left = stack ? width : (int)Math.Round((width - gap) * .54);
+            int right = stack ? width : width - gap - left;
+            int metersHeight = 0;
+            for (int i = 0; i < meters.Controls.Count; i++)
+            {
+                var meter = (QuotaMeter)meters.Controls[i];
+                int after = i + 1 < meters.Controls.Count ? S(8) : 0;
+                meter.Size = new Size(left, S(meter.HasActivity ? 79 : 60));
+                meter.Margin = new Padding(0, 0, 0, after);
+                metersHeight += meter.Height + after;
+            }
+            meters.Bounds = new Rectangle(0, 0, left, metersHeight);
+            pace.Bounds = new Rectangle(0, 0, right, S(37));
+            credits.MaximumSize = new Size(right, 0);
+            credits.MinimumSize = new Size(0, S(20));
+            credits.Location = new Point(0, pace.Available ? pace.Bottom : 0);
+            int insightsHeight = String.IsNullOrEmpty(credits.Text) ? (pace.Available ? pace.Bottom : 0) : credits.Bottom;
+            insights.Bounds = new Rectangle(stack ? 0 : left + gap, stack ? meters.Bottom + S(10) : 0,
+                right, insightsHeight);
+            summary.Size = new Size(width, insightsHeight > 0 ? Math.Max(meters.Bottom, insights.Bottom) : meters.Bottom);
+        }
+
         private bool UpdateAccountQuota(FlowLayoutPanel row, SettingsAccount account)
         {
-            Control errorLine = row.Parent.Controls["quota-error"];
+            Control inner = row.Parent.Parent;
+            Control insights = row.Parent.Controls["account-insights"];
+            Control errorLine = inner.Controls["quota-error"];
             string errorText = account.Failed ? T("查询失败，显示上次结果") : "";
             bool changed = errorLine.Text != errorText;
             errorLine.Text = errorText;
             errorLine.Visible = account.Failed;
 
-            DailyPaceBar paceBar = row.Parent.Controls["daily-pace-bar"] as DailyPaceBar;
-            if (paceBar != null)
-            {
-                bool showPace = account.DailyPaceProgress != null && account.DailyPaceProgress.Available;
-                paceBar.BackColor = row.BackColor;
-                paceBar.UpdateProgress(account.DailyPaceProgress, T("今日推荐用量"), T("仅参考"));
-                if (paceBar.Visible != showPace)
-                {
-                    paceBar.Visible = showPace;
-                    paceBar.Margin = showPace ? new Padding(0, S(8), 0, 0) : Padding.Empty;
-                    changed = true;
-                }
-            }
-
-            Label creditLine = row.Parent.Controls["reset-credits-line"] as Label;
+            var paceBar = (DailyPaceBar)insights.Controls["daily-pace-bar"];
+            bool wasAvailable = paceBar.Available;
+            paceBar.UpdateProgress(account.DailyPaceProgress, T("今日推荐用量"));
+            paceBar.Visible = paceBar.Available;
+            changed |= wasAvailable != paceBar.Available;
+            Label creditLine = insights.Controls["reset-credits-line"] as Label;
             if (creditLine != null)
             {
                 string creditText = "";
@@ -847,7 +890,6 @@ namespace QuotaTrayApp
                 {
                     creditLine.Text = creditText;
                     creditLine.Visible = showCredit;
-                    creditLine.Margin = showCredit ? new Padding(0, S(8), 0, 0) : Padding.Empty;
                     changed = true;
                 }
                 creditLine.Tag = creditWarning;
@@ -872,10 +914,18 @@ namespace QuotaTrayApp
                 bool superseded = window != null && window == shortWindow && longExhausted;
                 string title = window == null ? L.T("正在读取额度…") : window == shortWindow ? L.T("5 小时额度") :
                     L.F("{0} 天额度", QuotaWindow.Days(window.windowMins));
-                if (i < row.Controls.Count) ((QuotaMeter)row.Controls[i]).UpdateQuota(window, title, superseded);
+                QuotaActivity activity = window == null ? null : (account.Activities ?? QuotaActivities.Empty).For(window == longWindow);
+                if (i < row.Controls.Count)
+                {
+                    var meter = (QuotaMeter)row.Controls[i];
+                    bool hadActivity = meter.HasActivity;
+                    meter.UpdateQuota(window, title, superseded, activity);
+                    changed |= hadActivity != meter.HasActivity;
+                }
                 else
                 {
                     var meter = new QuotaMeter(window, title, superseded);
+                    meter.UpdateQuota(window, title, superseded, activity);
                     meter.BackColor = row.BackColor;
                     row.Controls.Add(meter);
                 }
@@ -1197,9 +1247,31 @@ namespace QuotaTrayApp
                 SettingsAccount current = account;
                 inner = Inner(Card(current.Slot));
                 inner.Controls.Add(AccountHeader(current));
-                inner.Controls.Add(LevelChoices("level-" + current.Slot, current.NotifyLevel,
-                    delegate(int value) { if (actions.SetAccountLevel != null) actions.SetAccountLevel(current.Slot, value); current.NotifyLevel = value;
-                        if (pendingGlobalLevel.HasValue) select(pendingGlobalLevel.Value); }, current.Slot));
+                Label levelError = HelpText("保存失败，请重试。", "level-error-" + current.Slot);
+                levelError.Visible = false;
+                FlowLayoutPanel accountChoices = null;
+                bool restoringLevel = false;
+                accountChoices = LevelChoices("level-" + current.Slot, current.NotifyLevel, delegate(int value)
+                {
+                    if (restoringLevel) return;
+                    bool saved = actions.SetAccountLevel != null && actions.SetAccountLevel(current.Slot, value);
+                    if (saved)
+                    {
+                        current.NotifyLevel = value;
+                        if (pendingGlobalLevel.HasValue) select(pendingGlobalLevel.Value);
+                    }
+                    else
+                    {
+                        restoringLevel = true;
+                        ((UiChoice)accountChoices.Controls[current.NotifyLevel + 1]).Checked = true;
+                        restoringLevel = false;
+                    }
+                    levelError.Visible = !saved;
+                    ResizeCards();
+                }, current.Slot);
+                accountChoices.Enabled = actions.SetAccountLevel != null;
+                inner.Controls.Add(accountChoices);
+                inner.Controls.Add(levelError);
                 var accountPace = new UiCheckBox
                 {
                     Name = "daily-pace-" + current.Slot,
@@ -1987,7 +2059,8 @@ namespace QuotaTrayApp
                 using (StringFormat fmt = new StringFormat(StringFormat.GenericTypographic))
                 using (Brush brush = new SolidBrush(color))
                 {
-                    fmt.Alignment = (flags & TextFormatFlags.HorizontalCenter) != 0 ? StringAlignment.Center : StringAlignment.Near;
+                    fmt.Alignment = (flags & TextFormatFlags.HorizontalCenter) != 0 ? StringAlignment.Center :
+                        (flags & TextFormatFlags.Right) != 0 ? StringAlignment.Far : StringAlignment.Near;
                     fmt.LineAlignment = (flags & TextFormatFlags.VerticalCenter) != 0 ? StringAlignment.Center : StringAlignment.Near;
                     fmt.Trimming = (flags & TextFormatFlags.EndEllipsis) != 0 ? StringTrimming.EllipsisCharacter : StringTrimming.None;
                     fmt.FormatFlags = (flags & TextFormatFlags.SingleLine) != 0 ? StringFormatFlags.NoWrap : 0;
@@ -3216,7 +3289,9 @@ namespace QuotaTrayApp
         private WindowInfo quota;
         private string title, reset, resetClock;
         private bool superseded;
-        private Font largeFont;
+        private QuotaActivity activity;
+        internal bool HasActivity { get { return activity != null; } }
+        private Font largeFont, activityFont;
         private FontFamily largeFontFamily;
         internal static bool Valid(WindowInfo w) { return w!=null && !Double.IsNaN(w.used) && !Double.IsInfinity(w.used) && w.used>=0 && w.used<=100 && w.windowMins>0; }
         // 设置页空间够用，倒计时后面补一条具体日期时间，免得机主要自己算到哪天几点。
@@ -3232,23 +3307,25 @@ namespace QuotaTrayApp
         internal QuotaMeter(WindowInfo quota, string title, bool superseded = false)
         {
             float s=UiTheme.SystemDpiScale();
-            Name="quota-meter"; Size=new Size(UiTheme.S(420,s),UiTheme.S(92,s)); Margin=new Padding(0);
+            Name="quota-meter"; Size=new Size(UiTheme.S(280,s),UiTheme.S(60,s)); Margin=new Padding(0);
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw,true);
             AccessibleRole = AccessibleRole.Graphic;
             UpdateQuota(quota, title, superseded);
         }
 
-        internal void UpdateQuota(WindowInfo window, string label, bool superseded = false)
+        internal void UpdateQuota(WindowInfo window, string label, bool superseded = false, QuotaActivity recent = null)
         {
             if (!Valid(window)) window = null;
             bool nextSuperseded = window != null && superseded;
             string nextReset = window == null ? L.T("暂无") : TrayContext.MultiTooltipCountdown(window.resetsAt);
             string nextClock = window == null ? "" : ResetClock(window.resetsAt);
-            if (title == label && reset == nextReset && resetClock == nextClock && this.superseded == nextSuperseded &&
+            if (title == label && reset == nextReset && resetClock == nextClock && this.superseded == nextSuperseded && activity == recent &&
                 (quota == null ? window == null : window != null && quota.used == window.used)) return;
             quota = window; title = label; reset = nextReset; resetClock = nextClock; this.superseded = nextSuperseded;
+            activity = recent;
             Text = title + " · " + (quota == null ? L.T("暂无") : L.F("剩余 {0}%", QuotaWindow.Remaining(quota.used)));
             AccessibleName = String.IsNullOrEmpty(resetClock) ? Text : Text + " · " + reset + " · " + resetClock;
+            AccessibleDescription = recent == null ? null : QuotaActivityVisual.Describe(recent);
             Invalidate();
         }
         protected override void OnPaint(PaintEventArgs e)
@@ -3258,17 +3335,19 @@ namespace QuotaTrayApp
             int remaining=quota==null ? 0 : QuotaWindow.Remaining(quota.used);
             Color color = quota == null ? UiTheme.Muted : superseded ? (UiTheme.Dark ? Color.FromArgb(102, 110, 122) : Color.FromArgb(158, 168, 178)) : UiTheme.QuotaColor(remaining);
             Color mutedInk = superseded ? (UiTheme.Dark ? Color.FromArgb(128, 136, 148) : Color.FromArgb(106, 114, 124)) : (UiTheme.IsGlass(this) ? UiTheme.GlassMuted : UiTheme.Muted);
-            UiTheme.DrawText(this,e.Graphics,title+" · "+L.T("剩余"),Font,new Rectangle(0,0,Width,UiTheme.S(22,s)),mutedInk,TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            int amountWidth = Math.Min(UiTheme.S(68, s), Width / 3);
+            UiTheme.DrawText(this,e.Graphics,title,Font,new Rectangle(0,0,Width - amountWidth,UiTheme.S(26,s)),mutedInk,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
             string amount=quota==null ? "—" : remaining+"%";
             if (largeFont == null || !Equals(largeFontFamily, Font.FontFamily))
             {
                 if (largeFont != null) largeFont.Dispose();
                 largeFontFamily = Font.FontFamily;
-                largeFont = new Font(largeFontFamily, 22f, FontStyle.Bold);
+                largeFont = new Font(largeFontFamily, 15f, FontStyle.Bold);
             }
-            Rectangle amountRect = new Rectangle(0, UiTheme.S(19, s), Width, UiTheme.S(40, s));
+            Rectangle amountRect = new Rectangle(Width - amountWidth, 0, amountWidth, UiTheme.S(26, s));
             Color amountColor = superseded ? mutedInk : (quota != null && remaining <= 0 ? UiTheme.QuotaInk(0) : UiTheme.TextColor);
-            UiTheme.DrawText(this, e.Graphics, amount, largeFont, amountRect, amountColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            UiTheme.DrawText(this, e.Graphics, amount, largeFont, amountRect, amountColor, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             if (superseded && quota != null)
             {
                 float textWidth;
@@ -3281,11 +3360,12 @@ namespace QuotaTrayApp
                 Color strikeColor = UiTheme.Dark ? Color.FromArgb(215, 144, 152, 164) : Color.FromArgb(210, 92, 100, 110);
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var strikePen = new Pen(strikeColor, Math.Max(1.8f, 2f * s)))
-                    e.Graphics.DrawLine(strikePen, amountRect.Left, strikeY, Math.Min(amountRect.Right, amountRect.Left + textWidth + UiTheme.S(2, s)), strikeY);
+                    e.Graphics.DrawLine(strikePen, Math.Max(amountRect.Left, amountRect.Right - textWidth - UiTheme.S(2, s)),
+                        strikeY, amountRect.Right, strikeY);
             }
-            Rectangle track=new Rectangle(0,UiTheme.S(61,s),Width,Math.Max(4,UiTheme.S(5,s))); UiTheme.QuotaGradient(e.Graphics,track,UiTheme.Input);
+            Rectangle track=new Rectangle(0,UiTheme.S(29,s),Width,Math.Max(4,UiTheme.S(5,s))); UiTheme.QuotaGradient(e.Graphics,track,UiTheme.Input);
             if(quota!=null) { int filled=(int)Math.Round(track.Width*remaining/100.0); if(filled>1) UiTheme.QuotaGradient(e.Graphics,new Rectangle(track.X,track.Y,filled,track.Height),color); }
-            Rectangle resetRow = new Rectangle(0, UiTheme.S(69, s), Width, UiTheme.S(22, s));
+            Rectangle resetRow = new Rectangle(0, UiTheme.S(37, s), Width, UiTheme.S(20, s));
             int clockWidth = 0;
             if (!String.IsNullOrEmpty(resetClock))
                 clockWidth = TextRenderer.MeasureText(e.Graphics, resetClock, Font, new Size(Width, resetRow.Height),
@@ -3297,10 +3377,27 @@ namespace QuotaTrayApp
             if (clockWidth > 0)
                 UiTheme.DrawText(this, e.Graphics, resetClock, Font, new Rectangle(clockLeft, resetRow.Top, clockWidth, resetRow.Height), mutedInk,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            if (activity != null)
+            {
+                if (activityFont == null) activityFont = QuotaActivityVisual.CreateDetailFont(Font);
+                Func<int, int> scale = delegate(int value) { return UiTheme.S(value, s); };
+                var rateRow = new Rectangle(0, scale(58), Width, scale(20));
+                int iconLeft = rateRow.Right - scale(QuotaActivityVisual.GlyphWidth);
+                QuotaActivityVisual.DrawBars(e.Graphics, iconLeft, rateRow.Top + rateRow.Height / 2, scale, activity.Bars);
+                rateRow.Width = Math.Max(1, iconLeft - scale(7));
+                UiTheme.DrawText(this, e.Graphics, AccessibleDescription, activityFont, rateRow, QuotaActivityVisual.AccountDetailInk(mutedInk),
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            }
+        }
+        protected override void OnFontChanged(EventArgs e)
+        {
+            if (activityFont != null) { activityFont.Dispose(); activityFont = null; }
+            base.OnFontChanged(e);
         }
         protected override void Dispose(bool disposing)
         {
             if (disposing && largeFont != null) { largeFont.Dispose(); largeFont = null; largeFontFamily = null; }
+            if (disposing && activityFont != null) { activityFont.Dispose(); activityFont = null; }
             base.Dispose(disposing);
         }
     }
@@ -3308,7 +3405,7 @@ namespace QuotaTrayApp
     internal sealed class DailyPaceBar : Control
     {
         private DailyPaceProgress progress;
-        private string titleText = "", valueText = "", hintText = "";
+        private string titleText = "", valueText = "";
         private Font rowFont, boldFont;
         private FontFamily cachedFamily;
         private Rectangle lastTrackBounds;
@@ -3317,41 +3414,39 @@ namespace QuotaTrayApp
         {
             float s = UiTheme.SystemDpiScale();
             Name = "daily-pace-bar";
-            Size = new Size(UiTheme.S(420, s), UiTheme.S(44, s));
+            Size = new Size(UiTheme.S(260, s), UiTheme.S(38, s));
             Margin = Padding.Empty;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             AccessibleRole = AccessibleRole.Graphic;
         }
 
-        internal int RemainingForTest { get { return progress == null || !progress.Available ? -1 : progress.RemainingPercent; } }
+        internal bool Available { get { return progress != null && progress.Available; } }
+        internal int RemainingForTest { get { return Available ? progress.RemainingPercent : -1; } }
         internal Rectangle TrackBoundsForTest()
         {
             if (!lastTrackBounds.IsEmpty) return lastTrackBounds;
             float s = UiTheme.DpiScaleOf(this);
             int th = Math.Max(4, UiTheme.S(5, s));
-            int tw = Math.Min(Width, Math.Max(UiTheme.S(120, s), (Width - UiTheme.S(10, s)) / 2));
-            return new Rectangle(0, UiTheme.S(32, s), tw, th);
+            return new Rectangle(0, UiTheme.S(29, s), Width, th);
         }
 
-        internal void UpdateProgress(DailyPaceProgress next, string title, string hint)
+        internal void UpdateProgress(DailyPaceProgress next, string title)
         {
             string nextTitle = title ?? "";
-            string nextHint = hint ?? "";
             string nextValue = "";
             if (next != null && next.Available)
             {
                 nextValue = next.RemainingPercent <= 0 ? "0%" : L.F("剩余 {0}%", next.RemainingPercent);
             }
-            bool same = titleText == nextTitle && hintText == nextHint && valueText == nextValue &&
+            bool same = titleText == nextTitle && valueText == nextValue &&
                 ((progress == null && next == null) ||
                  (progress != null && next != null && progress.Available == next.Available && progress.RemainingPercent == next.RemainingPercent));
             if (same) return;
             progress = next;
             titleText = nextTitle;
-            hintText = nextHint;
             valueText = nextValue;
             Text = String.IsNullOrEmpty(valueText) ? titleText : titleText + " · " + valueText;
-            AccessibleName = String.IsNullOrEmpty(hintText) ? Text : Text + " · " + hintText;
+            AccessibleName = Text;
             Invalidate();
         }
 
@@ -3373,57 +3468,23 @@ namespace QuotaTrayApp
             float s = UiTheme.DpiScaleOf(this);
             EnsureFonts();
 
-            Color dividerColor = UiTheme.Dark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 30, 40, 52);
-            using (var sep = new Pen(dividerColor, 1f))
-                e.Graphics.DrawLine(sep, 0, 0, Math.Max(0, Width - 1), 0);
-
-            int textTop = UiTheme.S(7, s);
-            int textHeight = UiTheme.S(20, s);
             int remain = Math.Max(0, Math.Min(100, progress.RemainingPercent));
             Color mutedInk = UiTheme.IsGlass(this) ? UiTheme.GlassMuted : UiTheme.Muted;
             Color valueInk = remain <= 0 ? UiTheme.QuotaInk(0) : UiTheme.TextColor;
             Font valFont = remain <= 0 ? boldFont : rowFont;
-            string midSep = " · ";
-            string hintSuffix = String.IsNullOrEmpty(hintText) ? "" : " · " + hintText;
-
-            e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            int titleW, sepW, valW;
+            int valW;
             using (var fmt = new StringFormat(StringFormat.GenericTypographic))
             {
                 fmt.FormatFlags |= StringFormatFlags.NoWrap;
-                titleW = (int)Math.Ceiling(e.Graphics.MeasureString(titleText, rowFont, PointF.Empty, fmt).Width);
-                sepW = (int)Math.Ceiling(e.Graphics.MeasureString(midSep, rowFont, PointF.Empty, fmt).Width);
-                valW = (int)Math.Ceiling(e.Graphics.MeasureString(valueText, valFont, PointF.Empty, fmt).Width);
+                valW = Math.Min(Width / 2, (int)Math.Ceiling(e.Graphics.MeasureString(valueText, valFont, PointF.Empty, fmt).Width) + UiTheme.S(5, s));
             }
-
-            int x = 0;
-            UiTheme.DrawText(this, e.Graphics, titleText, rowFont, new Rectangle(x, textTop, Math.Min(Width, titleW + UiTheme.S(4, s)), textHeight),
-                mutedInk, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
-            x += titleW;
-
-            if (x < Width)
-            {
-                UiTheme.DrawText(this, e.Graphics, midSep, rowFont, new Rectangle(x, textTop, Math.Max(1, Math.Min(Width - x, sepW + UiTheme.S(2, s))), textHeight),
-                    mutedInk, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
-                x += sepW;
-            }
-
-            if (x < Width)
-            {
-                UiTheme.DrawText(this, e.Graphics, valueText, valFont, new Rectangle(x, textTop, Math.Max(1, Math.Min(Width - x, valW + UiTheme.S(4, s))), textHeight),
-                    valueInk, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
-                x += valW;
-            }
-
-            if (!String.IsNullOrEmpty(hintSuffix) && x < Width)
-            {
-                UiTheme.DrawText(this, e.Graphics, hintSuffix, rowFont, new Rectangle(x, textTop, Math.Max(1, Width - x), textHeight),
-                    mutedInk, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-            }
-
-            int trackW = Math.Min(Width, Math.Max(UiTheme.S(120, s), (Width - UiTheme.S(10, s)) / 2));
+            int textHeight = UiTheme.S(26, s);
+            UiTheme.DrawText(this, e.Graphics, titleText, rowFont, new Rectangle(0, 0, Math.Max(1, Width - valW - UiTheme.S(6, s)), textHeight),
+                mutedInk, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            UiTheme.DrawText(this, e.Graphics, valueText, valFont, new Rectangle(Width - valW, 0, valW, textHeight),
+                valueInk, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             int trackH = Math.Max(4, UiTheme.S(5, s));
-            Rectangle track = new Rectangle(0, UiTheme.S(32, s), trackW, trackH);
+            Rectangle track = new Rectangle(0, UiTheme.S(29, s), Width, trackH);
             lastTrackBounds = track;
             UiTheme.QuotaGradient(e.Graphics, track, UiTheme.Input);
             if (remain > 0)
@@ -3443,6 +3504,64 @@ namespace QuotaTrayApp
                 cachedFamily = null;
             }
             base.Dispose(disposing);
+        }
+    }
+
+    internal static class QuotaActivityVisual
+    {
+        internal const int GlyphWidth = 18;
+
+        internal static Font CreateDetailFont(Font reference)
+        {
+            return new Font(reference.FontFamily, Math.Max(1f, reference.SizeInPoints - 1f), FontStyle.Regular);
+        }
+
+        internal static Color AccountDetailInk(Color adjacent)
+        {
+            return SystemInformation.HighContrast ? SystemColors.WindowText : UiTheme.Blend(adjacent, UiTheme.TextColor, 102);
+        }
+
+        internal static Color TipDetailInk(Color adjacent)
+        {
+            if (SystemInformation.HighContrast) return SystemColors.WindowText;
+            Color surface = UiTheme.Dark ? Color.FromArgb(44, 46, 50) : Color.FromArgb(223, 226, 230);
+            return UiTheme.Blend(surface, adjacent, 184);
+        }
+
+        internal static string Describe(QuotaActivity reading)
+        {
+            if (reading == null || reading.Elapsed <= TimeSpan.Zero) return L.T("等待额度对比");
+            double seconds = reading.Elapsed.TotalSeconds;
+            string delta = reading.UsedPoints < .1 ? "<0.1" : reading.UsedPoints.ToString("0.#");
+            if (seconds >= 86400)
+            {
+                string days = reading.Elapsed.TotalDays.ToString("0.#");
+                return reading.Bars == 0 ? L.F("近 {0} 天额度未变化", days) : L.F("近 {0} 天用掉 {1}%", days, delta);
+            }
+            string duration = seconds >= 3600 ? L.F("{0} 小时", reading.Elapsed.TotalHours.ToString("0.#")) :
+                seconds >= 60 ? L.F("{0} 分钟", reading.Elapsed.TotalMinutes.ToString("0.#")) :
+                L.F("{0} 秒", Math.Max(1, (int)Math.Round(seconds)));
+            return reading.Bars == 0 ? L.F("近 {0} 额度未变化", duration) : L.F("近 {0} 用掉 {1}%", duration, delta);
+        }
+
+        internal static void DrawBars(Graphics g, int x, int centerY, Func<int, int> scale, int level)
+        {
+            Color inactive = UiTheme.Dark ? Color.FromArgb(112, 180, 192, 194) : Color.FromArgb(76, 65, 81, 83);
+            Color lit = SystemInformation.HighContrast ? SystemColors.Highlight : LevelColor(level);
+            int bottom = centerY + scale(6);
+            using (var activeBrush = new SolidBrush(lit))
+            using (var quietBrush = new SolidBrush(inactive))
+                for (int i = 0; i < 3; i++)
+                {
+                    int h = scale(5 + 4 * i);
+                    int left = i == 0 ? 0 : scale(7 * i);
+                    g.FillRectangle(i < level ? activeBrush : quietBrush,
+                        x + left, bottom - h, scale(7 * i + 4) - left, h);
+                }
+        }
+        internal static Color LevelColor(int level)
+        {
+            return level >= 3 ? UiTheme.QuotaInk(0) : level == 2 ? UiTheme.QuotaInk(50) : UiTheme.QuotaInk(85);
         }
     }
 }
@@ -4550,6 +4669,7 @@ namespace QuotaTrayApp
     }
     internal sealed class QuotaTipLine
     {
+        internal QuotaActivity Activity;
         internal string Label;      // "5 小时" / "7 天"
         internal int Remaining;     // 0-100
         internal string Detail;     // "1 小时 45 分后恢复"
@@ -4583,16 +4703,18 @@ namespace QuotaTrayApp
 
         private readonly UiTrayMenu menu;
         private readonly uint id;
+        private readonly NotifyShell notifyShell;
         private Icon currentIcon;
         private string fallbackTip = "";
         private bool visible;
         private bool added;
+        private DateTime retryAfterUtc;
         private bool useCustom = true;
         private bool version4;
 
         internal IntPtr WindowHandle { get { return Handle; } }
         internal uint IconId { get { return id; } }
-        internal bool Visible { get { return visible; } }
+        internal bool IsRegistered { get { return added; } }
         internal bool CustomHoverEnabled { get { return version4 && useCustom; } }
         internal Icon Icon { get { return currentIcon; } }
         internal string Text { get { return fallbackTip ?? ""; } }
@@ -4604,7 +4726,7 @@ namespace QuotaTrayApp
         [StructLayout(LayoutKind.Sequential)] private struct RectNative { public int Left, Top, Right, Bottom; }
         [StructLayout(LayoutKind.Sequential)] private struct IconIdentifier { public int Size; public IntPtr Window; public uint Id; public Guid Guid; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct NotifyIconData
+        internal struct NotifyIconData
         {
             public uint Size;
             public IntPtr Window;
@@ -4626,9 +4748,12 @@ namespace QuotaTrayApp
         [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref IconIdentifier id, out RectNative rect);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int RegisterWindowMessage(string name);
 
-        internal NativeTrayIcon(UiTrayMenu menu)
+        internal delegate bool NotifyShell(uint command, ref NotifyIconData data);
+
+        internal NativeTrayIcon(UiTrayMenu menu, NotifyShell shell = null)
         {
             this.menu = menu;
+            notifyShell = shell ?? Shell_NotifyIconW;
             id = (uint)System.Threading.Interlocked.Increment(ref nextIconId);
             CreateHandle(new CreateParams { Caption = "QuotaTrayNativeIcon" });
         }
@@ -4647,6 +4772,11 @@ namespace QuotaTrayApp
             else RemoveFromShell();
         }
 
+        internal void RetryRegistration(DateTime nowUtc)
+        {
+            if (visible && !added && nowUtc >= retryAfterUtc) RegisterClean();
+        }
+
         internal void SetIcon(Icon nextIcon)
         {
             if (nextIcon == null) return;
@@ -4660,7 +4790,7 @@ namespace QuotaTrayApp
                 Flags = IconUpdateFlags,
                 Icon = nextIcon.Handle
             };
-            Shell_NotifyIconW(ModifyIcon, ref modify);
+            notifyShell(ModifyIcon, ref modify);
         }
 
         internal void SetFallbackTip(string tip)
@@ -4675,7 +4805,7 @@ namespace QuotaTrayApp
                 Flags = NifTip,
                 Tip = ClampTip(fallbackTip, 127)
             };
-            Shell_NotifyIconW(ModifyIcon, ref modify);
+            notifyShell(ModifyIcon, ref modify);
         }
 
         internal void DisableCustomHover()
@@ -4699,7 +4829,7 @@ namespace QuotaTrayApp
                 Info = ClampTip(text, 255),
                 InfoFlags = flags
             };
-            Shell_NotifyIconW(ModifyIcon, ref data);
+            notifyShell(ModifyIcon, ref data);
         }
 
         internal Rectangle GetBounds()
@@ -4726,7 +4856,7 @@ namespace QuotaTrayApp
         {
             if (Handle == IntPtr.Zero) return;
             var del = new NotifyIconData { Size = (uint)Marshal.SizeOf(typeof(NotifyIconData)), Window = Handle, Id = id };
-            Shell_NotifyIconW(DeleteIcon, ref del);
+            notifyShell(DeleteIcon, ref del);
             var data = new NotifyIconData
             {
                 Size = (uint)Marshal.SizeOf(typeof(NotifyIconData)),
@@ -4737,7 +4867,8 @@ namespace QuotaTrayApp
                 Icon = currentIcon != null ? currentIcon.Handle : IntPtr.Zero,
                 Tip = useCustom ? null : ClampTip(fallbackTip, 127)
             };
-            added = Shell_NotifyIconW(AddIcon, ref data);
+            added = notifyShell(AddIcon, ref data);
+            retryAfterUtc = DateTime.UtcNow.AddSeconds(1);
             version4 = added && useCustom && ApplyVersion(CustomTooltipVersion);
         }
 
@@ -4746,7 +4877,7 @@ namespace QuotaTrayApp
             version4 = false;
             if (!added || Handle == IntPtr.Zero) { added = false; return; }
             var del = new NotifyIconData { Size = (uint)Marshal.SizeOf(typeof(NotifyIconData)), Window = Handle, Id = id };
-            Shell_NotifyIconW(DeleteIcon, ref del);
+            notifyShell(DeleteIcon, ref del);
             added = false;
         }
 
@@ -4754,7 +4885,7 @@ namespace QuotaTrayApp
         {
             if (Handle == IntPtr.Zero) return false;
             var data = new NotifyIconData { Size = (uint)Marshal.SizeOf(typeof(NotifyIconData)), Window = Handle, Id = id, Version = version };
-            return Shell_NotifyIconW(SetVersion, ref data);
+            return notifyShell(SetVersion, ref data);
         }
 
         protected override void WndProc(ref Message m)
@@ -5035,6 +5166,7 @@ namespace QuotaTrayApp
     internal sealed class UiQuotaTip : Form
     {
         private const int Shadow = 9, PadX = 14, PadY = 10, RowHeight = 22, HeaderHeight = 20, PaceBarWidth = 5, PaceBarGap = 10;
+        private const int ActivityHeight = 20;
         private readonly System.Windows.Forms.Timer life = new System.Windows.Forms.Timer();
         private readonly UiLiveBackdrop backdrop;
         private NativeTrayIcon anchorIcon;
@@ -5081,7 +5213,8 @@ namespace QuotaTrayApp
             lastRenderAt = DateTime.MinValue;
             return true;
         }
-        internal void Present(NativeTrayIcon icon, string title, QuotaTipLine[] rows, Rectangle? placementAnchor = null, int? paceRemaining = null)
+        internal void Present(NativeTrayIcon icon, string title, QuotaTipLine[] rows, Rectangle? placementAnchor = null,
+            int? paceRemaining = null)
         {
             if (rows == null || rows.Length == 0) { Dismiss(); return; }
             DateTime now = DateTime.UtcNow;
@@ -5089,26 +5222,18 @@ namespace QuotaTrayApp
             if (Visible && anchorIcon == icon && (now - lastRenderAt).TotalMilliseconds < 120) { shownAt = now; return; }
             anchorIcon = icon;
             header = title ?? "";
+            AccessibleName = header;
             lines = rows;
             dailyPaceRemaining = paceRemaining.HasValue ? (int?)Math.Max(0, Math.Min(100, paceRemaining.Value)) : null;
+            AccessibleDescription = string.Join(" · ", rows.Where(row => row.Activity != null)
+                .Select(row => row.Label + " " + QuotaActivityVisual.Describe(row.Activity)));
             Rectangle anchor = placementAnchor ?? AnchorBounds(icon);
             lastAnchor = anchor;
             try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = (int)Math.Round(g.DpiX); } catch { }
             using (Font font = TipFont(9f))
             {
-                int width;
-                using (Graphics measure = Graphics.FromHwnd(IntPtr.Zero))
-                using (StringFormat mf = new StringFormat(StringFormat.GenericDefault))
-                {
-                    mf.FormatFlags |= StringFormatFlags.NoWrap;
-                    width = (int)Math.Ceiling(measure.MeasureString(header, font, PointF.Empty, mf).Width);
-                    foreach (QuotaTipLine line in rows)
-                        width = Math.Max(width, (int)Math.Ceiling(MeasureRow(measure, font, line, mf)));
-                }
-                int paceExtra = dailyPaceRemaining.HasValue ? Math.Max(4, ScalePixel(PaceBarWidth)) + ScalePixel(PaceBarGap) : 0;
-                Size size = new Size(width + paceExtra + ScalePixel(PadX) * 2 + ScalePixel(Shadow) * 2,
-                    ScalePixel(PadY) * 2 + ScalePixel(HeaderHeight) + rows.Length * ScalePixel(RowHeight) + ScalePixel(Shadow) * 2);
                 Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
+                Size size = MeasureCard(font, work.Width);
                 Rectangle target = UiPopup.Placement(size, anchor, work, true, ScalePixel(Shadow), ScalePixel(6));
                 if (Visible && Bounds != target) Hide();
                 Bounds = target;
@@ -5168,20 +5293,41 @@ namespace QuotaTrayApp
             dpi = testDpi;
             using (Font font = TipFont(9f))
             {
-                int width;
-                using (Graphics measure = Graphics.FromHwnd(IntPtr.Zero))
-                using (StringFormat mf = new StringFormat(StringFormat.GenericDefault))
-                {
-                    mf.FormatFlags |= StringFormatFlags.NoWrap;
-                    width = (int)Math.Ceiling(measure.MeasureString(header, font, PointF.Empty, mf).Width);
-                    foreach (QuotaTipLine line in lines)
-                        width = Math.Max(width, (int)Math.Ceiling(MeasureRow(measure, font, line, mf)));
-                }
-                int paceExtra = dailyPaceRemaining.HasValue ? Math.Max(4, ScalePixel(PaceBarWidth)) + ScalePixel(PaceBarGap) : 0;
-                Size = new Size(width + paceExtra + ScalePixel(PadX) * 2 + ScalePixel(Shadow) * 2,
-                    ScalePixel(PadY) * 2 + ScalePixel(HeaderHeight) + lines.Length * ScalePixel(RowHeight) + ScalePixel(Shadow) * 2);
+                Size = MeasureCard(font);
                 return Render(ScalePixel, font);
             }
+        }
+
+        private Size MeasureCard(Font font, int maxWindowWidth = int.MaxValue)
+        {
+            int width;
+            int height = ScalePixel(HeaderHeight);
+            using (var sample = new Bitmap(1, 1))
+            using (var format = new StringFormat(StringFormat.GenericDefault))
+            using (Font rateFont = QuotaActivityVisual.CreateDetailFont(font))
+            {
+                sample.SetResolution(dpi, dpi);
+                using (Graphics measure = Graphics.FromImage(sample))
+                {
+                    format.FormatFlags |= StringFormatFlags.NoWrap;
+                    width = Math.Min(ScalePixel(400), (int)Math.Ceiling(measure.MeasureString(header, font, PointF.Empty, format).Width));
+                    foreach (QuotaTipLine line in lines)
+                    {
+                        width = Math.Max(width, (int)Math.Ceiling(MeasureRow(measure, font, line, format)));
+                        height += ScalePixel(RowHeight);
+                        if (line.Activity != null)
+                        {
+                            string rate = QuotaActivityVisual.Describe(line.Activity);
+                            int label = (int)Math.Ceiling(measure.MeasureString(rate, rateFont, PointF.Empty, format).Width);
+                            width = Math.Max(width, label + ScalePixel(QuotaActivityVisual.GlyphWidth + 10));
+                            height += ScalePixel(ActivityHeight);
+                        }
+                    }
+                }
+            }
+            int paceExtra = dailyPaceRemaining.HasValue ? Math.Max(4, ScalePixel(PaceBarWidth)) + ScalePixel(PaceBarGap) : 0;
+            return new Size(Math.Min(maxWindowWidth, width + paceExtra + ScalePixel(PadX) * 2 + ScalePixel(Shadow) * 2),
+                ScalePixel(PadY) * 2 + height + ScalePixel(Shadow) * 2);
         }
         private static Font TipFont(float size) { return UiTheme.UiFont(size, FontStyle.Regular); }
         // Width must match how the row is drawn segment by segment, or the last
@@ -5223,6 +5369,7 @@ namespace QuotaTrayApp
         {
             int shadow = scale(Shadow);
             Bitmap bitmap = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            bitmap.SetResolution(dpi, dpi);
             using (Graphics g = Graphics.FromImage(bitmap))
             {
                 g.Clear(Color.Transparent);
@@ -5233,7 +5380,9 @@ namespace QuotaTrayApp
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
                 using (var format = new StringFormat(StringFormat.GenericDefault))
                 using (Font titleFont = TipFont(8.5f))
+                using (Font rateFont = QuotaActivityVisual.CreateDetailFont(font))
                 using (var muted = new SolidBrush(UiTheme.Dark ? UiBackdrop.PopupTextColor : Color.FromArgb(66, 76, 88)))
+                using (var rateInk = new SolidBrush(QuotaActivityVisual.TipDetailInk(muted.Color)))
                 using (var normal = new SolidBrush(UiBackdrop.PopupTextColor))
                 {
                     format.LineAlignment = StringAlignment.Center;
@@ -5244,8 +5393,8 @@ namespace QuotaTrayApp
                     {
                         int barW = Math.Max(4, scale(PaceBarWidth));
                         float barX = body.Left + scale(PadX);
-                        float barY = body.Top + scale(PadY + 2);
-                        float barH = Math.Max(barW * 2, body.Height - scale(PadY * 2 + 4));
+                        float barH = Math.Max(barW * 2, Math.Min(scale(68), body.Height - scale(2 * (PadY + 6))));
+                        float barY = body.Top + (body.Height - barH) / 2f;
                         RectangleF trackRect = new RectangleF(barX, barY, barW, barH);
                         Color trackBg = UiTheme.Dark ? Color.FromArgb(48, 255, 255, 255) : Color.FromArgb(36, 28, 36, 48);
                         Color trackRim = dailyPaceRemaining.Value <= 0
@@ -5318,6 +5467,15 @@ namespace QuotaTrayApp
                             }
                         }
                         y += scale(RowHeight);
+                        if (line.Activity != null)
+                        {
+                            int iconLeft = (int)Math.Floor(x + width) - scale(QuotaActivityVisual.GlyphWidth);
+                            int rateHeight = scale(ActivityHeight);
+                            QuotaActivityVisual.DrawBars(g, iconLeft, (int)y + rateHeight / 2, scale, line.Activity.Bars);
+                            g.DrawString(QuotaActivityVisual.Describe(line.Activity), rateFont, rateInk,
+                                new RectangleF(x, y, Math.Max(1, iconLeft - x - scale(7)), rateHeight), format);
+                            y += rateHeight;
+                        }
                     }
                 }
             }

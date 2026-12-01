@@ -15,7 +15,9 @@ const ERRORS = {
   cancelled:'操作已取消', server_error:'账号服务暂不可用', invalid_response:'账号服务返回异常',
   storage_error:'账号资料无法读写', codex_launch_failed:'Codex 查询程序无法启动'
 };
-class SafeError extends Error { constructor(code) { super(code); this.code = code; } }
+class SafeError extends Error {
+  constructor(code, rpcCode) { super(code); this.code = code; this.rpcCode = rpcCode; }
+}
 function fail(code) { throw new SafeError(code); }
 function safeId(s) { return typeof s === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(s); }
 function emailMask(email) {
@@ -243,7 +245,13 @@ class Rpc {
       const line = this.buffer.slice(0,i); this.buffer = this.buffer.slice(i+1);
       if (!line.trim()) continue;
       let m; try { m = JSON.parse(line); } catch (_) { return this.stop('invalid_response'); }
-      if (m && this.pending.has(m.id)) { const p = this.pending.get(m.id); this.pending.delete(m.id); if (m.error || !m.result || typeof m.result !== 'object') p.reject(new SafeError('server_error')); else p.resolve(m.result); }
+      if (m && this.pending.has(m.id)) {
+        const p = this.pending.get(m.id); this.pending.delete(m.id);
+        if (m.error || !m.result || typeof m.result !== 'object') {
+          const code = m.error && Number.isSafeInteger(m.error.code) ? m.error.code : undefined;
+          p.reject(new SafeError('server_error',code));
+        } else p.resolve(m.result);
+      }
       else if (m && m.method === 'account/login/completed') { if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.resolve(m.params); } else if (this.notices.length < 4) this.notices.push(m.params); else return this.stop('invalid_response'); }
     }
   }
@@ -449,7 +457,7 @@ async function run(command,slot,options = {}) {
     try {
       limits = await rpc.call('account/rateLimits/read', skipDetails ? { excludeResetCreditDetails: true } : {});
     } catch (err) {
-      if (skipDetails && err instanceof SafeError && err.code === 'server_error') {
+      if (skipDetails && err instanceof SafeError && err.rpcCode === -32602) {
         limits = await rpc.call('account/rateLimits/read', {});
       } else {
         throw err;

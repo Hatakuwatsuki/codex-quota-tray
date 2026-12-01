@@ -236,7 +236,7 @@ namespace QuotaTrayApp
         private readonly object processGate = new object();
         private Process activeProcess;
         private bool busy, closeWhenIdle;
-        private bool backgroundBusy;
+        private bool listingAccounts;
         private bool arrangingAccounts, layoutQueued;
         private volatile bool cancellationRequested;
         private bool exiting;
@@ -294,6 +294,7 @@ namespace QuotaTrayApp
                 accountList.Controls.Add(box);
                 Label who = new UiLabel();
                 who.AutoEllipsis = true;
+                who.TextChanged += delegate { who.AccessibleName = who.Text; };
                 who.SetBounds(CardInset, CardInset + CardTitleHeight, Math.Max(1, box.ClientSize.Width - CardInset * 2), LabelHeight);
                 box.Controls.Add(who);
                 identityLabels[i] = who;
@@ -459,15 +460,14 @@ namespace QuotaTrayApp
                 y += cardH + LayoutGap;
 
                 SetTextIfChanged(connectButtons[i], AccountText.T(slot.connected ? "更换账号" : "通过浏览器绑定"));
-                bool available = !busy || backgroundBusy;
                 SetVisibleIfChanged(currentButtons[i], showCurrent);
                 currentButtons[i].Enabled = showCurrent && !busy;
                 SetVisibleIfChanged(connectButtons[i], !pending);
-                connectButtons[i].Enabled = available && !pending;
+                connectButtons[i].Enabled = !busy && !pending;
                 SetVisibleIfChanged(checkButtons[i], slot.connected && !pending);
-                checkButtons[i].Enabled = available && slot.connected && !pending;
+                checkButtons[i].Enabled = !busy && slot.connected && !pending;
                 SetVisibleIfChanged(unbindButtons[i], slot.connected && !pending);
-                unbindButtons[i].Enabled = available && slot.connected && !pending;
+                unbindButtons[i].Enabled = !busy && slot.connected && !pending;
                 SetVisibleIfChanged(confirmButtons[i], pending);
                 SetVisibleIfChanged(cancelButtons[i], pending);
                 confirmButtons[i].Enabled = cancelButtons[i].Enabled = !busy && pending;
@@ -487,10 +487,9 @@ namespace QuotaTrayApp
                     if (slot.connected) RightAlignAction(unbindButtons[i], card, buttonY);
                 }
             }
-            SetVisibleIfChanged(cancelWork, busy && !backgroundBusy);
-            cancelWork.Enabled = !cancellationRequested;
-            discoverButton.Enabled = !busy;
-            locateButton.Enabled = !busy || backgroundBusy;
+            SetVisibleIfChanged(cancelWork, busy && !listingAccounts);
+            cancelWork.Enabled = busy && !listingAccounts && !cancellationRequested;
+            discoverButton.Enabled = locateButton.Enabled = !busy;
             LayoutFooter(y - LayoutGap);
             // 卡片左右各留 CardInset；出现竖向滚动条时把滚动条宽度扣掉，
             // 否则右侧会被滚动条吞掉一截，看起来左右不等宽。
@@ -676,7 +675,7 @@ namespace QuotaTrayApp
                 return;
             }
             busy = true;
-            backgroundBusy = command == "list" || command == "discover";
+            listingAccounts = command == "list";
             cancellationRequested = false;
             if (command != "list")
                 SetTextIfChanged(status, AccountText.T(command == "login" ? "请在官方网页完成登录，然后回到这里核对账号。" : "正在检查…"));
@@ -690,7 +689,7 @@ namespace QuotaTrayApp
                 Post(delegate
                 {
                     busy = false;
-                    backgroundBusy = false;
+                    listingAccounts = false;
                     if (closeWhenIdle) { Close(); return; }
                     if (cancellationRequested && command != "list")
                     {
@@ -880,8 +879,7 @@ namespace QuotaTrayApp
 
         private static string SafeEmailMask(string value)
         {
-            if (string.IsNullOrEmpty(value) || value.Length > 128) return "***";
-            return System.Text.RegularExpressions.Regex.IsMatch(value, @"^[A-Za-z0-9._%+\-]{0,2}\*{3,}@[A-Za-z0-9.\-]{1,100}$") ? value : "***";
+            return AccountEmailMask.Safe(value);
         }
 
         private static string SafePlan(string value)

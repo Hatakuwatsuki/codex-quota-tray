@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
@@ -60,7 +61,7 @@ namespace QuotaTrayApp
         private Version lastNotified;
         private Version autoAttempted;
         private string stagedFile;
-        private Version stagedVersion;
+        private ReleaseAsset stagedAsset;
         private bool autoDownloading;
         private bool autoInstalled;
 
@@ -131,21 +132,21 @@ namespace QuotaTrayApp
             return found;
         }
 
-        internal static Version ConsumeUpdatedVersion(string root)
+        internal static Version ConsumeUpdatedVersion(string root, Version runningVersion)
         {
             if (String.IsNullOrEmpty(root)) return null;
             string mark = Path.Combine(root, UpdatedMarkerName);
             if (!File.Exists(mark)) return null;
-            string raw = null;
             try
             {
-                raw = File.ReadAllText(mark).Trim();
+                string raw = File.ReadAllText(mark).Trim();
                 File.Delete(mark);
+                Version parsed;
+                return Version.TryParse(raw, out parsed) && parsed == runningVersion ? parsed : null;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            Version parsed;
-            return !String.IsNullOrEmpty(raw) && Version.TryParse(raw, out parsed) ? parsed : null;
+            return null;
         }
 
         internal static bool ShouldStartAutoDownload(bool autoEnabled, UpdateStatus status, ReleaseAsset available,
@@ -170,7 +171,7 @@ namespace QuotaTrayApp
             ReleaseAsset selected;
             lock (gate)
             {
-                if (!ShouldStartAutoDownload(autoEnabled, state, asset, autoAttempted, stagedVersion, autoDownloading, autoInstalled))
+                if (!ShouldStartAutoDownload(autoEnabled, state, asset, autoAttempted, StagedVersion, autoDownloading, autoInstalled))
                     return;
                 selected = asset;
                 autoAttempted = selected.Version;
@@ -191,7 +192,7 @@ namespace QuotaTrayApp
                     {
                         autoDownloading = false;
                         stagedFile = file;
-                        stagedVersion = selected.Version;
+                        stagedAsset = selected;
                         state = new UpdateStatus(UpdatePhase.Available, selected.Version);
                     }
                 }
@@ -208,18 +209,20 @@ namespace QuotaTrayApp
             });
         }
 
+        private Version StagedVersion { get { return stagedAsset == null ? null : stagedAsset.Version; } }
+
         internal bool TryAutoInstall(bool autoEnabled, bool uiBusy)
         {
-            Version targetVersion;
+            ReleaseAsset selected;
             string file;
             lock (gate)
             {
-                if (!CanRunAutoInstall(autoEnabled, uiBusy, state, current, stagedVersion, stagedFile, autoDownloading, autoInstalled))
+                if (!CanRunAutoInstall(autoEnabled, uiBusy, state, current, StagedVersion, stagedFile, autoDownloading, autoInstalled))
                     return false;
                 autoInstalled = true;
-                targetVersion = stagedVersion;
+                selected = stagedAsset;
                 file = stagedFile;
-                state = new UpdateStatus(UpdatePhase.Installing, targetVersion);
+                state = new UpdateStatus(UpdatePhase.Installing, selected.Version);
             }
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -230,7 +233,8 @@ namespace QuotaTrayApp
                         throw new IOException("The update cache is a redirected directory.");
                     string helper = Path.Combine(cache, HelperName);
                     File.Copy(executable, helper, true);
-                    string arguments = "--update-silent \"" + executable + "\" \"" + file + "\" \"" + targetVersion + "\"";
+                    string arguments = "--update-silent \"" + executable + "\" \"" + file + "\" " +
+                        selected.Version + " " + selected.Size.ToString(CultureInfo.InvariantCulture) + " " + selected.Digest;
                     using (Process next = Process.Start(new ProcessStartInfo(helper, arguments)
                         { WorkingDirectory = cache, UseShellExecute = false }))
                     {
@@ -247,25 +251,32 @@ namespace QuotaTrayApp
                     {
                         autoInstalled = false;
                         stagedFile = null;
-                        stagedVersion = null;
-                        state = new UpdateStatus(UpdatePhase.InstallFailed, targetVersion);
+                        stagedAsset = null;
+                        state = new UpdateStatus(UpdatePhase.InstallFailed, selected.Version);
                     }
                 }
             });
             return true;
         }
 
-        internal static void RunSilent(string helper, string target, string file, string versionText)
+        internal static void RunSilent(string helper, string target, string file, string versionText, string sizeText, string digest)
         {
             Version nextVersion;
+            long size;
             if (String.IsNullOrEmpty(helper) || String.IsNullOrEmpty(target) || String.IsNullOrEmpty(file) ||
-                String.IsNullOrEmpty(versionText) || !Version.TryParse(versionText, out nextVersion))
+                !Version.TryParse(versionText, out nextVersion) ||
+                !Int64.TryParse(sizeText, NumberStyles.None, CultureInfo.InvariantCulture, out size) ||
+                size <= 0 || size > MaxAssetSize || !IsDigest(digest))
                 return;
             Version previous = Path.IsPathRooted(target) ? PortableUpgrade.ReadVersion(target) : null;
             if (Path.GetFileName(helper) != HelperName || previous == null ||
                 previous != typeof(ReleaseUpdates).Assembly.GetName().Version || nextVersion <= previous)
                 return;
             string directory = Path.GetDirectoryName(helper);
+            string rootDir = Path.GetDirectoryName(directory);
+            string updatedMark = Path.Combine(rootDir, UpdatedMarkerName);
+            string download = null;
+            bool marked = false;
             try
             {
                 if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return;
@@ -273,18 +284,25 @@ namespace QuotaTrayApp
                 if (!fullDir.EndsWith(Path.DirectorySeparatorChar.ToString())) fullDir += Path.DirectorySeparatorChar;
                 string fullFile = Path.GetFullPath(file);
                 if (!fullFile.StartsWith(fullDir, StringComparison.OrdinalIgnoreCase) || !File.Exists(fullFile)) return;
-                if (PortableUpgrade.ReadVersion(fullFile) != nextVersion) return;
-                string rootDir = Path.GetDirectoryName(Path.GetDirectoryName(helper));
-                string updatedMark = Path.Combine(rootDir, UpdatedMarkerName);
-                PortableUpgrade.ApplyVerified(fullFile, target, previous, delegate
+                if ((File.GetAttributes(fullFile) & FileAttributes.ReparsePoint) != 0) return;
+                download = fullFile;
+                var expected = new ReleaseAsset { Version = nextVersion, Size = size, Digest = digest };
+                PortableUpgrade.ApplyVerified(download, target, previous, expected, delegate
                 {
+                    marked = true;
                     try { File.WriteAllText(updatedMark, nextVersion.ToString()); }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
-                });
+                }, delegate { if (marked) DeleteDownload(updatedMark); });
             }
-            catch { }
-            finally { DeleteDownload(file); }
+            catch (Exception error)
+            {
+                try { File.AppendAllText(Path.Combine(rootDir, "tray.log"), DateTime.Now.ToString("MM-dd HH:mm:ss", CultureInfo.InvariantCulture) +
+                    " GitHub 更新：" + error.Message + Environment.NewLine); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            finally { if (download != null) DeleteDownload(download); }
         }
 
         internal void Install()
@@ -365,7 +383,7 @@ namespace QuotaTrayApp
                                 dialog.Post(delegate { dialog.SetDownloading(selected.Version, percent); });
                             });
                             dialog.Post(dialog.SetInstalling);
-                            PortableUpgrade.ApplyVerified(file, target, previous, delegate
+                            PortableUpgrade.ApplyVerified(file, target, previous, selected, delegate
                             {
                                 dialog.Post(delegate { dialog.SetComplete(selected.Version, delegate { restart.Set(); }); });
                                 restart.WaitOne();
@@ -415,7 +433,8 @@ namespace QuotaTrayApp
                 if (file == null || file.name != name) continue;
                 if (file.state != "uploaded" || file.size <= 0 || file.size > MaxAssetSize ||
                     !String.Equals(file.browser_download_url, expected.AbsoluteUri, StringComparison.OrdinalIgnoreCase) ||
-                    file.digest == null || !Regex.IsMatch(file.digest, @"^sha256:[0-9a-fA-F]{64}$", RegexOptions.CultureInvariant))
+                    file.digest == null || !file.digest.StartsWith("sha256:", StringComparison.Ordinal) ||
+                    !IsDigest(file.digest.Substring(7)))
                     break;
                 return new ReleaseAsset { Version = version, Url = expected, Size = file.size, Digest = file.digest.Substring(7) };
             }
@@ -455,6 +474,11 @@ namespace QuotaTrayApp
                 if (!String.Equals(actual, selected.Digest, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("The release download failed its SHA-256 check.");
             }
+        }
+
+        private static bool IsDigest(string digest)
+        {
+            return digest != null && Regex.IsMatch(digest, @"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
         }
 
         private static HttpWebResponse OpenDownload(Uri url)
