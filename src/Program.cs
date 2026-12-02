@@ -27,11 +27,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
 [assembly: AssemblyVersion("1.9.71.0")]
+[assembly: AssemblyInformationalVersion(QuotaTrayApp.Program.ProductVersion)]
 
 namespace QuotaTrayApp
 {
     internal static class Program
     {
+        internal const string ProductVersion = "1.9.70.0";
+
         internal static string SettingsRequestName(string[] args)
         {
             string arg = args == null || args.Length == 0 ? "--settings" : args[0];
@@ -2874,7 +2877,7 @@ namespace QuotaTrayApp
         {
             Version updated = ReleaseUpdates.ConsumeUpdatedVersion(root, Assembly.GetExecutingAssembly().GetName().Version);
             if (updated == null) return;
-            accountToasts.Enqueue(null, L.T("额度显示器"), L.F("已更新到 {0}", updated), NoSound, updateNotice: true);
+            accountToasts.Enqueue(null, L.T("额度显示器"), L.F("已更新到 {0}", Program.ProductVersion), NoSound, updateNotice: true);
         }
         private bool IsUiBusyForUpdate()
         {

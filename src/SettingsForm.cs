@@ -202,8 +202,7 @@ namespace QuotaTrayApp
         }
         private string VersionCaption()
         {
-            return (actions.ReadVersion == null ? typeof(QuotaSettingsForm).Assembly.GetName().Version
-                : actions.ReadVersion()).ToString(4);
+            return actions.ReadVersion == null ? Program.ProductVersion : actions.ReadVersion().ToString(4);
         }
 
         internal QuotaSettingsForm(SettingsActions actions, string page)
