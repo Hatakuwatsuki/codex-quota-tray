@@ -13,7 +13,8 @@ const ERRORS = {
   identity_mismatch:'账号身份已改变', identity_unavailable:'无法确认账号身份',
   auth_failed:'账号授权失败', invalid_url:'授权地址不安全', timeout:'操作超时',
   cancelled:'操作已取消', server_error:'账号服务暂不可用', invalid_response:'账号服务返回异常',
-  storage_error:'账号资料无法读写', codex_launch_failed:'Codex 查询程序无法启动'
+  storage_error:'账号资料无法读写', codex_launch_failed:'Codex 查询程序无法启动',
+  codex_transport_closed:'与本机 Codex 查询程序的连接已关闭', rate_limited:'额度查询受到限流'
 };
 class SafeError extends Error {
   constructor(code, rpcCode) { super(code); this.code = code; this.rpcCode = rpcCode; }
@@ -223,13 +224,26 @@ function isolatedEnv(home) {
 }
 class Rpc {
   constructor(exe,home,spawn,abort,currentSource) {
-    this.pending = new Map(); this.notices = []; this.next = 1; this.buffer = ''; this.outputBytes = 0; this.closed = false;
+    this.pending = new Map(); this.notices = []; this.next = 1; this.buffer = ''; this.outputBytes = 0; this.processExited = false;
     const args = currentSource ? ['-c','model_provider="openai"','app-server','--stdio'] : ['-c','cli_auth_credentials_store="keyring"','-c','model_provider="openai"','app-server','--stdio'];
     this.proc = spawn(exe,args,{cwd:home,env:isolatedEnv(home),stdio:['pipe','pipe','pipe'],windowsHide:true});
-    this.exit = new Promise(resolve => { this.proc.once('exit',() => { this.closed = true; this.stop('server_error'); resolve(); }); this.proc.once('error',() => { this.closed = true; this.stop('codex_launch_failed'); resolve(); }); });
+    this.exit = new Promise(resolve => {
+      const exited = () => { this.processExited = true; resolve(); };
+      this.proc.once('exit',exited);
+      // A final RPC response can still arrive after the process has exited.
+      this.proc.once('close',() => { exited(); this.stop('codex_transport_closed'); });
+      this.proc.on('error',() => {
+        if (!this.proc.pid) {
+          exited();
+          this.stop('codex_launch_failed');
+        } else if (!this.processExited) this.stop('codex_transport_closed');
+      });
+    });
     this.proc.stdout.on('data',d => this.data(d));
+    this.proc.stdout.on('error',() => this.stop('codex_transport_closed'));
     this.proc.stderr.on('data',() => {});
-    this.proc.stdin.on('error',() => this.stop('server_error'));
+    this.proc.stderr.on('error',() => {});
+    this.proc.stdin.on('error',() => { if (!this.processExited) this.stop('codex_transport_closed'); });
     this.onAbort = () => this.stop(abort.reason instanceof SafeError ? abort.reason.code : 'cancelled');
     abort.addEventListener('abort',this.onAbort,{once:true});
     if (abort.aborted) this.onAbort();
@@ -249,7 +263,7 @@ class Rpc {
         const p = this.pending.get(m.id); this.pending.delete(m.id);
         if (m.error || !m.result || typeof m.result !== 'object') {
           const code = m.error && Number.isSafeInteger(m.error.code) ? m.error.code : undefined;
-          p.reject(new SafeError('server_error',code));
+          p.reject(new SafeError(code === 429 ? 'rate_limited' : 'server_error',code));
         } else p.resolve(m.result);
       }
       else if (m && m.method === 'account/login/completed') { if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.resolve(m.params); } else if (this.notices.length < 4) this.notices.push(m.params); else return this.stop('invalid_response'); }
@@ -258,13 +272,17 @@ class Rpc {
   call(method,params) {
     if (this.failure) return Promise.reject(new SafeError(this.failure));
     const id = this.next++;
-    return new Promise((resolve,reject) => { this.pending.set(id,{resolve,reject}); try { this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n'); } catch (_) { this.pending.delete(id); reject(new SafeError('server_error')); } });
+    return new Promise((resolve,reject) => { this.pending.set(id,{resolve,reject}); try { this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n'); } catch (_) { this.stop('codex_transport_closed'); } });
   }
-  async init() { await this.call('initialize',{clientInfo:{name:'quota-tray',version:'1.0.0'},capabilities:{experimentalApi:true}}); this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'initialized',params:{}})+'\n'); }
+  async init() {
+    await this.call('initialize',{clientInfo:{name:'quota-tray',version:'1.0.0'},capabilities:{experimentalApi:true}});
+    try { this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'initialized',params:{}})+'\n'); }
+    catch (_) { this.stop('codex_transport_closed'); throw new SafeError(this.failure); }
+  }
   notification() { if (this.failure) return Promise.reject(new SafeError(this.failure)); if (this.notices.length) return Promise.resolve(this.notices.shift()); return new Promise((resolve,reject) => { this.noticeWait = {resolve,reject}; }); }
   async close() {
-    if (!this.closed) { try { this.proc.kill(); } catch (_) {} }
-    if (this.closed) return true;
+    if (!this.processExited) { try { this.proc.kill(); } catch (_) {} }
+    if (this.processExited) return true;
     let timer;
     const result = await Promise.race([this.exit.then(() => true),new Promise(resolve => { timer = setTimeout(() => resolve(false),3000); })]);
     clearTimeout(timer);
@@ -334,6 +352,7 @@ async function requestCancel(root,slot) {
 async function run(command,slot,options = {}) {
   const emit = options.emit || (event => process.stdout.write(JSON.stringify(event)+'\n'));
   let lock, rpc, keepLock = false, timer, watch;
+  let phase = 'prepare';
   const abort = new AbortController();
   const externalAbort = () => abort.abort(new SafeError('cancelled'));
   if (options.signal) { if (options.signal.aborted) externalAbort(); else options.signal.addEventListener('abort',externalAbort,{once:true}); }
@@ -422,6 +441,7 @@ async function run(command,slot,options = {}) {
     watch = setInterval(() => { try { if (cancelled(lock)) abort.abort(new SafeError('cancelled')); } catch (_) { abort.abort(new SafeError('unsafe_path')); } },100);
     rpc = new Rpc(exe,home,options.spawn || childProcess.spawn,abort.signal,useCurrent);
     recordChild(lock,rpc.proc.pid);
+    phase = 'initialize';
     await rpc.init();
     if (command === 'discover' || command === 'bind-current') {
       const found = await identity(rpc);
@@ -441,6 +461,7 @@ async function run(command,slot,options = {}) {
       checkPlaintext();
       saveCandidate(found); return;
     }
+    phase = 'identity_before';
     const before = await identity(rpc);
     checkPlaintext();
     if (!same(before,selected.identity)) fail('identity_mismatch');
@@ -452,6 +473,7 @@ async function run(command,slot,options = {}) {
       state.accounts[slot] = confirmed; saveState(root,state);
       emit({event:'result',ok:true,slot,identity:publicIdentity(before)}); return;
     }
+    phase = 'rate_limits';
     const skipDetails = process.env.CODEX_QUOTA_CREDIT_DETAILS === '0';
     let limits;
     try {
@@ -468,6 +490,7 @@ async function run(command,slot,options = {}) {
     const primary = win(limits.rateLimits && limits.rateLimits.primary), secondary = win(limits.rateLimits && limits.rateLimits.secondary);
     if (!limits.rateLimits || typeof limits.rateLimits !== 'object' || (!primary && !secondary)) fail('invalid_response');
     const resetCredits = parseResetCredits(limits.rateLimitResetCredits);
+    phase = 'identity_after';
     const after = await identity(rpc);
     checkPlaintext();
     if (!same(before,after) || !same(after,entry.identity)) fail('identity_mismatch');
@@ -475,9 +498,12 @@ async function run(command,slot,options = {}) {
     if (resetCredits) out.resetCredits = resetCredits;
     emit(out);
   } catch(e) {
-    const code = e instanceof SafeError && ERRORS[e.code] ? e.code : 'storage_error';
+    let code = e instanceof SafeError && ERRORS[e.code] ? e.code : 'storage_error';
+    if (command !== 'query' && (code === 'codex_transport_closed' || code === 'rate_limited')) code = 'server_error';
     const out = {event:'result',ok:false}; if (SLOTS.includes(slot)) out.slot = slot;
-    out.code = code; out.error = ERRORS[code]; emit(out);
+    out.code = code; out.error = ERRORS[code];
+    if (command === 'query') out.failedPhase = phase;
+    emit(out);
   } finally {
     clearTimeout(timer); clearInterval(watch);
     if (rpc && !await rpc.close()) keepLock = true;

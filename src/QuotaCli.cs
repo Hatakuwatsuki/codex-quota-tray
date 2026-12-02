@@ -311,7 +311,8 @@ namespace QuotaTrayApp
                 case "window_expired": case "window_unavailable": case "timeout": case "cancelled": case "identity_mismatch":
                 case "not_connected": case "keyring_unavailable": case "busy": case "account_busy": case "store_busy":
                 case "no_quota_data": case "server_error": case "invalid_response": case "node_start_failed":
-                case "codex_launch_failed": case "auth_failed": case "client_error": return reason;
+                case "codex_launch_failed": case "codex_transport_closed": case "rate_limited":
+                case "auth_failed": case "client_error": return reason;
                 default: return "query_failed";
             }
         }

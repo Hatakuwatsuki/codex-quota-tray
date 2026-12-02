@@ -18,7 +18,7 @@ Windows 托盘工具。最多可查看五个已绑定的 Codex 或 ChatGPT 账�
 
 ## Agent 读取额度
 
-CLI 源码在这个仓库中，可独立编译。把生成的 `CodexQuotaTray-cli.exe` 放到额度显示器 EXE 同目录，或用 `--data-dir` 指定状态文件所在目录。
+发布页提供编译好的 CLI，也可以从源码独立编译。把 `CodexQuotaTray-cli.exe` 放到额度显示器 EXE 同目录，或用 `--data-dir` 指定状态文件所在目录。
 
 ```powershell
 .\CodexQuotaTray-cli.exe quota

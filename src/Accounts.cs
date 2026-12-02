@@ -173,6 +173,7 @@ namespace QuotaTrayApp
         public bool ok;
         public string slot;
         public string code;
+        public string failedPhase;
         public string error;
         public string authUrl;
         public string source;
@@ -896,7 +897,7 @@ namespace QuotaTrayApp
                 case "invalid_argument": case "missing_environment": case "unsafe_path": case "already_connected":
                 case "no_candidate": case "identity_unavailable": case "auth_failed": case "invalid_url":
                 case "server_error": case "invalid_response": case "storage_error": case "no_quota_data":
-                case "node_start_failed": case "codex_launch_failed":
+                case "node_start_failed": case "codex_launch_failed": case "codex_transport_closed": case "rate_limited":
                     return value;
                 default: return "client_error";
             }
@@ -909,6 +910,8 @@ namespace QuotaTrayApp
                 case "missing_environment": return AccountText.T("请先选择 Codex 查询程序，再识别当前登录或使用浏览器授权。");
                 case "node_start_failed": return L.T("连接运行时无法启动。请重新选择 Codex 查询程序，或安装 Node.js 后重试。");
                 case "codex_launch_failed": return L.T("无法启动所选的 Codex 查询程序，请重新选择。");
+                case "rate_limited": return L.T("额度服务已限流，稍后重试。");
+                case "codex_transport_closed":
                 case "server_error": return L.T("Codex 查询服务启动或握手失败。请检查 Codex 是否能正常运行。");
                 case "cancelled": return AccountText.T("操作已取消。");
                 case "timeout": return AccountText.T("连接超时，请重试。");

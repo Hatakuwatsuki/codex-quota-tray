@@ -26,7 +26,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
-[assembly: AssemblyVersion("1.9.71.0")]
+[assembly: AssemblyVersion("1.9.72.0")]
 [assembly: AssemblyInformationalVersion(QuotaTrayApp.Program.ProductVersion)]
 
 namespace QuotaTrayApp
@@ -823,6 +823,7 @@ namespace QuotaTrayApp
             En["重置券：{0} 张"] = "Reset passes: {0}";
             En["重置券：{0} 张 · 最近 {1} 过期"] = "Reset passes: {0} · next expires {1}";
             En["剩余 {0}%"] = "{0}% left";
+            En["剩余不足 1%"] = "<1% left";
             En["已耗尽"] = "used up";
             En["恢复：{0}"] = "Resets: {0}";
             En["暂无数据"] = "No data";
@@ -857,6 +858,7 @@ namespace QuotaTrayApp
             Ja["重置券：{0} 张"] = "リセット券：{0}枚";
             Ja["重置券：{0} 张 · 最近 {1} 过期"] = "リセット券：{0}枚・最短 {1} まで";
             Ja["剩余 {0}%"] = "残り{0}%";
+            Ja["剩余不足 1%"] = "残り1%未満";
             Ja["已耗尽"] = "使い切り";
             Ja["恢复：{0}"] = "リセット: {0}";
             Ja["暂无数据"] = "データなし";
@@ -904,12 +906,14 @@ namespace QuotaTrayApp
             En["查询无输出"] = "Query returned nothing";
             En["返回格式异常"] = "Unexpected response format";
             En["查询失败，稍后重试"] = "Query failed, will retry";
+            En["额度服务已限流，稍后重试。"] = "The quota service has limited requests. Try again later.";
 
             Ja["找不到 quota.js"] = "quota.js が見つかりません";
             Ja["查询超时"] = "タイムアウトしました";
             Ja["查询无输出"] = "応答がありません";
             Ja["返回格式异常"] = "応答の形式が想定外です";
             Ja["查询失败，稍后重试"] = "取得に失敗しました。後で再試行します";
+            Ja["额度服务已限流，稍后重试。"] = "利用枠の取得が制限されています。しばらくしてから再試行してください。";
 
             // ---------- 桌面快捷方式 ----------
             En["额度显示器.lnk"] = "Codex Quota.lnk";
@@ -1383,9 +1387,9 @@ namespace QuotaTrayApp
     {
         public string name = "";
         public int[] thresholds = new int[0];
-        internal bool Weekly;
+        internal double WindowMinutes;
 
-        private double ResetToleranceSeconds { get { return Weekly ? QuotaWindow.WeeklyResetToleranceSeconds : 1.0; } }
+        private double ResetToleranceSeconds { get { return QuotaWindow.WindowDeadlineTolerance(WindowMinutes); } }
 
         private const double MinUsedForRecovery = 1.0;
         private double lastUsed = -1;
@@ -1447,7 +1451,7 @@ namespace QuotaTrayApp
             }
 
             bool hasResetTimes = lastReset > 0 && resetsAt > 0;
-            bool largeDrop = !Weekly && lastUsed >= 0 && used + 30 < lastUsed;
+            bool largeDrop = WindowMinutes != QuotaWindow.WeeklyMinutes && lastUsed >= 0 && used + 30 < lastUsed;
             bool reset = confirmedNewWindow || (hasResetTimes && Math.Abs(resetsAt - lastReset) > ResetToleranceSeconds) || largeDrop;
             if (reset)
             {
@@ -1469,7 +1473,7 @@ namespace QuotaTrayApp
             if (baseline) return 0;
 
             // 用光了：单独一档，不走阈值表，因为文案和提示音都不一样
-            if (prev < 100.0 && used >= 100.0 && !emptyFired)
+            if (!QuotaWindow.IsExhausted(prev) && QuotaWindow.IsExhausted(used) && !emptyFired)
             {
                 emptyFired = true;
                 Exhausted = true;
@@ -1528,6 +1532,7 @@ namespace QuotaTrayApp
         private const int FrameMs = 15;
 
         internal Action<Action> SynchronizeSlideIn { private get; set; }
+        internal Action EnteredWorkArea { private get; set; }
 
         public ToastForm(string title, string body, string slot = null, string email = null)
             : this(title, body, slot, email, null)
@@ -1668,8 +1673,15 @@ namespace QuotaTrayApp
 
             if (animIn)
             {
-                int x = (int)Math.Round(Screen.PrimaryScreen.WorkingArea.Right + (endX - Screen.PrimaryScreen.WorkingArea.Right) * eased);
+                Rectangle work = Screen.PrimaryScreen.WorkingArea;
+                int x = (int)Math.Round(work.Right + (endX - work.Right) * eased);
                 Location = new Point(x, yPos);
+                if (EnteredWorkArea != null && Visible && work.IntersectsWith(Bounds))
+                {
+                    Action entered = EnteredWorkArea;
+                    EnteredWorkArea = null;
+                    entered();
+                }
                 if (t >= 1.0)
                 {
                     anim.Stop();
@@ -3077,7 +3089,15 @@ namespace QuotaTrayApp
             AccountToastEntry next = accountToasts.Take(toast != null && !toast.IsDisposed);
             if (next == null) return;
             string title = next.Slot == null && !next.UpdateNotice ? next.Label + " · " + L.T("额度提醒") : next.Label;
-            ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.DailyPaceRemaining, next.UpdateNotice, next.Activity);
+            Action enteredWorkArea = null;
+            if (DisplayPolicy.ValidSlot(next.Slot))
+                enteredWorkArea = delegate
+                {
+                    Log("quota-toast-shown " + next.Slot + " " + next.Kind + " " +
+                        (next.LongWindow.HasValue ? (next.LongWindow.Value ? "long" : "short") : "account"));
+                };
+            ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.DailyPaceRemaining, next.UpdateNotice,
+                next.Activity, enteredWorkArea);
         }
 
         internal void SetMultiMode(bool enabled, bool preservePendingToasts = false)
@@ -3243,6 +3263,11 @@ namespace QuotaTrayApp
         {
             return trayMenu != null && trayMenu.PopupVisible;
         }
+        internal static string QuotaRemainingText(double used)
+        {
+            return QuotaWindow.RoundsToZeroRemaining(used) ? L.T("剩余不足 1%") : L.F("剩余 {0}%", QuotaWindow.Remaining(used));
+        }
+
         internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess,
             QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
         {
@@ -3255,7 +3280,7 @@ namespace QuotaTrayApp
             {
                 bool longExhausted = false;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
-                    if (w != null && QuotaWindow.IsLong(w.windowMins) && QuotaWindow.Remaining(w.used) <= 0 &&
+                    if (w != null && QuotaWindow.IsLong(w.windowMins) && QuotaWindow.IsExhausted(w.used) &&
                         (freshness == null || freshness.LongError == null))
                         longExhausted = true;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
@@ -3268,6 +3293,7 @@ namespace QuotaTrayApp
                     {
                         Label = isLong ? L.F("{0} 天", QuotaWindow.Days(w.windowMins)) : L.T("5 小时"),
                         Remaining = QuotaWindow.Remaining(w.used),
+                        RoundedZero = QuotaWindow.RoundsToZeroRemaining(w.used),
                         Detail = failed ? null : windowError == null ? MultiTooltipCountdown(w.resetsAt) :
                             QuotaWindowLastRead(windowError, freshness.LastSuccessFor(isLong)),
                         Superseded = !stale && !isLong && longExhausted,
@@ -3515,7 +3541,7 @@ namespace QuotaTrayApp
 
         // 自绘弹窗，按设置决定是否在滑入时播放提示音
         private void ShowToast(string title, string body, string soundFile, string slot = null, string emailMask = null,
-            int? dailyPaceRemaining = null, bool updateNotice = false, QuotaActivity activity = null)
+            int? dailyPaceRemaining = null, bool updateNotice = false, QuotaActivity activity = null, Action enteredWorkArea = null)
         {
             try
             {
@@ -3525,6 +3551,7 @@ namespace QuotaTrayApp
                     toast = null;
                 }
                 toast = new ToastForm(title, body, slot, emailMask, dailyPaceRemaining, updateNotice, activity: activity);
+                toast.EnteredWorkArea = enteredWorkArea;
                 if (soundFile != NoSound) AttachToastSound(toast, root, soundFile, Log, settings.notifySound, settings.notifyVolume);
                 toast.Show();
             }

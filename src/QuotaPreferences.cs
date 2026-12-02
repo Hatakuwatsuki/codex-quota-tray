@@ -81,12 +81,19 @@ namespace QuotaTrayApp
     internal static class QuotaWindow
     {
         internal const int DayMinutes = 1440;
+        internal const int FiveHourMinutes = 5 * 60;
         internal const int WeeklyMinutes = 7 * DayMinutes;
         internal const double WeeklyResetToleranceSeconds = 60.0;
+        internal static double WindowDeadlineTolerance(double windowMins)
+        {
+            return windowMins == FiveHourMinutes || windowMins == WeeklyMinutes ? WeeklyResetToleranceSeconds : 1.0;
+        }
         internal static bool IsLong(double windowMins) { return windowMins >= DayMinutes; }
         internal static int Days(double windowMins) { return Math.Max(1, (int)Math.Round(windowMins / (double)DayMinutes)); }
         internal static int DisplayUsed(double used) { return Math.Max(0, Math.Min(100, (int)Math.Round(used))); }
         internal static int Remaining(double used) { return 100 - DisplayUsed(used); }
+        internal static bool IsExhausted(double used) { return used == 100.0; }
+        internal static bool RoundsToZeroRemaining(double used) { return used < 100.0 && Remaining(used) == 0; }
     }
 
     internal sealed class DailyPaceDecision
@@ -346,8 +353,11 @@ namespace QuotaTrayApp
 
         private static bool SameWindow(WindowInfo previous, WindowInfo current)
         {
-            return previous != null && current != null && previous.windowMins == current.windowMins &&
-                Math.Abs(previous.resetsAt - current.resetsAt) <= 1.0 && current.used >= previous.used;
+            if (previous == null || current == null || previous.windowMins != current.windowMins || !(current.used >= previous.used))
+                return false;
+            if (previous.resetsAt == 0 || current.resetsAt == 0) return previous.resetsAt == current.resetsAt;
+            return previous.resetsAt > 0 && current.resetsAt > 0 &&
+                Math.Abs(previous.resetsAt - current.resetsAt) <= QuotaWindow.WindowDeadlineTolerance(current.windowMins);
         }
 
         internal QuotaActivities Activities { get; private set; }
@@ -684,7 +694,7 @@ namespace QuotaTrayApp
             decision.DailyBudget = dailyBudget;
 
             if (!enabled) decision.Reason = "disabled";
-            else if (QuotaWindow.Remaining(used) <= 0) decision.Reason = "exhausted";
+            else if (QuotaWindow.IsExhausted(used)) decision.Reason = "exhausted";
             else if (resetAt - now <= SecondsPerDay) decision.Reason = "final_day";
             else if (state.NotifiedDayKey == dayKey) decision.Reason = "already_notified";
             else if (dailyBudget > 0.0 && decision.TodayUsed + 1e-6 >= dailyBudget)
@@ -714,7 +724,7 @@ namespace QuotaTrayApp
             PacePeriod period = Period(resetAt, originAt, nowUtc.ToUnixTimeSeconds());
             if (period.DaysLeft == 0) return new DailyPaceProgress { Available = false };
             double remaining = Math.Max(0.0, Math.Min(100.0, 100.0 - longWindow.used));
-            if (QuotaWindow.Remaining(longWindow.used) <= 0 || remaining <= 0.0)
+            if (QuotaWindow.IsExhausted(longWindow.used))
             {
                 return new DailyPaceProgress
                 {
