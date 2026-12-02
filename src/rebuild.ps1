@@ -2,7 +2,8 @@
 param(
     [string]$OutName = 'CodexQuotaTray.exe',
     [switch]$UpdateShortcut,
-    [switch]$ToastPreview
+    [switch]$ToastPreview,
+    [switch]$Cli
 )
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -10,6 +11,19 @@ $project = Split-Path -Parent $dir
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $build = Join-Path $project 'build'
 [IO.Directory]::CreateDirectory($build) | Out-Null
+if ($Cli) {
+    if ($UpdateShortcut -or $ToastPreview) { throw 'CLI 编译不能同时更新桌面快捷方式或生成弹窗样本。' }
+    if (!$PSBoundParameters.ContainsKey('OutName')) { $OutName = 'CodexQuotaTray-cli.exe' }
+    if ($OutName -ne [IO.Path]::GetFileName($OutName) -or $OutName -in 'CodexQuotaTray.exe', '额度显示器.exe') {
+        throw 'CLI 输出必须是 build 目录内单独的文件名。'
+    }
+    if (-not (Test-Path -LiteralPath $csc)) { throw '找不到.NET Framework 4编译器。' }
+    $cliOutput = Join-Path $build $OutName
+    & $csc /nologo /target:exe /main:QuotaTrayApp.QuotaCli "/out:$cliOutput" /r:System.Web.Extensions.dll (Join-Path $dir 'QuotaCli.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'CLI 编译失败。' }
+    Write-Host "编译完成：$cliOutput"
+    return
+}
 $out = Join-Path $build $OutName
 $previewFlags = @()
 if ($ToastPreview) {
