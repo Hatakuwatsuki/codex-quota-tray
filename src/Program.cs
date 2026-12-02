@@ -26,7 +26,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
-[assembly: AssemblyVersion("1.9.70.0")]
+[assembly: AssemblyVersion("1.9.71.0")]
 
 namespace QuotaTrayApp
 {
@@ -605,6 +605,9 @@ namespace QuotaTrayApp
                 { "额度查询失败", "Quota update failed", "残量の更新に失敗しました" },
                 { "网络未连接", "Offline", "ネットワーク未接続" },
                 { "等待刷新额度", "Waiting for fresh quota", "残量の更新待ち" },
+                { "额度尚未更新", "Quota update delayed", "残量の更新が遅れています" },
+                { "等待确认重置", "Waiting for reset", "リセットの確認待ち" },
+                { "暂未读到该额度", "Quota window unavailable", "この利用枠を読み取れません" },
                 { "最后成功", "Last success", "最終成功" },
                 { "上次额度", "Last known quota", "前回の残量" },
                 { "暂无", "None yet", "まだありません" },
@@ -1554,7 +1557,6 @@ namespace QuotaTrayApp
             FormBorderStyle = FormBorderStyle.None;
             AutoScaleMode = AutoScaleMode.None;
             ShowInTaskbar = false;
-            TopMost = true;
             StartPosition = FormStartPosition.Manual;
             ClientSize = new Size(UiTheme.S(updateNotice ? 188 : CardW, dpiScale),
                 UiTheme.S(updateNotice ? 73 : CardH, dpiScale));
@@ -1581,6 +1583,23 @@ namespace QuotaTrayApp
 
         // 不抢焦点：弹出来的时候仍然可以继续打字
         protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            UiLayeredSurface.SetTopmostWithoutActivation(Handle);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // Windows can ask despite WS_EX_NOACTIVATE when active window tracking is enabled.
+            if (m.Msg == 0x0021) // WM_MOUSEACTIVATE
+            {
+                m.Result = (IntPtr)3; // MA_NOACTIVATE, keep the click that dismisses the toast.
+                return;
+            }
+            base.WndProc(ref m);
+        }
 
         protected override CreateParams CreateParams
         {
@@ -2913,26 +2932,34 @@ namespace QuotaTrayApp
             actions.SaveDisplay = delegate(string[] slots, string desktop) { return multiAccounts != null && multiAccounts.SaveDisplay(slots, desktop); };
             actions.SetAccountLevel = delegate(string slot, int level) {
                 if (!settings.SetAccountLevel(root, slot, level)) return false;
-                accountToasts.Remove(slot);
+                accountToasts.RemoveQuotaTiers(slot);
                 if (multiAccounts != null) multiAccounts.ResetReminder(slot);
                 return true;
             };
             actions.ApplyGlobalLevel = ApplyGlobalNotifyLevel;
             actions.ApplyGlobalDailyPace = delegate(bool enabled)
             {
-                return settings.ApplyGlobalDailyPace(root, enabled);
+                if (!settings.ApplyGlobalDailyPace(root, enabled)) return false;
+                if (!enabled) accountToasts.RemoveDailyPace(null);
+                return true;
             };
             actions.SetAccountDailyPace = delegate(string slot, bool enabled)
             {
-                return settings.SetAccountDailyPace(root, slot, enabled);
+                if (!settings.SetAccountDailyPace(root, slot, enabled)) return false;
+                if (!enabled) accountToasts.RemoveDailyPace(slot);
+                return true;
             };
             actions.ApplyGlobalResetCredit = delegate(bool enabled)
             {
-                return settings.ApplyGlobalResetCredit(root, enabled);
+                if (!settings.ApplyGlobalResetCredit(root, enabled)) return false;
+                if (!enabled) accountToasts.RemoveVouchers(null);
+                return true;
             };
             actions.SetAccountResetCredit = delegate(string slot, bool enabled)
             {
-                return settings.SetAccountResetCredit(root, slot, enabled);
+                if (!settings.SetAccountResetCredit(root, slot, enabled)) return false;
+                if (!enabled) accountToasts.RemoveVouchers(slot);
+                return true;
             };
             actions.SetNotifySound = delegate(bool enabled)
             {
@@ -3050,7 +3077,7 @@ namespace QuotaTrayApp
             ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.DailyPaceRemaining, next.UpdateNotice, next.Activity);
         }
 
-        internal void SetMultiMode(bool enabled)
+        internal void SetMultiMode(bool enabled, bool preservePendingToasts = false)
         {
             multiMode = enabled;
             if (enabled) MultiDiscoveryComplete();
@@ -3058,7 +3085,7 @@ namespace QuotaTrayApp
             if (!enabled)
             {
                 SetMultiTrayAvailable(false);
-                accountToasts.Clear();
+                if (!preservePendingToasts) accountToasts.Clear();
                 viewAccountLabel = "";
                 viewAccountSlot = null;
                 notifyTiered = null;
@@ -3156,7 +3183,15 @@ namespace QuotaTrayApp
         {
             if (error == "network_unavailable") return L.T("网络未连接");
             if (error == "awaiting_reconnect") return L.T("等待刷新额度");
+            if (error == "refresh_delayed") return L.T("额度尚未更新");
+            if (error == "window_expired") return L.T("等待确认重置");
+            if (error == "window_unavailable") return L.T("暂未读到该额度");
             return L.T("更新失败");
+        }
+
+        internal static string QuotaWindowLastRead(string error, DateTime lastSuccess)
+        {
+            return L.T("上次额度") + " · " + QuotaReadStatus(error) + " · " + QuotaLastSuccess(lastSuccess);
         }
 
         private void LoadMultiView(ConnectionReply reply, string label, string error, DateTime success)
@@ -3189,11 +3224,14 @@ namespace QuotaTrayApp
             UpdateDesktopIcon(shortWindow == null ? -1 : shortWindow.used, longWindow == null ? -1 : longWindow.used);
         }
 
-        internal void ShowMultiToast(string slot, string plan, string body, string soundFile, string emailMask,
-            int? dailyPaceRemaining = null, QuotaActivity activity = null)
+        internal void ShowMultiToasts(string slot, IList<AccountToastEntry> alerts, QuotaToastReading shortReading,
+            QuotaToastReading longReading, bool vouchersEmpty)
         {
-            accountToasts.Enqueue(slot, plan, body, soundFile, emailMask, dailyPaceRemaining, activity: activity);
+            accountToasts.AddAccountSample(slot, alerts, shortReading, longReading, vouchersEmpty);
         }
+
+        internal void SuspendPendingQuotaToasts(string slot, bool? longWindow = null) { accountToasts.SuspendQuota(slot, longWindow); }
+        internal void RemovePendingAccountToasts(string slot) { accountToasts.Remove(slot); }
 
         private UiQuotaTip quotaTip;
         private UiTrayMenu trayMenu;
@@ -3202,7 +3240,8 @@ namespace QuotaTrayApp
         {
             return trayMenu != null && trayMenu.PopupVisible;
         }
-        internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess, QuotaActivities activities = null)
+        internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess,
+            QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
         {
             var rows = new System.Collections.Generic.List<QuotaTipLine>();
             bool failed = error != null && error != "not_checked";
@@ -3213,31 +3252,36 @@ namespace QuotaTrayApp
             {
                 bool longExhausted = false;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
-                    if (w != null && QuotaWindow.IsLong(w.windowMins) && QuotaWindow.Remaining(w.used) <= 0)
+                    if (w != null && QuotaWindow.IsLong(w.windowMins) && QuotaWindow.Remaining(w.used) <= 0 &&
+                        (freshness == null || freshness.LongError == null))
                         longExhausted = true;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
                 {
                     if (w == null) continue;
                     bool isLong = QuotaWindow.IsLong(w.windowMins);
+                    string windowError = freshness == null ? null : freshness.ErrorFor(isLong);
+                    bool stale = failed || windowError != null;
                     rows.Add(new QuotaTipLine
                     {
                         Label = isLong ? L.F("{0} 天", QuotaWindow.Days(w.windowMins)) : L.T("5 小时"),
                         Remaining = QuotaWindow.Remaining(w.used),
-                        Detail = failed ? null : MultiTooltipCountdown(w.resetsAt),
-                        Superseded = !isLong && longExhausted,
-                        Activity = failed || activities == null ? null : activities.For(isLong)
+                        Detail = failed ? null : windowError == null ? MultiTooltipCountdown(w.resetsAt) :
+                            QuotaWindowLastRead(windowError, freshness.LastSuccessFor(isLong)),
+                        Superseded = !stale && !isLong && longExhausted,
+                        Historical = stale,
+                        Activity = stale || activities == null ? null : activities.For(isLong)
                     });
                 }
             }
             return rows.ToArray();
         }
         internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
-            int? dailyPaceRemaining = null, QuotaActivities activities = null)
+            int? dailyPaceRemaining = null, QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
         {
             if (QuotaTipBlockedByMenu()) return true;
             try
             {
-                QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess, activities);
+                QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess, activities, freshness);
                 if (rows.Length == 0) { HideQuotaTip(); return true; }
                 if (quotaTip == null || quotaTip.IsDisposed) quotaTip = new UiQuotaTip();
                 quotaTip.Present(icon, header, rows, null, error == null ? dailyPaceRemaining : null);
@@ -3252,10 +3296,10 @@ namespace QuotaTrayApp
         }
         internal void HideQuotaTip() { if (quotaTip != null && !quotaTip.IsDisposed) quotaTip.Dismiss(); }
         internal bool RefreshQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
-            int? dailyPaceRemaining = null, QuotaActivities activities = null)
+            int? dailyPaceRemaining = null, QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
         {
             if (quotaTip == null || quotaTip.IsDisposed || !quotaTip.PrepareRefresh(icon)) return true;
-            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining, activities);
+            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining, activities, freshness);
         }
 
         internal void EnsureMultiShortcut(ConnectionReply reply)
@@ -3356,7 +3400,7 @@ namespace QuotaTrayApp
         private bool ApplyGlobalNotifyLevel(int level)
         {
             if (!settings.ApplyGlobalLevel(root, level)) return false;
-            accountToasts.Clear();
+            accountToasts.RemoveQuotaTiers(null);
             if (multiAccounts != null)
                 foreach (string slot in new[] { "a", "b", "c", "d", "e" }) multiAccounts.ResetReminder(slot);
             notifyTiered = null;

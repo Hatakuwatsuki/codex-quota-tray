@@ -687,7 +687,6 @@ namespace QuotaTrayApp
             else if (QuotaWindow.Remaining(used) <= 0) decision.Reason = "exhausted";
             else if (resetAt - now <= SecondsPerDay) decision.Reason = "final_day";
             else if (state.NotifiedDayKey == dayKey) decision.Reason = "already_notified";
-            else if (decision.NewWindow) decision.Reason = "recovered";
             else if (dailyBudget > 0.0 && decision.TodayUsed + 1e-6 >= dailyBudget)
             {
                 state.NotifiedDayKey = dayKey;

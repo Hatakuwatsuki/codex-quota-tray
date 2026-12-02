@@ -289,15 +289,15 @@ function win(w) {
   if (w == null) return null;
   if (!w || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100 ||
       (!Number.isSafeInteger(w.windowDurationMins) || w.windowDurationMins <= 0) ||
-      (w.resetsAt != null && !Number.isSafeInteger(w.resetsAt))) fail('invalid_response');
-  return {used:w.usedPercent,windowMins:w.windowDurationMins == null ? null : w.windowDurationMins,resetsAt:w.resetsAt == null ? null : w.resetsAt};
+      (w.resetsAt != null && (!Number.isSafeInteger(w.resetsAt) || w.resetsAt < 0 || w.resetsAt > 253402300799))) return null;
+  return {used:w.usedPercent,windowMins:w.windowDurationMins,resetsAt:w.resetsAt == null ? null : w.resetsAt};
 }
 function safeUnix(v) {
   return Number.isSafeInteger(v) && v >= 0 && v <= 253402300799 ? v : 0;
 }
 function parseResetCredits(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const availableCount = Number.isSafeInteger(raw.availableCount) && raw.availableCount >= 0 ? raw.availableCount : 0;
+  if (!raw || typeof raw !== 'object' || !Number.isSafeInteger(raw.availableCount) || raw.availableCount < 0) return null;
+  const availableCount = raw.availableCount;
   const hasDetails = Array.isArray(raw.credits);
   const credits = [];
   if (hasDetails) {
