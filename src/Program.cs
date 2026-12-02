@@ -26,14 +26,14 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
-[assembly: AssemblyVersion("1.9.72.0")]
+[assembly: AssemblyVersion(QuotaTrayApp.Program.ProductVersion)]
 [assembly: AssemblyInformationalVersion(QuotaTrayApp.Program.ProductVersion)]
 
 namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.70.0";
+        internal const string ProductVersion = "1.9.72.0";
 
         internal static string SettingsRequestName(string[] args)
         {

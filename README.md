@@ -2,6 +2,8 @@
 
 Windows 托盘工具。最多可查看五个已绑定的 Codex 或 ChatGPT 账号，支持分时段额度、恢复时间和可调节的提醒。
 
+当前版本：**1.9.72.0**。程序显示、文件属性与发行版编号一致。
+
 ## 下载
 
 - [当前安装包](https://github.com/Hatakuwatsuki/codex-quota-tray/releases/latest)
