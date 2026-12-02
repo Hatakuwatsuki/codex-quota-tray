@@ -463,6 +463,7 @@ async function run(command,slot,options = {}) {
         throw err;
       }
     }
+    const sampledAt = Date.now();
     if (limits.accountId != null && limits.accountId !== before.accountId) fail('identity_mismatch');
     const primary = win(limits.rateLimits && limits.rateLimits.primary), secondary = win(limits.rateLimits && limits.rateLimits.secondary);
     if (!limits.rateLimits || typeof limits.rateLimits !== 'object' || (!primary && !secondary)) fail('invalid_response');
@@ -470,7 +471,7 @@ async function run(command,slot,options = {}) {
     const after = await identity(rpc);
     checkPlaintext();
     if (!same(before,after) || !same(after,entry.identity)) fail('identity_mismatch');
-    const out = {event:'result',ok:true,slot,identity:publicIdentity(after),primary,secondary,at:Date.now()};
+    const out = {event:'result',ok:true,slot,identity:publicIdentity(after),primary,secondary,at:sampledAt};
     if (resetCredits) out.resetCredits = resetCredits;
     emit(out);
   } catch(e) {

@@ -26,7 +26,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
-[assembly: AssemblyVersion("1.9.69.0")]
+[assembly: AssemblyVersion("1.9.70.0")]
 
 namespace QuotaTrayApp
 {
@@ -603,6 +603,8 @@ namespace QuotaTrayApp
                 { "账号连接组件加载失败，正在重试。", "Cannot load account connections. Retrying.", "アカウント接続を読み込めません。再試行中です。" },
                 { "所选账号暂未取得最新额度。", "Current quota is not available for the selected account.", "選択したアカウントの最新残量を取得できていません。" },
                 { "额度查询失败", "Quota update failed", "残量の更新に失敗しました" },
+                { "网络未连接", "Offline", "ネットワーク未接続" },
+                { "等待刷新额度", "Waiting for fresh quota", "残量の更新待ち" },
                 { "最后成功", "Last success", "最終成功" },
                 { "上次额度", "Last known quota", "前回の残量" },
                 { "暂无", "None yet", "まだありません" },
@@ -758,18 +760,19 @@ namespace QuotaTrayApp
             En["{0}额度只剩 {1}%｜{2}"] = "{0} quota: only {1}% left · {2}";
             En["{0}额度已耗尽"] = "{0} quota used up";
             En["{0}额度已恢复"] = "{0} quota restored";
+            En["7天额度提前重置"] = "7-day quota reset early";
             En["今日推荐用量已到"] = "Daily pace reached";
             En["已达今日推荐用量"] = "Daily pace reached";
             En["今日推荐用量"] = "Today's pace";
             En["等待额度对比"] = "Waiting for readings";
-            En["近 {0} 用掉 {1}%"] = "Used {1}% in {0}";
+            En["近 {0}消耗 {1}%"] = "Used {1}% in {0}";
             En["近 {0} 额度未变化"] = "No change in {0}";
             En["{0} 秒"] = "{0}s";
             En["{0} 小时"] = "{0}h";
-            En["近 {0} 天用掉 {1}%"] = "Used {1}% in {0}d";
+            En["近 {0} 天消耗 {1}%"] = "Used {1}% in {0}d";
             En["近 {0} 天额度未变化"] = "No change in {0}d";
-            En["根据 7 天剩余额度和距恢复的天数估算。按 Windows 本地时间 00:00 换日，午夜后首次成功查询时更新。"] =
-                "Based on your remaining 7-day quota and days until reset. A new day starts at 00:00 Windows local time. Updated on the first successful check after midnight.";
+            En[DailyPaceBar.PeriodHint] = "Each 24-hour period follows your 7-day quota schedule. An early reset starts a new period from the recorded reset time.";
+            En[DailyPaceBar.PeriodEndHint] = "This period ends at {0} (local time).";
             En["仅参考"] = "Guide";
             En["按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"] = "Suggested daily share based on your 7-day quota and days until reset. Advisory only, not a hard limit.";
 
@@ -777,18 +780,19 @@ namespace QuotaTrayApp
             Ja["{0}额度只剩 {1}%｜{2}"] = "{0}の残量: 残りわずか{1}%・{2}";
             Ja["{0}额度已耗尽"] = "{0}の残量を使い切りました";
             Ja["{0}额度已恢复"] = "{0}の残量が回復しました";
+            Ja["7天额度提前重置"] = "7日の利用枠が予定より早くリセットされました";
             Ja["今日推荐用量已到"] = "本日の推奨使用量に到達";
             Ja["已达今日推荐用量"] = "本日の推奨使用量に到達";
             Ja["今日推荐用量"] = "本日の推奨目安";
             Ja["等待额度对比"] = "比較用の取得待ち";
-            Ja["近 {0} 用掉 {1}%"] = "直近{0}で{1}%消費";
+            Ja["近 {0}消耗 {1}%"] = "直近{0}で{1}%消費";
             Ja["近 {0} 额度未变化"] = "直近{0}は変化なし";
             Ja["{0} 秒"] = "{0}秒";
             Ja["{0} 小时"] = "{0}時間";
-            Ja["近 {0} 天用掉 {1}%"] = "直近{0}日で{1}%消費";
+            Ja["近 {0} 天消耗 {1}%"] = "直近{0}日で{1}%消費";
             Ja["近 {0} 天额度未变化"] = "直近{0}日は変化なし";
-            Ja["根据 7 天剩余额度和距恢复的天数估算。按 Windows 本地时间 00:00 换日，午夜后首次成功查询时更新。"] =
-                "7日枠の残量とリセットまでの日数が基準です。Windowsの現地時刻00:00で日付が変わり、深夜0時以降の最初の取得成功時に更新します。";
+            Ja[DailyPaceBar.PeriodHint] = "7日枠の回復時刻を基準に24時間ごとに区切ります。早期リセット時は、記録したリセット時刻から計算し直します。";
+            Ja[DailyPaceBar.PeriodEndHint] = "この期間は{0}に終了します（現地時刻）。";
             Ja["仅参考"] = "目安";
             Ja["按 7 天剩余额度与距重置天数计算的今日参考用量，非硬性上限。"] = "7日間の残量とリセットまでの日数から算出した1日の目安です。実際の上限ではありません。";
 
@@ -1318,9 +1322,10 @@ namespace QuotaTrayApp
             return !PlanNames.Normalize(plan).StartsWith("pro_", StringComparison.Ordinal) || days == 7;
         }
 
-        internal static string RecoveryBody(int days)
+        internal static string RecoveryBody(int days, bool early = false)
         {
-            return L.F("{0}额度已恢复", days == 0 ? L.T("5 小时") : L.F("{0} 天", days));
+            return early && days == 7 ? L.T("7天额度提前重置") :
+                L.F("{0}额度已恢复", days == 0 ? L.T("5 小时") : L.F("{0} 天", days));
         }
 
         internal static string DailyPaceBody()
@@ -1328,7 +1333,7 @@ namespace QuotaTrayApp
             return L.T("已达今日推荐用量");
         }
 
-        internal static string ResetCreditExpiryClock(double unixSec)
+        internal static string LocalDateAndTime(double unixSec)
         {
             if (Double.IsNaN(unixSec) || Double.IsInfinity(unixSec) || unixSec <= 0 || unixSec > 253402300799) return "";
             DateTime at = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(unixSec).ToLocalTime();
@@ -1351,7 +1356,7 @@ namespace QuotaTrayApp
         internal static string ResetCreditNewBody(int count, double soonestExpiresAt)
         {
             string line1 = L.T("收到新重置券");
-            string clock = ResetCreditExpiryClock(soonestExpiresAt);
+            string clock = LocalDateAndTime(soonestExpiresAt);
             string line2 = String.IsNullOrEmpty(clock) ? L.T("可在 Codex 中手动使用") : L.F("{0} 过期", clock);
             return line1 + "\n" + line2;
         }
@@ -1372,21 +1377,60 @@ namespace QuotaTrayApp
     {
         public string name = "";
         public int[] thresholds = new int[0];
+        internal bool Weekly;
+
+        private double ResetToleranceSeconds { get { return Weekly ? QuotaWindow.WeeklyResetToleranceSeconds : 1.0; } }
 
         private const double MinUsedForRecovery = 1.0;
         private double lastUsed = -1;
         private double lastReset = -1;
         private bool emptyFired;
         private bool usedInWindow;
-        private readonly System.Collections.Generic.Dictionary<int, bool> fired =
-            new System.Collections.Generic.Dictionary<int, bool>();
+        private readonly System.Collections.Generic.HashSet<int> fired =
+            new System.Collections.Generic.HashSet<int>();
+
+        internal sealed class SavedSample
+        {
+            public double Used, Reset;
+            public bool EmptyFired, UsedInWindow;
+            public int[] Fired;
+        }
+
+        internal bool HasSample { get { return lastUsed >= 0; } }
+
+        internal SavedSample Capture()
+        {
+            var sent = new int[fired.Count];
+            fired.CopyTo(sent);
+            return new SavedSample { Used = lastUsed, Reset = lastReset, EmptyFired = emptyFired,
+                UsedInWindow = usedInWindow, Fired = sent };
+        }
+
+        internal void Restore(SavedSample sample, double currentReset)
+        {
+            if (HasSample || sample == null || !(sample.Used >= 0 && sample.Used <= 100) ||
+                !(currentReset > 0 && sample.Reset > 0 && Math.Abs(currentReset - sample.Reset) <= ResetToleranceSeconds)) return;
+            lastUsed = sample.Used;
+            lastReset = sample.Reset;
+            emptyFired = sample.EmptyFired;
+            usedInWindow = sample.UsedInWindow;
+            if (sample.Fired != null)
+                foreach (int threshold in sample.Fired)
+                    if (Array.IndexOf(thresholds, threshold) >= 0) fired.Add(threshold);
+        }
+
+        internal void CorrectDeadline(double previousReset, double correctedReset)
+        {
+            if (lastReset <= 0 || Math.Abs(lastReset - previousReset) <= ResetToleranceSeconds)
+                lastReset = correctedReset;
+        }
 
         // 本次采样是否刚跨到"用光"。由调用方决定发不发耗尽提示。
         public bool Exhausted;
         public bool Recovered { get; private set; }
 
         // 返回本次触发的阈值；0 表示没触发
-        public int Fire(double used, double resetsAt)
+        public int Fire(double used, double resetsAt, bool confirmedNewWindow = false)
         {
             Exhausted = false;
             Recovered = false;
@@ -1397,17 +1441,18 @@ namespace QuotaTrayApp
             }
 
             bool hasResetTimes = lastReset > 0 && resetsAt > 0;
-            bool largeDrop = lastUsed >= 0 && used + 30 < lastUsed;
-            bool reset = (hasResetTimes && Math.Abs(resetsAt - lastReset) > 1) || largeDrop;
+            bool largeDrop = !Weekly && lastUsed >= 0 && used + 30 < lastUsed;
+            bool reset = confirmedNewWindow || (hasResetTimes && Math.Abs(resetsAt - lastReset) > ResetToleranceSeconds) || largeDrop;
             if (reset)
             {
-                Recovered = usedInWindow && lastUsed > used && (hasResetTimes ? resetsAt > lastReset + 1 : largeDrop);
+                Recovered = confirmedNewWindow || (usedInWindow && lastUsed > used && (hasResetTimes ? resetsAt > lastReset + ResetToleranceSeconds : largeDrop));
                 fired.Clear();
                 emptyFired = false;
                 usedInWindow = used >= MinUsedForRecovery;
-                lastUsed = used;
+                // A verified new window starts at zero, including when its first read already has usage.
+                lastUsed = confirmedNewWindow ? 0 : used;
                 lastReset = resetsAt;
-                return 0;
+                if (!confirmedNewWindow) return 0;
             }
 
             if (used >= MinUsedForRecovery) usedInWindow = true;
@@ -1422,15 +1467,15 @@ namespace QuotaTrayApp
             {
                 emptyFired = true;
                 Exhausted = true;
+                fired.UnionWith(thresholds);
                 return 0;
             }
 
             int best = 0;
             foreach (int t in thresholds)
             {
-                if (prev < t && used >= t && !fired.ContainsKey(t) && t > best) best = t;
+                if (prev < t && used >= t && fired.Add(t)) best = Math.Max(best, t);
             }
-            if (best > 0) fired[best] = true;
             return best;
         }
     }
@@ -1798,13 +1843,14 @@ namespace QuotaTrayApp
             bool hasDetail = !String.IsNullOrEmpty(resetText);
             int bodyY = updateNotice ? 33 : hasDetail ? 30 : 37;
             int cx = ClientSize.Width - UiTheme.S(17, dpiScale), cy = UiTheme.S(19, dpiScale), arm = UiTheme.S(4, dpiScale);
+            int closeRight = cx + arm;
             int detailTop = UiTheme.S(updateNotice ? 65 : 57, dpiScale);
             int detailHeight = UiTheme.S(18, dpiScale);
             int detailWidth = contentWidth;
             if (activity != null)
             {
                 Func<int, int> s = delegate(int value) { return UiTheme.S(value, dpiScale); };
-                int glyphLeft = cx - s(QuotaActivityVisual.GlyphWidth) / 2;
+                int glyphLeft = closeRight - s(QuotaActivityVisual.GlyphWidth);
                 detailWidth = Math.Min(contentWidth, glyphLeft - s(10) - textLeft);
                 QuotaActivityVisual.DrawBars(g, glyphLeft, detailTop + detailHeight / 2, s, activity.Bars);
             }
@@ -1817,8 +1863,8 @@ namespace QuotaTrayApp
             using (Pen pen = new Pen(detailColor, Math.Max(1.1f, 1.2f * dpiScale)))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.DrawLine(pen, cx - arm, cy - arm, cx + arm, cy + arm);
-                g.DrawLine(pen, cx - arm, cy + arm, cx + arm, cy - arm);
+                g.DrawLine(pen, cx - arm, cy - arm, closeRight, cy + arm);
+                g.DrawLine(pen, cx - arm, cy + arm, closeRight, cy - arm);
             }
         }
 
@@ -3101,6 +3147,18 @@ namespace QuotaTrayApp
             return L.Lang == "zh" ? Countdown(reset) : CountdownTray(reset);
         }
 
+        internal static string QuotaLastSuccess(DateTime at)
+        {
+            return L.T("最后成功") + " " + (at == DateTime.MinValue ? L.T("暂无") : at.ToString("MM-dd HH:mm"));
+        }
+
+        internal static string QuotaReadStatus(string error)
+        {
+            if (error == "network_unavailable") return L.T("网络未连接");
+            if (error == "awaiting_reconnect") return L.T("等待刷新额度");
+            return L.T("更新失败");
+        }
+
         private void LoadMultiView(ConnectionReply reply, string label, string error, DateTime success)
         {
             WindowInfo shortWindow, longWindow;
@@ -3147,6 +3205,10 @@ namespace QuotaTrayApp
         internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess, QuotaActivities activities = null)
         {
             var rows = new System.Collections.Generic.List<QuotaTipLine>();
+            bool failed = error != null && error != "not_checked";
+            if (failed)
+                rows.Add(new QuotaTipLine { Label = reply == null ? QuotaReadStatus(error) : L.T("上次额度"), Remaining = -1,
+                    Detail = QuotaLastSuccess(lastSuccess) });
             if (reply != null)
             {
                 bool longExhausted = false;
@@ -3161,15 +3223,12 @@ namespace QuotaTrayApp
                     {
                         Label = isLong ? L.F("{0} 天", QuotaWindow.Days(w.windowMins)) : L.T("5 小时"),
                         Remaining = QuotaWindow.Remaining(w.used),
-                        Detail = MultiTooltipCountdown(w.resetsAt),
+                        Detail = failed ? null : MultiTooltipCountdown(w.resetsAt),
                         Superseded = !isLong && longExhausted,
-                        Activity = activities == null ? null : activities.For(isLong)
+                        Activity = failed || activities == null ? null : activities.For(isLong)
                     });
                 }
             }
-            if (rows.Count == 0 && error != null)
-                rows.Add(new QuotaTipLine { Label = L.T("更新失败"), Remaining = -1,
-                    Detail = L.T("最后成功") + " " + (lastSuccess == DateTime.MinValue ? L.T("暂无") : lastSuccess.ToString("MM-dd HH:mm")) });
             return rows.ToArray();
         }
         internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
@@ -3181,7 +3240,7 @@ namespace QuotaTrayApp
                 QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess, activities);
                 if (rows.Length == 0) { HideQuotaTip(); return true; }
                 if (quotaTip == null || quotaTip.IsDisposed) quotaTip = new UiQuotaTip();
-                quotaTip.Present(icon, header, rows, null, dailyPaceRemaining);
+                quotaTip.Present(icon, header, rows, null, error == null ? dailyPaceRemaining : null);
                 return true;
             }
             catch
@@ -3499,6 +3558,7 @@ namespace QuotaTrayApp
         internal const string RecoverySound = "notify-restored.wav";
         internal const string DailyPaceSound = "credit-recommendation.wav";
         internal const string ResetVoucherSound = "reset-voucher.wav";
+        internal static string RecoverySoundFor(bool early) { return early ? ResetVoucherSound : RecoverySound; }
         internal static readonly string[] NotifySoundFiles = new string[] { "notify.wav", "notify-5h-empty.wav", "notify-7d-empty.wav", RecoverySound, DailyPaceSound, ResetVoucherSound };
         internal static System.Media.SoundPlayer LoadNotifySound(string dir,string soundFile,bool embeddedOnly=false)
         {
@@ -4354,9 +4414,10 @@ namespace QuotaTrayApp
             bool dailyPaceDemo = kind == "daily-pace";
             bool resetCreditNew = kind == "reset-credit-new";
             bool resetCreditExpiring = kind == "reset-credit-expiring";
-            bool restored = kind == "5h-restored" || kind == "7d-restored";
+            bool earlyRecovery = kind == "7d-restored-early";
+            bool restored = kind == "5h-restored" || kind == "7d-restored" || earlyRecovery;
             bool exhausted = kind == "5h-empty" || kind == "7d-empty";
-            bool weekly = kind == "7d-empty" || kind == "7d-25" || kind == "7d-restored";
+            bool weekly = kind == "7d-empty" || kind == "7d-25" || kind == "7d-restored" || earlyRecovery;
             string window = weekly ? L.F("{0} 天", 7) : L.T("5 小时");
             if (resetCreditNew)
             {
@@ -4375,8 +4436,8 @@ namespace QuotaTrayApp
             }
             else if (restored)
             {
-                body = NotifyRules.RecoveryBody(weekly ? 7 : 0);
-                sound = RecoverySound;
+                body = NotifyRules.RecoveryBody(weekly ? 7 : 0, earlyRecovery);
+                sound = RecoverySoundFor(earlyRecovery);
             }
             else if (exhausted)
             {
@@ -4400,8 +4461,8 @@ namespace QuotaTrayApp
 
             string demoPlan = weekly || dailyPaceDemo || resetCreditNew || resetCreditExpiring ? "Pro500" : "Plus";
             QuotaActivity demoActivity = null;
-            if (kind == "25") demoActivity = new QuotaActivity(300, 2, TimeSpan.FromMinutes(1));
-            else if (kind == "10") demoActivity = new QuotaActivity(300, 2, TimeSpan.FromSeconds(30));
+            if (kind == "25") demoActivity = new QuotaActivity(300, 2, TimeSpan.FromMinutes(5));
+            else if (kind == "10") demoActivity = new QuotaActivity(300, 2, TimeSpan.FromMinutes(1));
             else if (kind == "7d-25") demoActivity = new QuotaActivity(10080, 2, TimeSpan.FromMinutes(1));
             using (ToastForm form = new ToastForm(demoPlan, body, slot, ToastDemoEmail(slot), demoPace, activity: demoActivity))
             {

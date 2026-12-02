@@ -10,7 +10,7 @@ using System.Windows.Forms;
 
 namespace QuotaTrayApp
 {
-    internal sealed class SettingsAccount { internal string Slot, Label, Plan, EmailMask, Quota; internal int DisplayNumber; internal WindowInfo Primary, Secondary; internal ResetCreditsInfo ResetCredits; internal DailyPaceProgress DailyPaceProgress; internal QuotaActivities Activities; internal bool Failed; internal bool Visible; internal int NotifyLevel; internal bool DailyPace = true; internal bool ResetCredit = true; }
+    internal sealed class SettingsAccount { internal string Slot, Label, Plan, EmailMask, Quota, ReadError; internal int DisplayNumber; internal WindowInfo Primary, Secondary; internal ResetCreditsInfo ResetCredits; internal DailyPaceProgress DailyPaceProgress; internal QuotaActivities Activities; internal DateTime LastSuccess; internal bool Failed; internal bool Visible; internal int NotifyLevel; internal bool DailyPace = true; internal bool ResetCredit = true; }
     internal sealed class SettingsSnapshot
     {
         internal List<SettingsAccount> Accounts;
@@ -801,10 +801,6 @@ namespace QuotaTrayApp
                 summary.Controls.Add(insights);
                 var paceBar = new DailyPaceBar();
                 paceBar.Visible = false;
-                const string clockHint = "根据 7 天剩余额度和距恢复的天数估算。按 Windows 本地时间 00:00 换日，午夜后首次成功查询时更新。";
-                string explanation = L.T(clockHint);
-                paceBar.AccessibleDescription = explanation;
-                tips.SetToolTip(paceBar, explanation);
                 insights.Controls.Add(paceBar);
                 Label creditLine = TextLine("", false);
                 creditLine.Name = "reset-credits-line";
@@ -861,14 +857,34 @@ namespace QuotaTrayApp
             Control inner = row.Parent.Parent;
             Control insights = row.Parent.Controls["account-insights"];
             Control errorLine = inner.Controls["quota-error"];
-            string errorText = account.Failed ? T("查询失败，显示上次结果") : "";
+            bool hasQuota = QuotaMeter.Valid(account.Primary) || QuotaMeter.Valid(account.Secondary);
+            string errorText = "";
+            if (account.Failed)
+            {
+                if (account.ReadError == "network_unavailable" || account.ReadError == "awaiting_reconnect")
+                {
+                    errorText = TrayContext.QuotaReadStatus(account.ReadError);
+                    if (hasQuota) errorText += " · " + L.T("上次额度");
+                }
+                else errorText = hasQuota ? T("查询失败，显示上次结果") : L.T("额度查询失败");
+                errorText += " · " + TrayContext.QuotaLastSuccess(account.LastSuccess);
+            }
             bool changed = errorLine.Text != errorText;
             errorLine.Text = errorText;
             errorLine.Visible = account.Failed;
 
             var paceBar = (DailyPaceBar)insights.Controls["daily-pace-bar"];
             bool wasAvailable = paceBar.Available;
-            paceBar.UpdateProgress(account.DailyPaceProgress, T("今日推荐用量"));
+            DailyPaceProgress progress = account.Failed ? null : account.DailyPaceProgress;
+            string periodEnd = progress == null ? "" : NotifyRules.LocalDateAndTime(progress.PeriodEndsAt);
+            string explanation = L.T(DailyPaceBar.PeriodHint);
+            if (periodEnd.Length > 0) explanation += "\n" + L.F(DailyPaceBar.PeriodEndHint, periodEnd);
+            if (paceBar.AccessibleDescription != explanation)
+            {
+                paceBar.AccessibleDescription = explanation;
+                tips.SetToolTip(paceBar, explanation);
+            }
+            paceBar.UpdateProgress(progress, T("今日推荐用量"));
             paceBar.Visible = paceBar.Available;
             changed |= wasAvailable != paceBar.Available;
             Label creditLine = insights.Controls["reset-credits-line"] as Label;
@@ -878,8 +894,8 @@ namespace QuotaTrayApp
                 bool creditWarning = false;
                 if (account.ResetCredits != null && account.ResetCredits.availableCount > 0)
                 {
-                    double soonest = ResetCreditTracker.SoonestExpiry(account.ResetCredits, DateTimeOffset.UtcNow);
-                    string clock = NotifyRules.ResetCreditExpiryClock(soonest);
+                    double soonest = account.Failed ? 0.0 : ResetCreditTracker.SoonestExpiry(account.ResetCredits, DateTimeOffset.UtcNow);
+                    string clock = NotifyRules.LocalDateAndTime(soonest);
                     creditText = String.IsNullOrEmpty(clock)
                         ? L.F("重置券：{0} 张", account.ResetCredits.availableCount)
                         : L.F("重置券：{0} 张 · 最近 {1} 过期", account.ResetCredits.availableCount, clock);
@@ -912,20 +928,20 @@ namespace QuotaTrayApp
             {
                 WindowInfo window = i == 0 && shortWindow != null ? shortWindow : longWindow;
                 bool superseded = window != null && window == shortWindow && longExhausted;
-                string title = window == null ? L.T("正在读取额度…") : window == shortWindow ? L.T("5 小时额度") :
+                string title = window == null ? L.T(account.Failed ? "暂无数据" : "正在读取额度…") : window == shortWindow ? L.T("5 小时额度") :
                     L.F("{0} 天额度", QuotaWindow.Days(window.windowMins));
-                QuotaActivity activity = window == null ? null : (account.Activities ?? QuotaActivities.Empty).For(window == longWindow);
+                QuotaActivity activity = window == null || account.Failed ? null : (account.Activities ?? QuotaActivities.Empty).For(window == longWindow);
                 if (i < row.Controls.Count)
                 {
                     var meter = (QuotaMeter)row.Controls[i];
                     bool hadActivity = meter.HasActivity;
-                    meter.UpdateQuota(window, title, superseded, activity);
+                    meter.UpdateQuota(window, title, superseded, activity, account.Failed);
                     changed |= hadActivity != meter.HasActivity;
                 }
                 else
                 {
                     var meter = new QuotaMeter(window, title, superseded);
-                    meter.UpdateQuota(window, title, superseded, activity);
+                    meter.UpdateQuota(window, title, superseded, activity, account.Failed);
                     meter.BackColor = row.BackColor;
                     row.Controls.Add(meter);
                 }
@@ -3313,12 +3329,12 @@ namespace QuotaTrayApp
             UpdateQuota(quota, title, superseded);
         }
 
-        internal void UpdateQuota(WindowInfo window, string label, bool superseded = false, QuotaActivity recent = null)
+        internal void UpdateQuota(WindowInfo window, string label, bool superseded = false, QuotaActivity recent = null, bool stale = false)
         {
             if (!Valid(window)) window = null;
             bool nextSuperseded = window != null && superseded;
-            string nextReset = window == null ? L.T("暂无") : TrayContext.MultiTooltipCountdown(window.resetsAt);
-            string nextClock = window == null ? "" : ResetClock(window.resetsAt);
+            string nextReset = stale ? "" : window == null ? L.T("暂无") : TrayContext.MultiTooltipCountdown(window.resetsAt);
+            string nextClock = stale || window == null ? "" : ResetClock(window.resetsAt);
             if (title == label && reset == nextReset && resetClock == nextClock && this.superseded == nextSuperseded && activity == recent &&
                 (quota == null ? window == null : window != null && quota.used == window.used)) return;
             quota = window; title = label; reset = nextReset; resetClock = nextClock; this.superseded = nextSuperseded;
@@ -3404,6 +3420,8 @@ namespace QuotaTrayApp
 
     internal sealed class DailyPaceBar : Control
     {
+        internal const string PeriodHint = "每 24 小时一段。按 7 天恢复时间划分，额度提前重置后从记录到的重置时刻重算。";
+        internal const string PeriodEndHint = "本段结束于 {0}（本地时间）。";
         private DailyPaceProgress progress;
         private string titleText = "", valueText = "";
         private Font rowFont, boldFont;
@@ -3532,16 +3550,16 @@ namespace QuotaTrayApp
         {
             if (reading == null || reading.Elapsed <= TimeSpan.Zero) return L.T("等待额度对比");
             double seconds = reading.Elapsed.TotalSeconds;
-            string delta = reading.UsedPoints < .1 ? "<0.1" : reading.UsedPoints.ToString("0.#");
+            int delta = (int)Math.Round(reading.UsedPoints, MidpointRounding.AwayFromZero);
             if (seconds >= 86400)
             {
                 string days = reading.Elapsed.TotalDays.ToString("0.#");
-                return reading.Bars == 0 ? L.F("近 {0} 天额度未变化", days) : L.F("近 {0} 天用掉 {1}%", days, delta);
+                return reading.Bars == 0 ? L.F("近 {0} 天额度未变化", days) : L.F("近 {0} 天消耗 {1}%", days, delta);
             }
             string duration = seconds >= 3600 ? L.F("{0} 小时", reading.Elapsed.TotalHours.ToString("0.#")) :
                 seconds >= 60 ? L.F("{0} 分钟", reading.Elapsed.TotalMinutes.ToString("0.#")) :
                 L.F("{0} 秒", Math.Max(1, (int)Math.Round(seconds)));
-            return reading.Bars == 0 ? L.F("近 {0} 额度未变化", duration) : L.F("近 {0} 用掉 {1}%", duration, delta);
+            return reading.Bars == 0 ? L.F("近 {0} 额度未变化", duration) : L.F("近 {0}消耗 {1}%", duration, delta);
         }
 
         internal static void DrawBars(Graphics g, int x, int centerY, Func<int, int> scale, int level)
@@ -5225,8 +5243,8 @@ namespace QuotaTrayApp
             AccessibleName = header;
             lines = rows;
             dailyPaceRemaining = paceRemaining.HasValue ? (int?)Math.Max(0, Math.Min(100, paceRemaining.Value)) : null;
-            AccessibleDescription = string.Join(" · ", rows.Where(row => row.Activity != null)
-                .Select(row => row.Label + " " + QuotaActivityVisual.Describe(row.Activity)));
+            AccessibleDescription = string.Join(" · ", rows.Where(row => row.Remaining < 0 || row.Activity != null)
+                .Select(row => row.Remaining < 0 ? row.Render() : row.Label + " " + QuotaActivityVisual.Describe(row.Activity)));
             Rectangle anchor = placementAnchor ?? AnchorBounds(icon);
             lastAnchor = anchor;
             try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = (int)Math.Round(g.DpiX); } catch { }
