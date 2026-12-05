@@ -17,7 +17,7 @@ const ERRORS = {
   codex_transport_closed:'与本机 Codex 查询程序的连接已关闭', rate_limited:'额度查询受到限流'
 };
 class SafeError extends Error {
-  constructor(code, rpcCode) { super(code); this.code = code; this.rpcCode = rpcCode; }
+  constructor(code, rpcCode, rpcMethod) { super(code); this.code = code; this.rpcCode = rpcCode; this.rpcMethod = rpcMethod; }
 }
 function fail(code) { throw new SafeError(code); }
 function safeId(s) { return typeof s === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(s); }
@@ -248,7 +248,7 @@ class Rpc {
     abort.addEventListener('abort',this.onAbort,{once:true});
     if (abort.aborted) this.onAbort();
   }
-  stop(code) { this.failure = this.failure || code; for (const p of this.pending.values()) p.reject(new SafeError(this.failure)); this.pending.clear(); if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.reject(new SafeError(this.failure)); } }
+  stop(code) { this.failure = this.failure || code; for (const p of this.pending.values()) p.reject(new SafeError(this.failure,undefined,p.method)); this.pending.clear(); if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.reject(new SafeError(this.failure)); } }
   data(chunk) {
     if (this.failure) return;
     this.outputBytes += chunk.length;
@@ -263,16 +263,16 @@ class Rpc {
         const p = this.pending.get(m.id); this.pending.delete(m.id);
         if (m.error || !m.result || typeof m.result !== 'object') {
           const code = m.error && Number.isSafeInteger(m.error.code) ? m.error.code : undefined;
-          p.reject(new SafeError(code === 429 ? 'rate_limited' : 'server_error',code));
+          p.reject(new SafeError(code === 429 ? 'rate_limited' : 'server_error',code,p.method));
         } else p.resolve(m.result);
       }
       else if (m && m.method === 'account/login/completed') { if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.resolve(m.params); } else if (this.notices.length < 4) this.notices.push(m.params); else return this.stop('invalid_response'); }
     }
   }
   call(method,params) {
-    if (this.failure) return Promise.reject(new SafeError(this.failure));
+    if (this.failure) return Promise.reject(new SafeError(this.failure,undefined,method));
     const id = this.next++;
-    return new Promise((resolve,reject) => { this.pending.set(id,{resolve,reject}); try { this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n'); } catch (_) { this.stop('codex_transport_closed'); } });
+    return new Promise((resolve,reject) => { this.pending.set(id,{resolve,reject,method}); try { this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n'); } catch (_) { this.stop('codex_transport_closed'); } });
   }
   async init() {
     await this.call('initialize',{clientInfo:{name:'quota-tray',version:'1.0.0'},capabilities:{experimentalApi:true}});
@@ -289,19 +289,33 @@ class Rpc {
     return result;
   }
 }
-async function identity(rpc) {
-  const account = await rpc.call('account/read',{refreshToken:false});
-  if (!account.account || account.account.type !== 'chatgpt') fail('auth_failed');
+async function activeSession(rpc) {
   const sessions = await rpc.call('accountSession/list',{refreshWorkspaceMetadata:false});
   if (!Array.isArray(sessions.sessions) || !safeId(sessions.activeSessionId)) fail('identity_unavailable');
   const active = sessions.sessions.filter(s => s && s.isActive === true);
   if (active.length !== 1 || active[0].sessionId !== sessions.activeSessionId || !safeId(active[0].userId)) fail('identity_unavailable');
-  const selected = active[0].selectedWorkspaceAccountId;
+  return active[0];
+}
+async function identity(rpc) {
+  const account = await rpc.call('account/read',{refreshToken:false});
+  if (!account.account || account.account.type !== 'chatgpt') fail('auth_failed');
+  const active = await activeSession(rpc);
+  if (safeId(account.userId) && account.userId !== active.userId) fail('identity_mismatch');
+  const selected = active.selectedWorkspaceAccountId;
   const routing = account.workspaceRouting && account.workspaceRouting.chatgptAccountId;
   if (selected && routing && selected !== routing) fail('identity_mismatch');
   const accountId = selected || routing;
   if (!safeId(accountId)) fail('identity_unavailable');
-  return {userId:active[0].userId,accountId,emailMask:emailMask(account.account.email),plan:plan(account.account.planType)};
+  return {userId:active.userId,accountId,emailMask:emailMask(account.account.email),plan:plan(account.account.planType)};
+}
+async function queryIdentity(rpc, binding) {
+  // Without a stable workspace the full read is still required. Routine polls
+  // can verify the active managed session without another workspace routing read.
+  const active = await activeSession(rpc);
+  const accountId = active.selectedWorkspaceAccountId;
+  if (accountId == null || accountId === '') return identity(rpc);
+  if (!safeId(accountId)) fail('identity_unavailable');
+  return {userId:active.userId,accountId,emailMask:emailMask(active.email) || binding.emailMask,plan:binding.plan};
 }
 function win(w) {
   if (w == null) return null;
@@ -462,7 +476,7 @@ async function run(command,slot,options = {}) {
       saveCandidate(found); return;
     }
     phase = 'identity_before';
-    const before = await identity(rpc);
+    const before = command === 'query' ? await queryIdentity(rpc,selected.identity) : await identity(rpc);
     checkPlaintext();
     if (!same(before,selected.identity)) fail('identity_mismatch');
     if (command === 'confirm') {
@@ -491,9 +505,13 @@ async function run(command,slot,options = {}) {
     if (!limits.rateLimits || typeof limits.rateLimits !== 'object' || (!primary && !secondary)) fail('invalid_response');
     const resetCredits = parseResetCredits(limits.rateLimitResetCredits);
     phase = 'identity_after';
-    const after = await identity(rpc);
+    // Older responses can lack their own account ID. Keep the full identity
+    // verification in that case rather than treating a sparse reply as proof.
+    const after = limits.accountId == null ? await identity(rpc) : await queryIdentity(rpc,entry.identity);
     checkPlaintext();
     if (!same(before,after) || !same(after,entry.identity)) fail('identity_mismatch');
+    const usagePlan = plan(limits.rateLimits.planType);
+    if (usagePlan && !(usagePlan === 'pro' && /^pro_[0-9]+$/.test(after.plan))) after.plan = usagePlan;
     const out = {event:'result',ok:true,slot,identity:publicIdentity(after),primary,secondary,at:sampledAt};
     if (resetCredits) out.resetCredits = resetCredits;
     emit(out);
@@ -502,7 +520,13 @@ async function run(command,slot,options = {}) {
     if (command !== 'query' && (code === 'codex_transport_closed' || code === 'rate_limited')) code = 'server_error';
     const out = {event:'result',ok:false}; if (SLOTS.includes(slot)) out.slot = slot;
     out.code = code; out.error = ERRORS[code];
-    if (command === 'query') out.failedPhase = phase;
+    if (command === 'query') {
+      out.failedPhase = phase;
+      if (e instanceof SafeError && ['initialize','account/read','accountSession/list','account/rateLimits/read'].includes(e.rpcMethod)) {
+        out.failedMethod = e.rpcMethod;
+        if (Number.isSafeInteger(e.rpcCode) && e.rpcCode >= -32768 && e.rpcCode <= 599) out.rpcCode = e.rpcCode;
+      }
+    }
     emit(out);
   } finally {
     clearTimeout(timer); clearInterval(watch);

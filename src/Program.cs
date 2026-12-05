@@ -33,7 +33,7 @@ namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.72.0";
+        internal const string ProductVersion = "1.9.73.0";
 
         internal static string SettingsRequestName(string[] args)
         {
@@ -575,7 +575,8 @@ namespace QuotaTrayApp
                 { "连接运行时无法启动。请重新选择 Codex 查询程序，或安装 Node.js 后重试。", "Could not start the connection runtime. Re-select Codex or install Node.js and retry.", "接続用ランタイムを起動できません。Codex を選び直すか、Node.js をインストールして再試行してください。" },
                 { "无法启动所选的 Codex 查询程序，请重新选择。", "Could not start the selected Codex executable. Select it again.", "指定された Codex を起動できません。選び直してください。" },
                 { "Codex 查询服务启动或握手失败。请检查 Codex 是否能正常运行。", "Could not start or connect to the Codex service. Check that Codex runs normally.", "Codex サービスを開始できないか接続できません。Codex が正常に動作するか確認してください。" },
-                { "当前绑定的 Codex 登录不可用，请刷新登录或重新绑定。", "The Codex login for this binding is unavailable. Refresh the login or bind again.", "連携先の Codex のログイン状態を確認できません。ログインを更新するか、連携し直してください。" },
+                { "当前绑定的登录不可用，请重新绑定账号。", "The sign-in for this account is unavailable. Bind the account again.", "連携先にログインできません。アカウントを連携し直してください。" },
+                { "额度查询组件暂不可用，正在自动重试。", "The quota query helper is temporarily unavailable. Retrying automatically.", "利用枠の確認に必要なプログラムを利用できません。自動的に再試行します。" },
                 { "正在读取本地绑定…", "Reading local bindings…", "連携情報を読み込み中…" },
                 { "无法读取本地绑定，请手动刷新。", "Could not read local bindings. Refresh to retry.", "連携情報を読み取れません。手動で更新してください。" },
                 { "账号连接", "Account connections", "アカウント接続" },
@@ -606,6 +607,15 @@ namespace QuotaTrayApp
                 { "账号连接组件加载失败，正在重试。", "Cannot load account connections. Retrying.", "アカウント接続を読み込めません。再試行中です。" },
                 { "所选账号暂未取得最新额度。", "Current quota is not available for the selected account.", "選択したアカウントの最新残量を取得できていません。" },
                 { "额度查询失败", "Quota update failed", "残量の更新に失敗しました" },
+                { "本轮查询失败，显示上次额度", "Update failed · last quota", "更新失敗 · 前回の残量を表示" },
+                { "查询失败 · 上次额度 {0}", "Update failed · cached {0}", "更新失敗 · 前回の残量 {0}" },
+                { "请检查网络", "Check internet", "ネット接続を確認" },
+                { "刷新失败 · 请检查网络 · 上次额度 {0}", "Update failed · Check internet · Cached {0}", "更新失敗 · ネット接続を確認 · 前回の残量 {0}" },
+                { "刷新失败 · 请检查网络", "Update failed · Check internet", "更新失敗 · ネット接続を確認" },
+                { "账号核对失败", "Account check failed", "アカウント確認に失敗" },
+                { "额度服务暂不可用", "Quota service unavailable", "残量サービスを利用できません" },
+                { "额度查询超时", "Quota request timed out", "残量の確認がタイムアウト" },
+                { "额度查询暂时受限", "Quota requests temporarily limited", "残量の確認が一時的に制限" },
                 { "网络未连接", "Offline", "ネットワーク未接続" },
                 { "等待刷新额度", "Waiting for fresh quota", "残量の更新待ち" },
                 { "额度尚未更新", "Quota update delayed", "残量の更新が遅れています" },
@@ -2184,6 +2194,66 @@ namespace QuotaTrayApp
         }
     }
 
+    // Resolve the bridge and its Node runtime together so an app update can replace
+    // either binary while the existing account controller and bindings stay alive.
+    internal sealed class AccountQueryRuntime
+    {
+        internal sealed class Paths
+        {
+            internal readonly string Codex, Node;
+            internal Paths(string codex, string node) { Codex = codex; Node = node; }
+        }
+
+        private readonly object gate = new object();
+        private readonly Func<string> findCodex;
+        private readonly Func<string, string> findNode;
+        private string configuredCodex, configuredNode;
+        private Paths current;
+
+        internal AccountQueryRuntime(string codex, string node, Func<string> findCodex = null,
+            Func<string, string> findNode = null)
+        {
+            configuredCodex = codex;
+            configuredNode = node;
+            this.findCodex = findCodex;
+            this.findNode = findNode;
+        }
+
+        internal void Configure(string codex, string node)
+        {
+            lock (gate) { configuredCodex = codex; configuredNode = node; current = null; }
+        }
+
+        internal bool HasKnownHelper
+        {
+            get { lock (gate) return IsExecutable(configuredCodex) || (current != null && IsExecutable(current.Codex)); }
+        }
+
+        private static bool IsExecutable(string path)
+        {
+            return !String.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path) && File.Exists(path);
+        }
+
+        internal Paths Resolve()
+        {
+            lock (gate)
+            {
+                string helper = IsExecutable(configuredCodex) ? configuredCodex :
+                    current != null && IsExecutable(current.Codex) ? current.Codex : null;
+                if (helper == null && findCodex != null)
+                {
+                    string found = findCodex();
+                    if (IsExecutable(found)) helper = found;
+                }
+                if (current != null && current.Codex == helper &&
+                    (IsExecutable(current.Node) || (findNode == null && !String.IsNullOrEmpty(current.Node)))) return current;
+                string node = findNode == null ? configuredNode : findNode(helper);
+                current = new Paths(helper, node);
+                return current;
+            }
+        }
+    }
+
     // 找不到 Codex 时弹的识别界面：自动搜寻 或 手动指定 codex.exe
     internal class CodexLocateForm : UiWindow
     {
@@ -2571,6 +2641,7 @@ namespace QuotaTrayApp
         private readonly string logPath;
         private readonly string quotaJs;
         private string nodeExe;
+        private readonly AccountQueryRuntime queryRuntime;
 
         private readonly NotifyIcon tray;
         private readonly System.Windows.Forms.Timer uiTimer;
@@ -2662,6 +2733,8 @@ namespace QuotaTrayApp
             quotaJs = Path.Combine(root, "quota.js");
             EnsureQuotaJs();       // 单文件 exe：js 内嵌在程序里，缺了就解出来
             if (settings.HasCodex || AccountConnectionForm.HasBindingStore()) nodeExe = FindNode(settings.codexPath);
+            queryRuntime = new AccountQueryRuntime(settings.codexPath, nodeExe,
+                delegate { return CodexFinder.FindPackagedCli() ?? CodexFinder.Find(); }, FindNode);
 
             tray = new NotifyIcon();
             tray.Visible = true;
@@ -2920,6 +2993,8 @@ namespace QuotaTrayApp
         internal void RefreshSettingsAccounts()
         {
             if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.RefreshAccounts();
+            if (accountForm != null && !accountForm.IsDisposed && multiAccounts != null)
+                accountForm.SyncQuotaRefresh(multiAccounts.RefreshStatus, multiAccounts.SettingsAccounts());
         }
         internal void ShowSettingsPage(string page)
         {
@@ -2929,10 +3004,12 @@ namespace QuotaTrayApp
                 quotaSettingsForm.Navigate(page); UiTheme.Present(quotaSettingsForm); return;
             }
             var actions = new SettingsActions();
+            AccountRefreshStatus refreshWithoutController = AccountRefreshStatus.Idle;
             actions.Read = delegate {
                 return new SettingsSnapshot { Accounts = multiAccounts == null ? new System.Collections.Generic.List<SettingsAccount>() : multiAccounts.SettingsAccounts(),
                     AccountsLoading = accountDiscoveryPending, DesktopSlot = multiAccounts == null ? "auto" : multiAccounts.DesktopPreference,
-                    CodexMissing = !settings.HasCodex, AccountReadError = multiDiscoveryError,
+                    CodexMissing = !queryRuntime.HasKnownHelper, AccountReadError = multiDiscoveryError,
+                    AccountRefresh = multiAccounts == null ? refreshWithoutController : multiAccounts.RefreshStatus,
                     Language = settings.language, Theme = settings.theme, DefaultNotifyLevel = settings.notifyLevel,
                     NotifySound = settings.notifySound, NotifyVolume = settings.notifyVolume,
                     DefaultDailyPace = settings.dailyPaceDefault,
@@ -2940,7 +3017,13 @@ namespace QuotaTrayApp
                     AutoUpdate = settings.autoUpdate, AutoStart = IsAutoStartEnabled() };
             };
             actions.ConnectAccounts = delegate { ShowAccountConnections(); };
-            actions.RefreshAll = delegate { if (multiAccounts != null) multiAccounts.RefreshAll(); else RestartMultiAccounts(); };
+            actions.RefreshAll = delegate
+            {
+                if (multiAccounts == null) RestartMultiAccounts();
+                if (multiAccounts != null) multiAccounts.RefreshAll();
+                else refreshWithoutController = new AccountRefreshStatus(AccountRefreshPhase.Failed,
+                    multiDiscoveryError == null ? "not_connected" : "query_runtime_unavailable");
+            };
             actions.LocateCodex = delegate { ShowLocateDialog(); };
             actions.CreateShortcut = delegate { if (multiMode && multiAccounts != null) multiAccounts.CreateDesktopShortcut(); else EnsureDesktopShortcut(true); };
             actions.Exit = delegate { Shutdown(); };
@@ -3011,7 +3094,9 @@ namespace QuotaTrayApp
             try
             {
                 if (nodeExe == null) nodeExe = FindNode(settings.codexPath);
-                accountForm = new AccountConnectionForm(nodeExe, settings.codexPath, root, multiAccounts == null ? null : multiAccounts.SettingsAccounts());
+                accountForm = new AccountConnectionForm(nodeExe, settings.codexPath, root,
+                    multiAccounts == null ? null : multiAccounts.SettingsAccounts(), queryRuntime,
+                    delegate(string slot) { return multiAccounts != null && multiAccounts.RefreshAccount(slot); });
                 if (quotaSettingsForm != null && quotaSettingsForm.Visible) accountForm.Owner = quotaSettingsForm;
                 accountForm.InitialSetup = !settings.bindingSetupDone;
                 accountForm.BindingChanged += delegate { if (multiAccounts != null) multiAccounts.ReloadBindings(); else RestartMultiAccounts(); };
@@ -3048,7 +3133,7 @@ namespace QuotaTrayApp
             if (nodeExe == null) nodeExe = FindNode(settings.codexPath);
             try
             {
-                multiAccounts = new MultiAccountController(this, root, nodeExe, settings.codexPath, settings, tray.ContextMenuStrip);
+                multiAccounts = new MultiAccountController(this, root, nodeExe, settings.codexPath, settings, tray.ContextMenuStrip, queryRuntime);
             }
             catch
             {
@@ -3065,7 +3150,7 @@ namespace QuotaTrayApp
         private void PublishAccountStatus()
         {
             if (!multiMode) tray.Text = ClampTray(L.T(AccountStatusKey()) +
-                (settings.HasCodex ? "" : "\n" + L.T("未识别到 Codex")));
+                (queryRuntime.HasKnownHelper ? "" : "\n" + L.T("未识别到 Codex")));
             RefreshSettingsAccounts();
         }
 
@@ -3077,10 +3162,10 @@ namespace QuotaTrayApp
             PublishAccountStatus();
         }
 
-        internal void ReportMultiDiscoveryFailure()
+        internal void ReportMultiDiscoveryFailure(bool runtimeUnavailable = false)
         {
             accountDiscoveryPending = false;
-            multiDiscoveryError = "无法读取本地绑定，请手动刷新。";
+            multiDiscoveryError = runtimeUnavailable ? "额度查询组件暂不可用，正在自动重试。" : "无法读取本地绑定，请手动刷新。";
             PublishAccountStatus();
         }
 
@@ -3164,14 +3249,32 @@ namespace QuotaTrayApp
             };
         }
 
+        private static string ReplyPlan(ConnectionReply reply)
+        {
+            return reply == null || reply.identity == null ? null : reply.identity.plan;
+        }
+
+        private static bool IsProGaugePlan(string plan)
+        {
+            return PlanNames.Normalize(plan).StartsWith("pro_", StringComparison.Ordinal);
+        }
+
+        internal static bool IsMirroredMultiGauge(ConnectionReply reply)
+        {
+            if (!IsProGaugePlan(ReplyPlan(reply))) return false;
+            WindowInfo shortWindow, longWindow;
+            MultiWindows(reply, out shortWindow, out longWindow);
+            return (shortWindow == null) != (longWindow == null);
+        }
+
         internal static Icon MakeMultiIcon(ConnectionReply reply)
         {
             WindowInfo shortWindow, longWindow;
             MultiWindows(reply, out shortWindow, out longWindow);
             if (shortWindow == null && longWindow == null) return DrawIcon(0, 0, false);
-            if (shortWindow == null) return DrawSingleIcon(QuotaWindow.DisplayUsed(longWindow.used), true);
-            if (longWindow == null) return DrawSingleIcon(QuotaWindow.DisplayUsed(shortWindow.used), true);
-            return DrawIcon(QuotaWindow.DisplayUsed(shortWindow.used), QuotaWindow.DisplayUsed(longWindow.used), true);
+            if (shortWindow == null || longWindow == null)
+                return DrawSingleIcon((shortWindow ?? longWindow).used, true, IsProGaugePlan(ReplyPlan(reply)), true);
+            return DrawIcon(shortWindow.used, longWindow.used, true, true);
         }
 
         internal static Bitmap RenderMultiTrayGauge(ConnectionReply reply, int size)
@@ -3179,9 +3282,9 @@ namespace QuotaTrayApp
             WindowInfo shortWindow, longWindow;
             MultiWindows(reply, out shortWindow, out longWindow);
             if (shortWindow == null && longWindow == null) return RenderTrayGauge(size, 0, 0, false);
-            if (shortWindow == null) return RenderSingleGauge(size, QuotaWindow.DisplayUsed(longWindow.used), true, true);
-            if (longWindow == null) return RenderSingleGauge(size, QuotaWindow.DisplayUsed(shortWindow.used), true, true);
-            return RenderTrayGauge(size, QuotaWindow.DisplayUsed(shortWindow.used), QuotaWindow.DisplayUsed(longWindow.used), true);
+            if (shortWindow == null || longWindow == null)
+                return RenderSingleGauge(size, (shortWindow ?? longWindow).used, true, true, IsProGaugePlan(ReplyPlan(reply)), true);
+            return RenderTrayGauge(size, shortWindow.used, longWindow.used, true, true);
         }
 
         internal static string MultiCountdown(double reset)
@@ -3204,6 +3307,7 @@ namespace QuotaTrayApp
 
         internal static string QuotaReadStatus(string error)
         {
+            if (error == "query_runtime_unavailable") return L.T("额度查询组件暂不可用，正在自动重试。");
             if (error == "network_unavailable") return L.T("网络未连接");
             if (error == "awaiting_reconnect") return L.T("等待刷新额度");
             if (error == "refresh_delayed") return L.T("额度尚未更新");
@@ -3215,6 +3319,34 @@ namespace QuotaTrayApp
         internal static string QuotaWindowLastRead(string error, DateTime lastSuccess)
         {
             return L.T("上次额度") + " · " + QuotaReadStatus(error) + " · " + QuotaLastSuccess(lastSuccess);
+        }
+
+        internal static bool KeepCachedQuotaDetails(string error)
+        {
+            return error == "server_error" || error == "timeout" || error == "rate_limited" || error == "codex_transport_closed";
+        }
+
+        internal static bool SuggestCheckingNetwork(string error)
+        {
+            return error == "server_error" || error == "timeout" || error == "network_unavailable" || error == "awaiting_reconnect";
+        }
+
+        internal static string QuotaNetworkWarning(DateTime lastSuccess, bool cached)
+        {
+            if (!cached) return L.T("刷新失败 · 请检查网络");
+            string time = lastSuccess == DateTime.MinValue ? L.T("暂无") :
+                lastSuccess.ToString(lastSuccess.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm");
+            return L.F("刷新失败 · 请检查网络 · 上次额度 {0}", time);
+        }
+
+        internal static string QuotaFailureFootnote(string error, DateTime lastSuccess, bool cached, string phase, string reasonOverride = null)
+        {
+            string text = L.T(cached ? "本轮查询失败，显示上次额度" : "额度查询失败");
+            string reason = reasonOverride ?? (error == "timeout" ? L.T("额度查询超时") : error == "rate_limited" ? L.T("额度查询暂时受限") :
+                error == "server_error" ? L.T(phase == "identity_before" || phase == "identity_after" ? "账号核对失败" : "额度服务暂不可用") :
+                QuotaReadStatus(error));
+            if (reason != L.T("更新失败")) text += " · " + reason;
+            return text + (SuggestCheckingNetwork(error) ? " · " + L.T("请检查网络") : "") + " · " + QuotaLastSuccess(lastSuccess);
         }
 
         private void LoadMultiView(ConnectionReply reply, string label, string error, DateTime success)
@@ -3244,7 +3376,7 @@ namespace QuotaTrayApp
         {
             WindowInfo shortWindow, longWindow;
             MultiWindows(reply, out shortWindow, out longWindow);
-            UpdateDesktopIcon(shortWindow == null ? -1 : shortWindow.used, longWindow == null ? -1 : longWindow.used);
+            UpdateDesktopIcon(shortWindow == null ? -1 : shortWindow.used, longWindow == null ? -1 : longWindow.used, ReplyPlan(reply));
         }
 
         internal void ShowMultiToasts(string slot, IList<AccountToastEntry> alerts, QuotaToastReading shortReading,
@@ -3269,51 +3401,64 @@ namespace QuotaTrayApp
         }
 
         internal static QuotaTipLine[] BuildQuotaTipLines(ConnectionReply reply, string error, DateTime lastSuccess,
-            QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
+            QuotaActivities activities = null, QuotaWindowFreshness freshness = null, string failedPhase = null,
+            int failureCount = MultiAccountController.RefreshFailureNoticeThreshold)
         {
             var rows = new System.Collections.Generic.List<QuotaTipLine>();
             bool failed = error != null && error != "not_checked";
-            if (failed)
-                rows.Add(new QuotaTipLine { Label = reply == null ? QuotaReadStatus(error) : L.T("上次额度"), Remaining = -1,
-                    Detail = QuotaLastSuccess(lastSuccess) });
             if (reply != null)
             {
+                bool keepDetails = KeepCachedQuotaDetails(error);
                 bool longExhausted = false;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
                     if (w != null && QuotaWindow.IsLong(w.windowMins) && QuotaWindow.IsExhausted(w.used) &&
-                        (freshness == null || freshness.LongError == null))
+                        (failed || freshness == null || freshness.LongError == null))
                         longExhausted = true;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
                 {
                     if (w == null) continue;
                     bool isLong = QuotaWindow.IsLong(w.windowMins);
                     string windowError = freshness == null ? null : freshness.ErrorFor(isLong);
-                    bool stale = failed || windowError != null;
+                    bool historical = !failed && windowError != null;
+                    bool showDetails = !historical && (!failed || (keepDetails &&
+                        !MultiAccountController.WindowExpired(w, DateTime.UtcNow)));
                     rows.Add(new QuotaTipLine
                     {
                         Label = isLong ? L.F("{0} 天", QuotaWindow.Days(w.windowMins)) : L.T("5 小时"),
                         Remaining = QuotaWindow.Remaining(w.used),
                         RoundedZero = QuotaWindow.RoundsToZeroRemaining(w.used),
-                        Detail = failed ? null : windowError == null ? MultiTooltipCountdown(w.resetsAt) :
-                            QuotaWindowLastRead(windowError, freshness.LastSuccessFor(isLong)),
-                        Superseded = !stale && !isLong && longExhausted,
-                        Historical = stale,
-                        Activity = stale || activities == null ? null : activities.For(isLong)
+                        Detail = showDetails ? MultiTooltipCountdown(w.resetsAt) :
+                            historical ? QuotaWindowLastRead(windowError, freshness.LastSuccessFor(isLong)) : null,
+                        Superseded = !historical && !isLong && longExhausted,
+                        Historical = historical,
+                        Activity = showDetails && activities != null ? activities.For(isLong) : null
                     });
                 }
+            }
+            if (failed && failureCount >= MultiAccountController.RefreshFailureNoticeThreshold)
+            {
+                bool cached = rows.Count > 0;
+                string time = lastSuccess == DateTime.MinValue ? L.T("暂无") :
+                    lastSuccess.ToString(lastSuccess.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm");
+                string notice = SuggestCheckingNetwork(error)
+                    ? QuotaNetworkWarning(lastSuccess, cached)
+                    : (cached ? L.F("查询失败 · 上次额度 {0}", time) : L.T("额度查询失败"));
+                rows.Add(new QuotaTipLine { Label = notice,
+                    Remaining = -1, Warning = true, AccessibleText = QuotaFailureFootnote(error, lastSuccess, cached, failedPhase) });
             }
             return rows.ToArray();
         }
         internal bool ShowQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
-            int? dailyPaceRemaining = null, QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
+            int? dailyPaceRemaining = null, QuotaActivities activities = null, QuotaWindowFreshness freshness = null,
+            string failedPhase = null, int failureCount = MultiAccountController.RefreshFailureNoticeThreshold)
         {
             if (QuotaTipBlockedByMenu()) return true;
             try
             {
-                QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess, activities, freshness);
+                QuotaTipLine[] rows = BuildQuotaTipLines(reply, error, lastSuccess, activities, freshness, failedPhase, failureCount);
                 if (rows.Length == 0) { HideQuotaTip(); return true; }
                 if (quotaTip == null || quotaTip.IsDisposed) quotaTip = new UiQuotaTip();
-                quotaTip.Present(icon, header, rows, null, error == null ? dailyPaceRemaining : null);
+                quotaTip.Present(icon, header, rows, null, dailyPaceRemaining);
                 return true;
             }
             catch
@@ -3325,10 +3470,11 @@ namespace QuotaTrayApp
         }
         internal void HideQuotaTip() { if (quotaTip != null && !quotaTip.IsDisposed) quotaTip.Dismiss(); }
         internal bool RefreshQuotaTip(NativeTrayIcon icon, string header, ConnectionReply reply, string error, DateTime lastSuccess,
-            int? dailyPaceRemaining = null, QuotaActivities activities = null, QuotaWindowFreshness freshness = null)
+            int? dailyPaceRemaining = null, QuotaActivities activities = null, QuotaWindowFreshness freshness = null,
+            string failedPhase = null, int failureCount = MultiAccountController.RefreshFailureNoticeThreshold)
         {
             if (quotaTip == null || quotaTip.IsDisposed || !quotaTip.PrepareRefresh(icon)) return true;
-            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining, activities, freshness);
+            return ShowQuotaTip(icon, header, reply, error, lastSuccess, dailyPaceRemaining, activities, freshness, failedPhase, failureCount);
         }
 
         internal void EnsureMultiShortcut(ConnectionReply reply)
@@ -3367,8 +3513,10 @@ namespace QuotaTrayApp
                 settings.Save(root);
                 nodeExe = FindNode(settings.codexPath);
                 if (fromConnections && accountForm != null) accountForm.SetCodexPath(settings.codexPath, nodeExe);
+                else queryRuntime.Configure(settings.codexPath, nodeExe);
                 Log("手动识别 Codex：" + settings.codexPath);
-                RestartMultiAccounts();
+                if (multiAccounts == null) RestartMultiAccounts();
+                else multiAccounts.ReloadBindings(true);
                 refreshNow.Set();
             }
         }
@@ -3904,7 +4052,7 @@ namespace QuotaTrayApp
             }
 
             UpdateUi();
-            UpdateDesktopIcon(primaryUsed, secondaryUsed);
+            UpdateDesktopIcon(primaryUsed, secondaryUsed, plan);
             EvaluateNotify();
         }
 
@@ -3914,7 +4062,7 @@ namespace QuotaTrayApp
         //   ① 每次用新文件名（Explorer 按路径缓存图标，同路径覆盖内容它经常不认）；
         //      文件名里带本次运行时刻，避免重启后撞上旧缓存；
         //   ② 只有百分比真的变了才写，避免白折腾和桌面闪。
-        private void UpdateDesktopIcon(double pUsed, double sUsed)
+        private void UpdateDesktopIcon(double pUsed, double sUsed, string gaugePlan)
         {
             if (noDesktopTouch || accountDiscoveryPending) return;
             try
@@ -3923,17 +4071,12 @@ namespace QuotaTrayApp
                 if (File.Exists(Path.Combine(root, "disable-desktop-icon.txt"))) return;
                 string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Application.ExecutablePath);
                 if (lnkPath == null) return;
-                bool hasQuota = pUsed >= 0 || sUsed >= 0;
-                bool single = hasQuota && (pUsed < 0 || sUsed < 0);
-                int p = pUsed < 0 ? -1 : QuotaWindow.DisplayUsed(pUsed);
-                int s = sUsed < 0 ? -1 : QuotaWindow.DisplayUsed(sUsed);
-                string key = "v2:" + (single ? "S" : "D") + p + "/" + s;
-                if (key == desktopIconKey && string.Equals(lnkPath, desktopIconLink, StringComparison.OrdinalIgnoreCase)) return;
-
-                desktopIconSeq++;
+                string cachedKey = string.Equals(lnkPath, desktopIconLink, StringComparison.OrdinalIgnoreCase) ? desktopIconKey : null;
                 string icoPath = Path.Combine(root,
-                    "desktop-icon-" + desktopIconRunTag + "-" + desktopIconSeq + ".ico");
-                WriteIco(icoPath, Math.Max(0, p), single && s < 0 ? p : Math.Max(0, s), single, hasQuota);
+                    "desktop-icon-" + desktopIconRunTag + "-" + (desktopIconSeq + 1) + ".ico");
+                string key = WriteDesktopGaugeIfChanged(icoPath, pUsed, sUsed, gaugePlan, cachedKey);
+                if (key == null) return;
+                desktopIconSeq++;
 
                 Type shellType = Type.GetTypeFromProgID("WScript.Shell");
                 if (shellType == null) return;
@@ -3965,6 +4108,27 @@ namespace QuotaTrayApp
             {
                 Log("桌面图标同步失败：" + ex.Message);
             }
+        }
+
+        private const string DesktopGaugeCachePrefix = "v4:";
+
+        internal static string GaugeUsageKey(double used)
+        {
+            if (used < 0) return "-1";
+            return QuotaWindow.DisplayUsed(used).ToString();
+        }
+
+        internal static string WriteDesktopGaugeIfChanged(string path, double pUsed, double sUsed, string plan, string cachedKey)
+        {
+            bool hasQuota = pUsed >= 0 || sUsed >= 0;
+            bool single = hasQuota && (pUsed < 0 || sUsed < 0);
+            bool mirror = single && IsProGaugePlan(plan);
+            // 配色更新后，即使额度未变化也重绘桌面图标。
+            string key = DesktopGaugeCachePrefix + (mirror ? "M" : single ? "S" : "D")
+                + GaugeUsageKey(pUsed) + "/" + GaugeUsageKey(sUsed);
+            if (key == cachedKey) return null;
+            WriteIco(path, Math.Max(0, pUsed), Math.Max(0, single && sUsed < 0 ? pUsed : sUsed), single, hasQuota, mirror, true);
+            return key;
         }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -4034,7 +4198,7 @@ namespace QuotaTrayApp
                 if (parts.Length < 2) return;
                 string key = parts[0].Trim();
                 string ico = parts[1].Trim();
-                if (!key.StartsWith("v2:", StringComparison.Ordinal) || ico.Length == 0) return;
+                if (!key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal) || ico.Length == 0) return;
                 if (!File.Exists(ico)) return;
 
                 string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Application.ExecutablePath);
@@ -4165,7 +4329,7 @@ namespace QuotaTrayApp
                 {
                     tray.Text = ClampTray(L.F("{0} 天 剩余 {1}%｜{2}", secondaryDays,
                         100 - (int)Math.Round(secondaryUsed), CountdownTray(secondaryReset)));
-                    SetIcon(DrawSingleIcon(Math.Max(0.0, secondaryUsed), true));
+                    SetIcon(DrawSingleIcon(Math.Max(0.0, secondaryUsed), true, IsProGaugePlan(plan)));
                 }
                 else
                 {
@@ -4203,7 +4367,7 @@ namespace QuotaTrayApp
             }
 
             if (!multiMode && !hasData)
-                tray.Text = ClampTray(L.T(AccountStatusKey()) + (settings.HasCodex ? "" : "\n" + L.T("未识别到 Codex")));
+                tray.Text = ClampTray(L.T(AccountStatusKey()) + (queryRuntime.HasKnownHelper ? "" : "\n" + L.T("未识别到 Codex")));
 
             // 状态快照（方便排查）
             try
@@ -4258,13 +4422,12 @@ namespace QuotaTrayApp
         }
 
         // ---------- 画图标：原版造型，针对托盘/桌面增强可见性 ----------
-        // 保留两段细圆弧、较宽断口、圆头和中心菱形；提亮轨道并恢复柔和三级配色。
+        // 保留两段细圆弧、较宽断口、圆头和中心菱形；用冷灰蓝区分已用额度与柔和的三级剩余色。
         // 桌面保持现有比例；托盘单独略加厚和放大中心。两者均不旋转。
-        private static readonly Color TrackColor = Color.FromArgb(120, 129, 139);    // 冷灰蓝 #78818B
+        private static readonly Color TrackColor = Color.FromArgb(84, 96, 108);    // 冷灰蓝 #54606C
         private static readonly Color GreenColor = Color.FromArgb(120, 198, 171);  // 玉石绿 #78C6AB
         private static readonly Color AmberColor = Color.FromArgb(226, 188, 114);  // 暖琥珀 #E2BC72
         private static readonly Color LowColor = Color.FromArgb(229, 140, 136);    // 柔珊瑚 #E58C88
-        private static readonly Color DiamondColor = Color.FromArgb(129, 139, 149);// 中性冷灰 #818B95
 
         private static Color LevelColor(double used)
         {
@@ -4305,12 +4468,12 @@ namespace QuotaTrayApp
             return RenderGaugeCore(size, pUsed, sUsed, hasData, false);
         }
 
-        internal static Bitmap RenderTrayGauge(int size, double pUsed, double sUsed, bool hasData)
+        internal static Bitmap RenderTrayGauge(int size, double pUsed, double sUsed, bool hasData, bool roundUsage = false)
         {
-            return RenderGaugeCore(size, pUsed, sUsed, hasData, true);
+            return RenderGaugeCore(size, pUsed, sUsed, hasData, true, roundUsage);
         }
 
-        private static Bitmap RenderGaugeCore(int size, double pUsed, double sUsed, bool hasData, bool tray)
+        private static Bitmap RenderGaugeCore(int size, double pUsed, double sUsed, bool hasData, bool tray, bool roundUsage = false)
         {
             var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
             double center = size / 2.0;
@@ -4321,6 +4484,12 @@ namespace QuotaTrayApp
             double halfStroke2 = halfStroke * halfStroke;
             double diamond = size * (tray ? 5.4 : 5.1) / 24.0;
             double p = NormalizeUsed(pUsed, hasData), s = NormalizeUsed(sUsed, hasData);
+            // 托盘和桌面按整数绘制已用弧。
+            if (roundUsage)
+            {
+                p = Math.Round(p);
+                s = Math.Round(s);
+            }
             // 截图中的上弧约 100°、下弧约 200°；两侧角间隔各约 30°。
             GaugeArc top = MakeGaugeArc(radius, -40.0, 100.0, -1.0);
             GaugeArc bottom = MakeGaugeArc(radius, -10.0, 200.0, 1.0);
@@ -4339,7 +4508,7 @@ namespace QuotaTrayApp
                     double dx = x + (sx + 0.5) / samples - center;
                     double dy = y + (sy + 0.5) / samples - center;
                     Color color;
-                    if (Math.Abs(dx) + Math.Abs(dy) <= diamond) color = DiamondColor;
+                    if (Math.Abs(dx) + Math.Abs(dy) <= diamond) color = TrackColor;
                     else
                     {
                         double r = Math.Sqrt(dx * dx + dy * dy);
@@ -4367,11 +4536,11 @@ namespace QuotaTrayApp
             return Math.Max(0.0, Math.Min(100.0, used));
         }
 
-        // ---------- 单额度（Pro）：整圈一个环 ----------
+        // ---------- 单额度：整圈一个环 ----------
         // 线宽、半径、中心菱形、三级配色全部沿用双环那套算式，一个参数都不另设。
         // 唯一区别：上下两段之间那两条 30° 断口被接上，变成连续的 360° 整圈。
-        // 消耗从 12 点开始顺时针走满一圈：灰色 = 已用，彩色 = 剩余（与界面一律报剩余一致）。
-        internal static Bitmap RenderSingleGauge(int size, double used, bool hasData, bool tray)
+        // 消耗从 12 点开始，Pro 逆时针，其他套餐保留顺时针。灰色为已用，彩色为剩余。
+        internal static Bitmap RenderSingleGauge(int size, double used, bool hasData, bool tray, bool mirror = false, bool roundUsage = false)
         {
             var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
             double center = size / 2.0;
@@ -4380,6 +4549,7 @@ namespace QuotaTrayApp
             double halfStroke2 = halfStroke * halfStroke;
             double diamond = size * (tray ? 5.4 : 5.1) / 24.0;
             double u = NormalizeUsed(used, hasData);
+            if (roundUsage) u = Math.Round(u);
             // 整圈从 12 点（-90°）顺时针；已用多少度，剩余就从那里开始画多少度。
             GaugeArc remain = MakeGaugeArc(radius, -90.0 + 360.0 * u / 100.0, 360.0 * (1.0 - u / 100.0), 1.0);
             Color levelColor = LevelColor(u);
@@ -4395,7 +4565,7 @@ namespace QuotaTrayApp
                     double dx = x + (sx + 0.5) / samples - center;
                     double dy = y + (sy + 0.5) / samples - center;
                     Color color;
-                    if (Math.Abs(dx) + Math.Abs(dy) <= diamond) color = DiamondColor;
+                    if (Math.Abs(dx) + Math.Abs(dy) <= diamond) color = TrackColor;
                     else
                     {
                         double r = Math.Sqrt(dx * dx + dy * dy);
@@ -4408,7 +4578,7 @@ namespace QuotaTrayApp
                     }
                     coverage++; red += color.R; green += color.G; blue += color.B;
                 }
-                if (coverage != 0) bmp.SetPixel(x, y, Color.FromArgb(
+                if (coverage != 0) bmp.SetPixel(mirror ? size - 1 - x : x, y, Color.FromArgb(
                     (coverage * 255 + count / 2) / count,
                     (red + coverage / 2) / coverage, (green + coverage / 2) / coverage, (blue + coverage / 2) / coverage));
             }
@@ -4734,7 +4904,7 @@ namespace QuotaTrayApp
                         double used = i == 1 ? 40.0 : (i - 2) * 25.0;
                         using (Bitmap tile = i == 0
                             ? RenderGauge(cell, 40, 40, true)
-                            : RenderSingleGauge(cell, used, true, false))
+                            : RenderSingleGauge(cell, used, true, false, true))
                         {
                             g.DrawImageUnscaled(tile, left, top);
                         }
@@ -4765,7 +4935,7 @@ namespace QuotaTrayApp
                     double tu = (i - 1) * 25.0;
                     using (Bitmap t = i == 0
                         ? RenderTrayGauge(s32, 40, 40, true)
-                        : RenderSingleGauge(s32, tu, true, true))
+                        : RenderSingleGauge(s32, tu, true, true, true))
                     {
                         tg.DrawImage(t, new Rectangle(left, tgap, tw, tw));
                     }
@@ -4777,9 +4947,9 @@ namespace QuotaTrayApp
         }
 
         // 单额度（Pro）：托盘上就是一个环
-        private static Icon DrawSingleIcon(double used, bool hasData)
+        private static Icon DrawSingleIcon(double used, bool hasData, bool mirror, bool roundUsage = false)
         {
-            using (var bmp = RenderSingleGauge(32, used, hasData, true))
+            using (var bmp = RenderSingleGauge(32, used, hasData, true, mirror, roundUsage))
             {
                 IntPtr h = bmp.GetHicon();
                 try
@@ -4796,9 +4966,9 @@ namespace QuotaTrayApp
             }
         }
 
-        private static Icon DrawIcon(double pUsed, double sUsed, bool hasData)
+        private static Icon DrawIcon(double pUsed, double sUsed, bool hasData, bool roundUsage = false)
         {
-            var bmp = RenderTrayGauge(32, pUsed, sUsed, hasData);
+            var bmp = RenderTrayGauge(32, pUsed, sUsed, hasData, roundUsage);
             try
             {
                 IntPtr h = bmp.GetHicon();
@@ -4821,14 +4991,15 @@ namespace QuotaTrayApp
         }
 
         /// <summary>把同一个图案写成多尺寸 .ico，供 exe 和桌面快捷方式使用。</summary>
-        public static void WriteIco(string path, double pUsed, double sUsed, bool single, bool hasQuota = true)
+        public static void WriteIco(string path, double pUsed, double sUsed, bool single, bool hasQuota = true, bool mirror = false, bool roundUsage = false)
         {
             int[] sizes = new int[] { 16, 24, 32, 48, 64, 128, 256 };
             var pngs = new System.Collections.Generic.List<byte[]>();
 
             foreach (int s in sizes)
             {
-                using (var bmp = single ? RenderSingleGauge(s, sUsed, hasQuota, false) : RenderGauge(s, pUsed, sUsed, hasQuota))
+                using (var bmp = single ? RenderSingleGauge(s, sUsed, hasQuota, false, mirror, roundUsage)
+                    : RenderGaugeCore(s, pUsed, sUsed, hasQuota, false, roundUsage))
                 using (var ms = new MemoryStream())
                 {
                     bmp.Save(ms, ImageFormat.Png);

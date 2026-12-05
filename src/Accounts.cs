@@ -50,6 +50,7 @@ namespace QuotaTrayApp
                 case "正在取消…": return Pick(text, "Cancelling…", "中止中…");
                 case "请在官方网页完成登录，然后回到这里核对账号。": return Pick(text, "Sign in on the official website, then check your account here.", "公式サイトでログインしてから、ここでアカウントを確認してください。");
                 case "正在检查…": return Pick(text, "Checking…", "確認中…");
+                case "暂不能再次检查额度，请稍后再试。": return Pick(text, "Quota cannot be checked again yet. Try shortly.", "まだ利用枠を再確認できません。少し待ってからお試しください。");
                 case "本次未读到额度": return Pick(text, "Quota unavailable", "利用枠を取得できませんでした");
                 case "未识别到可绑定账号。请选择 Codex 查询程序，或点击浏览器授权。": return Pick(text, "No account found. Select the Codex program, or use browser sign-in.", "アカウントが見つかりません。Codex プログラムを選択するか、ブラウザーで認証してください。");
                 case "请先选择 Codex 查询程序，再识别当前登录或使用浏览器授权。": return Pick(text, "Select the Codex program first, then detect your login or use browser sign-in.", "先に Codex プログラムを選択してから、ログインの確認またはブラウザー認証を行ってください。");
@@ -173,7 +174,8 @@ namespace QuotaTrayApp
         public bool ok;
         public string slot;
         public string code;
-        public string failedPhase;
+        public string failedPhase, failedMethod;
+        public int? rpcCode;
         public string error;
         public string authUrl;
         public string source;
@@ -210,6 +212,9 @@ namespace QuotaTrayApp
         private int fittedHeight, lastCardsHeight = -1;
         private bool adjustingLayout;
         private string nodeExe;
+        private readonly AccountQueryRuntime queryRuntime;
+        private readonly Func<string, bool> requestQuota;
+        private readonly DateTime[] knownQuotaTimes = new DateTime[5];
         private readonly string script, reportPath;
         private string codexExe;
         internal event EventHandler LocateRequested;
@@ -237,6 +242,8 @@ namespace QuotaTrayApp
         private readonly object processGate = new object();
         private Process activeProcess;
         private bool busy, closeWhenIdle;
+        private int sharedQuotaIndex = -1;
+        private DateTime sharedQuotaBaseline;
         private bool listingAccounts;
         private bool arrangingAccounts, layoutQueued;
         private volatile bool cancellationRequested;
@@ -248,10 +255,13 @@ namespace QuotaTrayApp
             return !String.IsNullOrEmpty(local) && File.Exists(Path.Combine(local, "CodexQuotaTray", "accounts", "accounts.json"));
         }
 
-        internal AccountConnectionForm(string node, string codex, string dataDir, IEnumerable<SettingsAccount> knownAccounts = null)
+        internal AccountConnectionForm(string node, string codex, string dataDir, IEnumerable<SettingsAccount> knownAccounts = null,
+            AccountQueryRuntime runtime = null, Func<string, bool> requestQuota = null)
         {
             nodeExe = node;
             codexExe = codex;
+            queryRuntime = runtime;
+            this.requestQuota = requestQuota;
             script = EnsureScript(dataDir);
             reportPath = Path.Combine(dataDir, "account-status.json");
             if (knownAccounts != null)
@@ -261,6 +271,7 @@ namespace QuotaTrayApp
                     if (index < 0) continue;
                     knownBinding[index] = true;
                     failedBinding[index] = account.Failed;
+                    knownQuotaTimes[index] = account.LastSuccess;
                 }
             Text = AccountText.T("账号绑定");
             Font = UiTheme.UiFont(10.5f);
@@ -466,7 +477,7 @@ namespace QuotaTrayApp
                 SetVisibleIfChanged(connectButtons[i], !pending);
                 connectButtons[i].Enabled = !busy && !pending;
                 SetVisibleIfChanged(checkButtons[i], slot.connected && !pending);
-                checkButtons[i].Enabled = !busy && slot.connected && !pending;
+                checkButtons[i].Enabled = !busy && sharedQuotaIndex < 0 && slot.connected && !pending;
                 SetVisibleIfChanged(unbindButtons[i], slot.connected && !pending);
                 unbindButtons[i].Enabled = !busy && slot.connected && !pending;
                 SetVisibleIfChanged(confirmButtons[i], pending);
@@ -603,6 +614,7 @@ namespace QuotaTrayApp
             if (busy) throw new InvalidOperationException("Account operation in progress");
             codexExe = path;
             nodeExe = node;
+            if (queryRuntime != null) queryRuntime.Configure(path, node);
             discoveredIdentity = null;
             status.Text = "";
             UpdateReadingMode();
@@ -611,12 +623,19 @@ namespace QuotaTrayApp
 
         private void UpdateReadingMode()
         {
-            bool connected = false;
-            foreach (ConnectedSlot slot in slots) if (slot != null && slot.connected) connected = true;
-            bool codexMissing = String.IsNullOrEmpty(codexExe) || !File.Exists(codexExe);
-            modeLabel.Name = codexMissing ? "account-status-warning" : "account-binding-mode";
-            modeLabel.ForeColor = codexMissing ? UiTheme.WarningText : UiTheme.TextColor;
-            if (codexMissing)
+            bool connected = false, usesCurrentLogin = false;
+            foreach (ConnectedSlot slot in slots)
+            {
+                if (slot == null || !slot.connected) continue;
+                connected = true;
+                usesCurrentLogin |= slot.source == "current";
+            }
+            bool helperMissing = queryRuntime == null ? String.IsNullOrEmpty(codexExe) || !File.Exists(codexExe)
+                : !queryRuntime.HasKnownHelper;
+            bool warn = helperMissing && (!connected || usesCurrentLogin);
+            modeLabel.Name = warn ? "account-status-warning" : "account-binding-mode";
+            modeLabel.ForeColor = warn ? UiTheme.WarningText : UiTheme.TextColor;
+            if (warn)
             {
                 modeLabel.Text = L.T("未识别到 Codex") + "  ·  " +
                     (connected ? AccountText.T("当前读取：已绑定账号") : L.T("未绑定任何账号"));
@@ -669,12 +688,28 @@ namespace QuotaTrayApp
         private void Run(string command, int index)
         {
             if (busy) return;
-            if (command != "list" && command != "unbind" && (String.IsNullOrEmpty(codexExe) || !File.Exists(codexExe)))
+            if (command == "query" && requestQuota != null)
+            {
+                if (index < 0 || index >= slots.Length || !slots[index].connected || slots[index].pending || sharedQuotaIndex >= 0) return;
+                sharedQuotaIndex = index;
+                sharedQuotaBaseline = knownQuotaTimes[index];
+                status.Text = AccountText.T("正在检查…");
+                UpdateButtons();
+                if (!requestQuota(SlotNames[index]) && sharedQuotaIndex == index)
+                {
+                    sharedQuotaIndex = -1;
+                    status.Text = AccountText.T("暂不能再次检查额度，请稍后再试。");
+                    UpdateButtons();
+                }
+                return;
+            }
+            if (queryRuntime == null && NeedsQueryHelper(command) && (String.IsNullOrEmpty(codexExe) || !File.Exists(codexExe)))
             {
                 status.Text = ConnectionError("missing_environment");
                 UpdateButtons();
                 return;
             }
+            sharedQuotaIndex = -1;
             busy = true;
             listingAccounts = command == "list";
             cancellationRequested = false;
@@ -721,7 +756,7 @@ namespace QuotaTrayApp
                             if (command == "query")
                             {
                                 failedBinding[index] = true;
-                                quotaLabels[index].Text = "";
+                                if (result != null && result.code == "identity_mismatch") quotaLabels[index].Text = "";
                             }
                             SaveObservations();
                         }
@@ -729,6 +764,7 @@ namespace QuotaTrayApp
                         status.Text = (command == "discover" || command == "bind-current") &&
                             (failure == "identity_unavailable" || failure == "auth_failed")
                             ? AccountText.T("未识别到可绑定账号。请选择 Codex 查询程序，或点击浏览器授权。")
+                            : command == "query" && failure == "auth_failed" ? L.T("当前绑定的登录不可用，请重新绑定账号。")
                             : ConnectionError(failure);
                         if (command == "discover") { discoveredIdentity = null; UpdateReadingMode(); }
                         if (command == "list")
@@ -819,6 +855,56 @@ namespace QuotaTrayApp
             });
         }
 
+        // Production quota checks consume the same refreshed account data as the tray.
+        // A successful batch for another account must not confirm the selected slot.
+        internal void SyncQuotaRefresh(AccountRefreshStatus result, IEnumerable<SettingsAccount> rows)
+        {
+            if (requestQuota == null || IsDisposed) return;
+            SettingsAccount selected = null;
+            if (rows != null)
+            {
+                foreach (SettingsAccount row in rows)
+                {
+                    if (row == null) continue;
+                    int slot = Array.IndexOf(SlotNames, row.Slot);
+                    if (slot < 0) continue;
+                    knownQuotaTimes[slot] = row.LastSuccess;
+                    if (slot == sharedQuotaIndex) selected = row;
+                }
+            }
+            if (sharedQuotaIndex < 0 || result == null || result.Phase == AccountRefreshPhase.Idle || result.Phase == AccountRefreshPhase.Refreshing) return;
+
+            int index = sharedQuotaIndex;
+            sharedQuotaIndex = -1;
+            WindowInfo primary = selected == null || (selected.Freshness != null && selected.Freshness.ShortError != null) ? null : selected.Primary;
+            WindowInfo secondary = selected == null || (selected.Freshness != null && selected.Freshness.LongError != null) ? null : selected.Secondary;
+            bool accepted = (result.Phase == AccountRefreshPhase.Succeeded || result.Phase == AccountRefreshPhase.PartiallyFailed)
+                && selected != null && !selected.Failed && selected.LastSuccess > sharedQuotaBaseline
+                && (ValidWindow(primary) || ValidWindow(secondary));
+            ConnectionObservation observation = observations[index];
+            failedBinding[index] = !accepted;
+            if (accepted)
+            {
+                quotaLabels[index].Text = QuotaText(primary, secondary);
+                observation.code = "ok";
+                observation.checkedAt = selected.LastSuccess.ToUniversalTime().ToString("o");
+                observation.primary = primary;
+                observation.secondary = secondary;
+                status.Text = AccountText.T("已核对账号并读到额度。");
+            }
+            else
+            {
+                string code = (selected == null ? null : selected.ReadError) ?? result.Error ?? "no_quota_data";
+                if (code == "identity_mismatch" || code == "not_connected") quotaLabels[index].Text = "";
+                observation.code = SafeCode(code);
+                observation.checkedAt = null;
+                observation.primary = observation.secondary = null;
+                status.Text = code == "no_quota_data" ? AccountText.T("本次未读到额度") : ConnectionError(code);
+            }
+            SaveObservations();
+            UpdateButtons();
+        }
+
         private void ApplyList(ConnectedSlot[] accounts)
         {
             adjustingLayout = true;
@@ -895,7 +981,7 @@ namespace QuotaTrayApp
                 case "cancelled": case "timeout": case "identity_mismatch": case "duplicate_account":
                 case "busy": case "account_busy": case "store_busy": case "not_connected": case "keyring_unavailable":
                 case "invalid_argument": case "missing_environment": case "unsafe_path": case "already_connected":
-                case "no_candidate": case "identity_unavailable": case "auth_failed": case "invalid_url":
+                case "no_candidate": case "identity_unavailable": case "auth_failed": case "invalid_url": case "query_runtime_unavailable":
                 case "server_error": case "invalid_response": case "storage_error": case "no_quota_data":
                 case "node_start_failed": case "codex_launch_failed": case "codex_transport_closed": case "rate_limited":
                     return value;
@@ -908,6 +994,7 @@ namespace QuotaTrayApp
             switch (code)
             {
                 case "missing_environment": return AccountText.T("请先选择 Codex 查询程序，再识别当前登录或使用浏览器授权。");
+                case "query_runtime_unavailable": return L.T("额度查询组件暂不可用，正在自动重试。");
                 case "node_start_failed": return L.T("连接运行时无法启动。请重新选择 Codex 查询程序，或安装 Node.js 后重试。");
                 case "codex_launch_failed": return L.T("无法启动所选的 Codex 查询程序，请重新选择。");
                 case "rate_limited": return L.T("额度服务已限流，稍后重试。");
@@ -959,17 +1046,26 @@ namespace QuotaTrayApp
             lock (AccountOperationGate.Sync) return ExecuteCore(command, slot);
         }
 
+        private static bool NeedsQueryHelper(string command)
+        {
+            return command != "list" && command != "unbind" && command != "cancel";
+        }
+
         private ConnectionReply ExecuteCore(string command, string slot)
         {
             ConnectionReply result = null;
             object resultGate = new object();
             bool badOutput = false;
+            var outputComplete = new System.Threading.Tasks.TaskCompletionSource<bool>();
             try
             {
                 // Listing is local metadata only; missing Codex must not hide the five slots.
-                if (command != "list" && command != "unbind" && (string.IsNullOrEmpty(codexExe) || !File.Exists(codexExe)))
-                    return Failure("missing_environment");
-                var psi = new ProcessStartInfo(nodeExe, "\"" + script + "\" " + command + (slot.Length == 0 ? "" : " " + slot));
+                AccountQueryRuntime.Paths runtime = queryRuntime == null ? null : queryRuntime.Resolve();
+                string helper = runtime == null ? codexExe : runtime.Codex;
+                if (NeedsQueryHelper(command) && (string.IsNullOrEmpty(helper) || !File.Exists(helper)))
+                    return Failure(runtime == null ? "missing_environment" : "query_runtime_unavailable");
+                var psi = new ProcessStartInfo(runtime == null ? nodeExe : runtime.Node,
+                    "\"" + script + "\" " + command + (slot.Length == 0 ? "" : " " + slot));
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardInput = true;
@@ -977,7 +1073,7 @@ namespace QuotaTrayApp
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.StandardErrorEncoding = Encoding.UTF8;
-                if (!string.IsNullOrEmpty(codexExe)) psi.EnvironmentVariables["CODEX_CLI_PATH"] = codexExe;
+                if (!string.IsNullOrEmpty(helper)) psi.EnvironmentVariables["CODEX_CLI_PATH"] = helper;
                 else psi.EnvironmentVariables.Remove("CODEX_CLI_PATH");
                 using (var p = new Process())
                 {
@@ -985,7 +1081,7 @@ namespace QuotaTrayApp
                     p.ErrorDataReceived += delegate { };
                     p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
                     {
-                        if (e.Data == null) return;
+                        if (e.Data == null) { outputComplete.TrySetResult(true); return; }
                         if (e.Data.Length > 32768) { lock (resultGate) badOutput = true; return; }
                         try
                         {
@@ -1043,7 +1139,7 @@ namespace QuotaTrayApp
                     p.BeginErrorReadLine();
                     Stopwatch clock = Stopwatch.StartNew();
                     long cancelAt = -1;
-                    int timeout = command == "login" ? 240000 : 90000;
+                    int timeout = command == "login" ? 240000 : command == "list" ? 15000 : 40000;
                     while (!p.WaitForExit(200))
                     {
                         if (cancellationRequested && cancelAt < 0) cancelAt = clock.ElapsedMilliseconds;
@@ -1059,7 +1155,8 @@ namespace QuotaTrayApp
                         catch { try { p.Kill(); } catch { } }
                         return Failure(cancellationRequested ? "cancelled" : "timeout");
                     }
-                    p.WaitForExit(); // Drain asynchronous stdout before inspecting the final result.
+                    // The bridge may exit while a descendant still holds the output pipe.
+                    if (!outputComplete.Task.Wait(1500)) return Failure(cancellationRequested ? "cancelled" : "timeout");
                     lock (resultGate)
                     {
                         if (badOutput || result == null || p.ExitCode != 0) return Failure("client_error");

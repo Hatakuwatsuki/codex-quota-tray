@@ -121,24 +121,36 @@ namespace QuotaTrayApp
         internal double DailyBudget;
         internal double TodayUsed;
         internal double PeriodEndsAt;
+        internal double ReferencePointsPerMinute;
     }
 
     internal sealed class QuotaActivity
     {
         internal const int MaxSampleSeconds = 120;
         internal static readonly QuotaActivity Waiting = new QuotaActivity(0, 0, TimeSpan.Zero);
-        internal readonly double WindowMinutes, UsedPoints;
+        internal readonly double WindowMinutes, UsedPoints, ReferencePointsPerMinute;
+        private readonly double? estimatedRate;
+        private readonly double rateUncertainty;
         internal readonly TimeSpan Elapsed;
-        internal QuotaActivity(double windowMinutes, double usedPoints, TimeSpan elapsed)
+        internal QuotaActivity(double windowMinutes, double usedPoints, TimeSpan elapsed, double referencePointsPerMinute = 0,
+            double? estimatedRate = null, double rateUncertainty = 0)
         {
             WindowMinutes = windowMinutes;
             UsedPoints = usedPoints;
             Elapsed = elapsed;
+            ReferencePointsPerMinute = referencePointsPerMinute;
+            this.estimatedRate = estimatedRate;
+            this.rateUncertainty = rateUncertainty;
+        }
+
+        internal QuotaActivity WithReference(double reference)
+        {
+            return new QuotaActivity(WindowMinutes, UsedPoints, Elapsed, reference, estimatedRate, rateUncertainty);
         }
 
         internal double PointsPerMinute
         {
-            get { return Elapsed > TimeSpan.Zero ? UsedPoints / Elapsed.TotalMinutes : 0; }
+            get { return estimatedRate ?? (Elapsed > TimeSpan.Zero ? UsedPoints / Elapsed.TotalMinutes : 0); }
         }
 
         internal int Bars
@@ -147,14 +159,32 @@ namespace QuotaTrayApp
             {
                 if (Elapsed <= TimeSpan.Zero || UsedPoints <= 1e-6) return 0;
                 double rate = PointsPerMinute;
-                return SpeedFor(WindowMinutes, rate);
+                if (rate <= 1e-9) return 0;
+                if (rateUncertainty > 0)
+                {
+                    // Whole-point readings bound the possible rate. When that range straddles
+                    // the recommendation, there is no evidence to call it fast or slow.
+                    double reference = ReferencePointsPerMinute > 0 && !double.IsInfinity(ReferencePointsPerMinute)
+                        ? ReferencePointsPerMinute : 100.0 / WindowMinutes;
+                    if (rate + rateUncertainty < reference) return 1;
+                    return rate - rateUncertainty > reference ? 3 : 2;
+                }
+                return SpeedFor(WindowMinutes, rate, ReferencePointsPerMinute);
             }
         }
 
-        internal static int SpeedFor(double windowMinutes, double rate)
+        internal static int SpeedFor(double windowMinutes, double rate, double referencePointsPerMinute = 0)
         {
             if (!QuotaWindow.IsLong(windowMinutes)) return rate < 0.5 ? 1 : rate < 4 ? 2 : 3;
-            // The weekly budget would last a whole window, half a window, or less.
+            // Compare observed use against the complete recommendation period's budget,
+            // never its remaining budget. Sampling and the five-hour bands stay independent.
+            if (referencePointsPerMinute > 0 && !double.IsInfinity(referencePointsPerMinute))
+            {
+                double relativeRate = rate / referencePointsPerMinute;
+                if (relativeRate < 1.0 - 1e-9) return 1;
+                return relativeRate > 1.0 + 1e-9 ? 3 : 2;
+            }
+            // Keep the original weekly scale for precise readings without a recommendation.
             double multiple = rate * windowMinutes / 100.0;
             if (multiple <= 1.0 + 1e-9) return 1;
             return multiple <= 2.0 + 1e-9 ? 2 : 3;
@@ -165,6 +195,9 @@ namespace QuotaTrayApp
     {
         internal const int MaxWindowSeconds = 3600;
         internal static readonly TimeSpan MaxWindow = TimeSpan.FromSeconds(MaxWindowSeconds);
+        // At the nominal weekly pace a whole point takes about 101 minutes to appear.
+        private static readonly TimeSpan WholePointWindow = TimeSpan.FromHours(4);
+        private const double FullWeightMinutes = 15;
         private sealed class Sample
         {
             internal TimeSpan Time;
@@ -186,9 +219,15 @@ namespace QuotaTrayApp
         }
 
         private readonly LinkedList<Sample> samples = new LinkedList<Sample>();
+        private readonly bool weekly;
         private TimeSpan lastChange, windowStartedAt;
         private int targetSeconds;
         private bool paused;
+
+        internal QuotaActivitySeries(bool weekly = false)
+        {
+            this.weekly = weekly;
+        }
 
         internal SavedSeries Capture(long epochTicks)
         {
@@ -207,8 +246,9 @@ namespace QuotaTrayApp
 
         internal bool Restore(SavedSeries saved, long epochTicks, long nowTicks, long latestTicks, double latestUsed)
         {
+            TimeSpan retention = weekly ? WholePointWindow : MaxWindow;
             if (saved == null || saved.Points == null || saved.Points.Length == 0 ||
-                saved.Points.Length > MaxWindowSeconds / PollCadencePolicy.MinCooldownSeconds + 1 ||
+                saved.Points.Length > retention.TotalSeconds / PollCadencePolicy.MinCooldownSeconds + 1 ||
                 saved.LastChangeTicks <= 0 || saved.LastChangeTicks > latestTicks ||
                 saved.WindowStartTicks <= 0 || saved.WindowStartTicks > latestTicks ||
                 (saved.TargetSeconds != 30 && saved.TargetSeconds != 60 && saved.TargetSeconds != 300 &&
@@ -223,7 +263,7 @@ namespace QuotaTrayApp
                     !(point.Used >= lastUsed && point.Used <= 100)) return false;
                 lastTicks = point.UtcTicks;
                 lastUsed = point.Used;
-                if (nowTicks - lastTicks <= MaxWindow.Ticks)
+                if (nowTicks - lastTicks <= retention.Ticks)
                     restored.Add(new Sample { Time = TimeSpan.FromTicks(lastTicks - epochTicks), Used = lastUsed });
             }
             if (restored.Count == 0 || lastTicks != latestTicks || lastUsed != latestUsed) return false;
@@ -246,6 +286,8 @@ namespace QuotaTrayApp
                 if (window != null) samples.AddLast(new Sample { Time = now, Used = window.used });
                 return null;
             }
+
+            if (weekly) return RecordWeekly(window, now, delta);
 
             if (delta > 1e-6)
             {
@@ -279,6 +321,57 @@ namespace QuotaTrayApp
             samples.AddLast(new Sample { Time = now, Used = window.used });
             return start == null ? null : new QuotaActivity(window.windowMins, window.used - start.Used, now - start.Time);
         }
+
+        private QuotaActivity RecordWeekly(WindowInfo window, TimeSpan now, double delta)
+        {
+            if (delta > 1e-6) lastChange = now;
+            while (samples.First != null && now - samples.First.Value.Time > WholePointWindow)
+                samples.RemoveFirst();
+            var latest = new Sample { Time = now, Used = window.used };
+            if (samples.Count >= 2 && samples.Last.Previous.Value.Used == latest.Used && samples.Last.Value.Used == latest.Used &&
+                now - samples.Last.Previous.Value.Time <= TimeSpan.FromMinutes(1))
+                samples.RemoveLast(); // retain at least one point per minute on a flat stretch
+            samples.AddLast(latest);
+
+            bool wholePoints = true;
+            for (var node = samples.Last; node != null; node = node.Previous)
+            {
+                if (now - node.Value.Time > MaxWindow) break;
+                if (Math.Abs(node.Value.Used - Math.Round(node.Value.Used)) <= 1e-6) continue;
+                wholePoints = false;
+                break;
+            }
+
+            TimeSpan lookback = wholePoints ? WholePointWindow : MaxWindow;
+            while (samples.First.Next != null && now - samples.First.Value.Time > lookback)
+                samples.RemoveFirst();
+            var start = samples.First;
+            if (start.Next == null || now - lastChange >= lookback) return null;
+
+            double weightedPoints = 0, weightedMinutes = 0;
+            double limit = lookback.TotalMinutes;
+            for (var point = start; point.Next != null; point = point.Next)
+            {
+                Sample older = point.Value, newer = point.Next.Value;
+                double ageAfter = (now - older.Time).TotalMinutes;
+                double ageBefore = (now - newer.Time).TotalMinutes;
+                // Integrate the age weight across the interval where the change was observed.
+                double minutes = WeightedMinutes(ageAfter, limit) - WeightedMinutes(ageBefore, limit);
+                weightedMinutes += minutes;
+                weightedPoints += (newer.Used - older.Used) * minutes / (ageAfter - ageBefore);
+            }
+
+            double observed = latest.Used - start.Value.Used;
+            double rate = wholePoints && observed <= 1 + 1e-6 ? 0 : weightedPoints / weightedMinutes;
+            double uncertainty = wholePoints ? 1 / weightedMinutes : 0;
+            return new QuotaActivity(window.windowMins, observed, now - start.Value.Time, 0, rate, uncertainty);
+        }
+
+        private static double WeightedMinutes(double age, double limit)
+        {
+            double taperAge = Math.Max(0, age - FullWeightMinutes);
+            return age - taperAge * taperAge / (2 * (limit - FullWeightMinutes));
+        }
     }
 
     internal sealed class QuotaActivities
@@ -293,6 +386,13 @@ namespace QuotaTrayApp
         }
 
         internal QuotaActivity For(bool longWindow) { return (longWindow ? Long : Short) ?? QuotaActivity.Waiting; }
+
+        internal QuotaActivities WithWeeklyReference(DailyPaceProgress progress)
+        {
+            double reference = progress != null && progress.Available ? progress.ReferencePointsPerMinute : 0;
+            return new QuotaActivities(Short, Long == null ? null :
+                Long.WithReference(reference));
+        }
     }
 
     // 每个账号单独按相邻有效样本的实际时间计算消耗速率。
@@ -309,7 +409,7 @@ namespace QuotaTrayApp
 
         private WindowInfo previousShort, previousLong;
         private readonly QuotaActivitySeries shortHistory = new QuotaActivitySeries();
-        private readonly QuotaActivitySeries longHistory = new QuotaActivitySeries();
+        private readonly QuotaActivitySeries longHistory = new QuotaActivitySeries(true);
         private TimeSpan observedAt, lastConsumption;
         private int interval = NormalSeconds;
 
@@ -414,16 +514,15 @@ namespace QuotaTrayApp
 
     internal enum PollQueryOutcome
     {
-        Success, Cancelled, AccountFailure, Timeout, NetworkUnavailable, ServiceFailure
+        Success, Cancelled, AccountFailure, RuntimeUnavailable, Timeout, NetworkUnavailable, ServiceFailure, TransientQueryFailure
     }
 
     // 各账号有独立退避。共享预算只因可能影响整个服务的故障退避。
     internal sealed class PollQuerySchedule
     {
-        private const int ManualRetrySeconds = 30;
         private readonly bool shared;
         private int consecutiveFailures;
-        private TimeSpan retryAt, requestAt, manualRetryAt;
+        private TimeSpan retryAt, requestAt;
         private PollQueryOutcome lastFailure;
         internal TimeSpan Due { get; private set; }
 
@@ -433,8 +532,10 @@ namespace QuotaTrayApp
         {
             if (now >= Due) return true;
             if (now < requestAt || !requested) return false;
-            return now >= retryAt || (manual && lastFailure != PollQueryOutcome.ServiceFailure && now >= manualRetryAt);
+            return now >= retryAt || (manual && !IsRateLimited(now));
         }
+
+        internal bool IsRateLimited(TimeSpan now) { return lastFailure == PollQueryOutcome.ServiceFailure && now < retryAt; }
 
         internal void RetryAfterNetworkRecovery()
         {
@@ -445,18 +546,35 @@ namespace QuotaTrayApp
 
         internal void Record(TimeSpan started, TimeSpan finished, int intervalSeconds, PollQueryOutcome outcome)
         {
+            if (shared) intervalSeconds = Math.Max(intervalSeconds, PollCadencePolicy.FastSeconds);
             TimeSpan fromStart = started.Add(TimeSpan.FromSeconds(intervalSeconds));
             TimeSpan fromFinish = finished.Add(TimeSpan.FromSeconds(PollCadencePolicy.MinCooldownSeconds));
             TimeSpan nextRegularDue = fromStart > fromFinish ? fromStart : fromFinish;
             requestAt = shared ? nextRegularDue : fromFinish;
 
-            if (outcome == PollQueryOutcome.Cancelled || (shared && outcome == PollQueryOutcome.AccountFailure))
+            if (outcome == PollQueryOutcome.Cancelled || (shared &&
+                (outcome == PollQueryOutcome.AccountFailure || outcome == PollQueryOutcome.RuntimeUnavailable ||
+                outcome == PollQueryOutcome.TransientQueryFailure)))
             {
                 Due = retryAt > nextRegularDue ? retryAt : nextRegularDue;
                 return;
             }
 
+            if (outcome == PollQueryOutcome.TransientQueryFailure)
+            {
+                consecutiveFailures = lastFailure == outcome ? Math.Min(consecutiveFailures + 1, 3) : 1;
+                lastFailure = outcome;
+                Due = retryAt = finished.Add(TimeSpan.FromSeconds(PollCadencePolicy.FastSeconds * consecutiveFailures));
+                return;
+            }
+            if (lastFailure == PollQueryOutcome.TransientQueryFailure) consecutiveFailures = 0;
             lastFailure = outcome;
+            if (outcome == PollQueryOutcome.RuntimeUnavailable)
+            {
+                consecutiveFailures = 0;
+                retryAt = Due = finished.Add(TimeSpan.FromSeconds(PollCadencePolicy.NormalSeconds));
+                return;
+            }
             if (outcome == PollQueryOutcome.Success)
             {
                 consecutiveFailures = 0;
@@ -468,7 +586,6 @@ namespace QuotaTrayApp
             consecutiveFailures = Math.Min(consecutiveFailures + 1, 4);
             int backoff = Math.Min(300, PollCadencePolicy.IdleSeconds * (1 << (consecutiveFailures - 1)));
             retryAt = Due = finished.Add(TimeSpan.FromSeconds(backoff));
-            manualRetryAt = finished.Add(TimeSpan.FromSeconds(ManualRetrySeconds));
         }
     }
 
@@ -724,6 +841,12 @@ namespace QuotaTrayApp
             PacePeriod period = Period(resetAt, originAt, nowUtc.ToUnixTimeSeconds());
             if (period.DaysLeft == 0) return new DailyPaceProgress { Available = false };
             double remaining = Math.Max(0.0, Math.Min(100.0, 100.0 - longWindow.used));
+
+            double dayStartRemaining = remaining;
+            if (sameCycle && state.DayKey == PeriodKey(period, originAt))
+                dayStartRemaining = Math.Max(state.DayStartRemaining, remaining);
+            double dailyBudget = dayStartRemaining / period.DaysLeft;
+            double reference = dailyBudget / ((period.EndsAt - period.StartsAt) / 60.0);
             if (QuotaWindow.IsExhausted(longWindow.used))
             {
                 return new DailyPaceProgress
@@ -731,16 +854,11 @@ namespace QuotaTrayApp
                     Available = true,
                     LongExhausted = true,
                     PeriodEndsAt = period.EndsAt,
+                    ReferencePointsPerMinute = reference,
                     RemainingPercent = 0,
                     DailyBudget = 0.0,
                     TodayUsed = 0.0
                 };
-            }
-
-            double dayStartRemaining = remaining;
-            if (sameCycle && state.DayKey == PeriodKey(period, originAt))
-            {
-                dayStartRemaining = Math.Max(state.DayStartRemaining, remaining);
             }
 
             double todayUsed = Math.Max(0.0, dayStartRemaining - remaining);
@@ -753,13 +871,13 @@ namespace QuotaTrayApp
                     Available = true,
                     FinalDay = true,
                     PeriodEndsAt = period.EndsAt,
+                    ReferencePointsPerMinute = reference,
                     RemainingPercent = pct,
                     DailyBudget = budget,
                     TodayUsed = todayUsed
                 };
             }
 
-            double dailyBudget = dayStartRemaining / period.DaysLeft;
             int remainingPercent = (dailyBudget <= 0.0 || todayUsed + 1e-6 >= dailyBudget)
                 ? 0
                 : Math.Max(0, Math.Min(100, (int)Math.Round(((dailyBudget - todayUsed) / dailyBudget) * 100.0)));
@@ -769,6 +887,7 @@ namespace QuotaTrayApp
                 Available = true,
                 FinalDay = false,
                 PeriodEndsAt = period.EndsAt,
+                ReferencePointsPerMinute = reference,
                 RemainingPercent = remainingPercent,
                 DailyBudget = dailyBudget,
                 TodayUsed = todayUsed

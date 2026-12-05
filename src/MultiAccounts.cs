@@ -399,13 +399,41 @@ namespace QuotaTrayApp
         internal DateTime LastSuccessFor(bool longWindow) { return longWindow ? LongLastSuccess : ShortLastSuccess; }
     }
 
+    internal enum AccountRefreshPhase { Idle, Refreshing, Succeeded, PartiallyFailed, Failed }
+
+    internal sealed class AccountRefreshStatus
+    {
+        internal static readonly AccountRefreshStatus Idle = new AccountRefreshStatus(AccountRefreshPhase.Idle);
+        internal static readonly AccountRefreshStatus Refreshing = new AccountRefreshStatus(AccountRefreshPhase.Refreshing);
+        internal readonly AccountRefreshPhase Phase;
+        internal readonly string Error;
+        internal AccountRefreshStatus(AccountRefreshPhase phase, string error = null) { Phase = phase; Error = error; }
+    }
+
     internal sealed class MultiAccountController : IDisposable
     {
+        // One click covers the accounts present at the start. While a reply is waiting
+        // to be applied, it stays issued so the worker does not query it again for this click.
+        private sealed class ManualQuotaRefresh
+        {
+            internal readonly HashSet<string> Pending = new HashSet<string>(StringComparer.Ordinal);
+            internal readonly HashSet<string> Issued = new HashSet<string>(StringComparer.Ordinal);
+            internal readonly HashSet<string> Targeted = new HashSet<string>(StringComparer.Ordinal);
+            internal readonly TimeSpan Deadline;
+            internal bool WaitingForBindings, DiscoveryRequested;
+            internal string RequestedSlot;
+            internal int Succeeded, Failed;
+            internal string Error;
+            internal ManualQuotaRefresh(TimeSpan deadline) { Deadline = deadline; }
+            internal bool Wants(string slot) { return Pending.Contains(slot) && !Issued.Contains(slot); }
+        }
+
         private sealed class State
         {
             internal ConnectedSlot account;
             internal string reminderIdentity;
             internal ConnectionReply reply, EvaluationReply;
+            internal WorkResult LatestWork;
             internal DateTime lastSuccess;
             internal DateTime ShortLastSuccess, LongLastSuccess;
             internal DateTime ShortPublishedUtc, LongPublishedUtc;
@@ -413,7 +441,8 @@ namespace QuotaTrayApp
             internal string ShortWindowError, LongWindowError;
             internal string DisplayAccountError, DisplayShortError, DisplayLongError;
             internal int lastVerifiedNetworkLoss;
-            internal string error = "not_checked";
+            internal string error = "not_checked", FailedPhase;
+            internal int RefreshFailureCount;
             internal NativeTrayIcon icon;
             internal string iconKey;
             internal NotifyWindow tier, fixedWindow;
@@ -436,21 +465,26 @@ namespace QuotaTrayApp
             internal ConnectionReply reply;
             internal ConnectedIdentity expected;
             internal int generation, networkLossSequence;
-            internal bool creditDetailsRequested;
+            internal bool creditDetailsRequested, manualAtStart, Applied;
+            internal bool refreshExistingBindings = true;
+            internal ManualQuotaRefresh manualRefresh;
+            internal string ManualError;
             internal QuotaActivities activities;
             internal PollCadencePolicy.SavedActivity activityCheckpoint;
-            internal TimeSpan readAt;
+            internal TimeSpan readAt, queryStartedAt;
             internal DateTime startedUtc, completedUtc, accountNextQueryUtc, sharedNextQueryUtc;
         }
         private sealed class RecentQuery
         {
-            public string slot, startedUtc, finishedUtc, error, failedPhase, accountNextQueryUtc, sharedNextQueryUtc;
+            public string slot, trigger, startedUtc, finishedUtc, error, failedPhase, failedMethod, accountNextQueryUtc, sharedNextQueryUtc;
+            public int? rpcCode;
             public bool success;
             public double? primaryUsedPercent, secondaryUsedPercent;
         }
         private const int RecentQueryCapacity = 32;
         private readonly TrayContext host;
-        private readonly string root, node, codex, script;
+        private readonly string root, script;
+        private readonly AccountQueryRuntime queryRuntime;
         private readonly AppSettings settings;
         private readonly ContextMenuStrip menu;
         private readonly Dictionary<string, State> states = new Dictionary<string, State>();
@@ -461,15 +495,18 @@ namespace QuotaTrayApp
         private readonly Thread worker;
         private volatile bool stopped;
         private bool listNeeded = true, listPending;
+        private bool refreshExistingBindings = true;
         private int listRetries;
         private TimeSpan listRetryAt;
         private readonly HashSet<string> refreshSlots = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> manualRefreshSlots = new HashSet<string>(StringComparer.Ordinal);
+        private ManualQuotaRefresh manualRefresh;
+        private TimeSpan nextManualRefreshAt;
+        private AccountRefreshStatus refreshStatus = AccountRefreshStatus.Idle, publishedRefreshStatus = AccountRefreshStatus.Idle;
         private bool networkUnavailable, networkRecoveryPending, watchingNetwork;
         private int networkLossSequence;
         private bool displayOffline;
         private int displayNetworkLoss;
-        private readonly bool canQuery;
         private string selected, desktopSource;
         private int generation;
         private Process active;
@@ -484,16 +521,19 @@ namespace QuotaTrayApp
         private readonly long pollClockEpochTicks = DateTime.UtcNow.Ticks;
         private readonly Stopwatch pollClock = Stopwatch.StartNew();
         internal const int QuotaReadMaxAgeSeconds = 120; // Two ordinary idle polling intervals.
+        internal const int RefreshFailureNoticeThreshold = 4;
         internal const int QuotaWindowExpiryGraceSeconds = 60; // Allow one idle poll for the server to publish the reset.
         private bool bindingsDiscovered;
         private int registeredSlots;
         internal bool Managed { get; private set; }
         internal bool HasOpenWindows { get { return overviewForm != null && !overviewForm.IsDisposed; } }
+        internal AccountRefreshStatus RefreshStatus { get { lock (gate) return refreshStatus; } }
 
-        internal MultiAccountController(TrayContext host, string root, string nodeExe, string codexExe, AppSettings settings, ContextMenuStrip menu)
+        internal MultiAccountController(TrayContext host, string root, string nodeExe, string codexExe, AppSettings settings,
+            ContextMenuStrip menu, AccountQueryRuntime runtime = null)
         {
-            this.host = host; this.root = root; node = nodeExe; codex = codexExe; this.settings = settings; this.menu = menu;
-            canQuery = !String.IsNullOrEmpty(codex) && File.Exists(codex);
+            this.host = host; this.root = root; this.settings = settings; this.menu = menu;
+            queryRuntime = runtime ?? new AccountQueryRuntime(codexExe, nodeExe);
             script = AccountConnectionForm.EnsureScript(root);
             dailyPace = DailyPaceTracker.Load(root);
             resetCreditsTracker = ResetCreditTracker.Load(root);
@@ -540,13 +580,14 @@ namespace QuotaTrayApp
                 case "timeout": case "cancelled": case "identity_mismatch": case "not_connected": case "keyring_unavailable":
                 case "busy": case "account_busy": case "store_busy": case "no_quota_data": case "server_error": case "invalid_response":
                 case "node_start_failed": case "codex_launch_failed": case "codex_transport_closed": case "rate_limited": case "auth_failed":
+                case "query_runtime_unavailable": case "identity_unavailable": case "storage_error": case "unsafe_path": case "missing_environment":
                     return value;
                 default: return "client_error";
             }
         }
         private static string ErrorText(string code)
         {
-            switch (code) { case "identity_mismatch": return L.T("账号身份变化，已停止读取。"); case "timeout": return L.T("连接超时，请重试。"); case "not_connected": return L.T("请先连接此账号。"); case "keyring_unavailable": return L.T("Windows 凭据库不可用，已停止连接。"); case "auth_failed": return L.T("当前绑定的 Codex 登录不可用，请刷新登录或重新绑定。"); case "node_start_failed": case "codex_launch_failed": return AccountConnectionForm.ConnectionError(code); default: return L.T("额度查询失败"); }
+            switch (code) { case "identity_mismatch": return L.T("账号身份变化，已停止读取。"); case "timeout": return L.T("连接超时，请重试。"); case "not_connected": return L.T("请先连接此账号。"); case "keyring_unavailable": return L.T("Windows 凭据库不可用，已停止连接。"); case "auth_failed": return L.T("当前绑定的登录不可用，请重新绑定账号。"); case "query_runtime_unavailable": return L.T("额度查询组件暂不可用，正在自动重试。"); case "node_start_failed": case "codex_launch_failed": return AccountConnectionForm.ConnectionError(code); default: return L.T("额度查询失败"); }
         }
         private static string PlanTitle(string value) { return PlanNames.Title(value); }
         private static int SlotNumber(string slot)
@@ -582,11 +623,12 @@ namespace QuotaTrayApp
             var requestBudget = new PollQuerySchedule(shared: true);
             while (!stopped)
             {
-                bool list, includeDetails = false; int gen;
+                bool list, listRefreshesExisting = false, includeDetails = false; int gen;
                 bool beganOffline = false;
                 int lastNetworkLoss = 0;
                 State candidate = null;
                 ConnectedSlot account = null;
+                WorkResult query = null;
                 lock (gate)
                 {
                     if (networkRecoveryPending)
@@ -596,17 +638,21 @@ namespace QuotaTrayApp
                         foreach (State state in states.Values) state.Schedule.RetryAfterNetworkRecovery();
                     }
                     TimeSpan now = pollClock.Elapsed;
+                    if (manualRefresh != null && !manualRefresh.WaitingForBindings &&
+                        manualRefresh.Issued.Count == 0 && requestBudget.IsRateLimited(now))
+                        FinishRefresh("rate_limited");
                     list = listNeeded && now >= listRetryAt;
                     gen = generation;
                     if (list)
                     {
                         listNeeded = false;
                         listPending = true;
+                        listRefreshesExisting = refreshExistingBindings;
                     }
                     else
                     {
                         bool manualOnly = !requestBudget.CanQuery(now);
-                        if (canQuery && !listPending && (!manualOnly || requestBudget.CanQuery(now, true, true)))
+                        if (!listPending && (!manualOnly || requestBudget.CanQuery(now, true, true)))
                             candidate = NextAccount(now, manualOnly);
                         if (candidate != null)
                         {
@@ -615,7 +661,16 @@ namespace QuotaTrayApp
                             lastNetworkLoss = networkLossSequence;
                             bool manual = manualRefreshSlots.Remove(account.slot);
                             bool refresh = refreshSlots.Remove(account.slot);
-                            includeDetails = manual || refresh || candidate.forceCreditDetail ||
+                            query = new WorkResult { command = "query", slot = account.slot, expected = account.identity,
+                                generation = gen, networkLossSequence = lastNetworkLoss, queryStartedAt = now };
+                            candidate.LatestWork = query;
+                            if (manualRefresh != null && manualRefresh.Wants(account.slot))
+                            {
+                                query.manualRefresh = manualRefresh;
+                                manualRefresh.Issued.Add(account.slot);
+                            }
+                            query.manualAtStart = query.manualRefresh != null || manual;
+                            includeDetails = query.manualAtStart || refresh || candidate.forceCreditDetail ||
                                 candidate.lastCreditDetailUtc == DateTime.MinValue ||
                                 (DateTime.UtcNow - candidate.lastCreditDetailUtc).TotalMinutes >= ResetCreditTracker.DetailIntervalMinutes;
                         }
@@ -631,12 +686,16 @@ namespace QuotaTrayApp
                         int retrySeconds = reply.ok ? 0 : BindingDiscoveryRetrySeconds(reply.code, listRetries);
                         if (retrySeconds > 0)
                         {
+                            if (manualRefresh != null && manualRefresh.WaitingForBindings) FinishRefresh(SafeCode(reply.code));
+                            if (listRetries == 0 && (reply.code == "query_runtime_unavailable" || reply.code == "node_start_failed"))
+                                results.Enqueue(new WorkResult { command = "list", reply = reply, generation = gen });
                             listRetries++;
                             listRetryAt = pollClock.Elapsed.Add(TimeSpan.FromSeconds(retrySeconds));
                             listNeeded = true;
                             listPending = false;
                         }
-                        else results.Enqueue(new WorkResult { command = "list", reply = reply, generation = gen });
+                        else results.Enqueue(new WorkResult { command = "list", reply = reply, generation = gen,
+                            refreshExistingBindings = listRefreshesExisting });
                     }
                 }
                 else if (candidate != null)
@@ -679,13 +738,17 @@ namespace QuotaTrayApp
                             beganOffline && networkUnavailable);
                         requestBudget.Record(started, finished, PollCadencePolicy.FastSeconds, outcome);
                         candidate.Schedule.Record(started, finished, interval, outcome);
-                        results.Enqueue(new WorkResult { command = "query", slot = account.slot, expected = account.identity,
-                            reply = reply, generation = gen, networkLossSequence = lastNetworkLoss,
-                            creditDetailsRequested = includeDetails,
-                            activities = candidate.Cadence.Activities, activityCheckpoint = checkpoint,
-                            readAt = finished, startedUtc = completedUtc.Add(started - finished), completedUtc = completedUtc,
-                            accountNextQueryUtc = completedUtc.Add(candidate.Schedule.Due - finished),
-                            sharedNextQueryUtc = completedUtc.Add(requestBudget.Due - finished) });
+                        query.reply = reply;
+                        query.creditDetailsRequested = includeDetails;
+                        query.activities = candidate.Cadence.Activities;
+                        query.activityCheckpoint = checkpoint;
+                        query.queryStartedAt = started;
+                        query.readAt = finished;
+                        query.startedUtc = completedUtc.Add(started - finished);
+                        query.completedUtc = completedUtc;
+                        query.accountNextQueryUtc = completedUtc.Add(candidate.Schedule.Due - finished);
+                        query.sharedNextQueryUtc = completedUtc.Add(requestBudget.Due - finished);
+                        results.Enqueue(query);
                     }
                 }
                 else wake.WaitOne(500);
@@ -694,7 +757,8 @@ namespace QuotaTrayApp
 
         internal static int BindingDiscoveryRetrySeconds(string code, int retries)
         {
-            if (code != "busy" && code != "timeout") return 0;
+            if (code == "query_runtime_unavailable" || code == "node_start_failed") return PollCadencePolicy.NormalSeconds;
+            if (code != "busy" && code != "account_busy" && code != "timeout") return 0;
             switch (retries)
             {
                 case 0: return 1;
@@ -710,15 +774,21 @@ namespace QuotaTrayApp
             switch (reply.code)
             {
                 case "cancelled": return PollQueryOutcome.Cancelled;
-                case "timeout": return networkInterrupted ? PollQueryOutcome.NetworkUnavailable : PollQueryOutcome.Timeout;
+                case "timeout":
+                    if (networkInterrupted) return PollQueryOutcome.NetworkUnavailable;
+                    return reply.failedPhase == "identity_before" || reply.failedPhase == "identity_after" || reply.failedPhase == "rate_limits"
+                        ? PollQueryOutcome.TransientQueryFailure : PollQueryOutcome.Timeout;
                 case "rate_limited": return PollQueryOutcome.ServiceFailure;
-                case "server_error": return offlineThroughout ? PollQueryOutcome.NetworkUnavailable : PollQueryOutcome.ServiceFailure;
+                case "query_runtime_unavailable": return PollQueryOutcome.RuntimeUnavailable;
+                case "server_error":
+                    if (offlineThroughout) return PollQueryOutcome.NetworkUnavailable;
+                    return PollQueryOutcome.TransientQueryFailure;
                 case "identity_mismatch": case "identity_unavailable": case "not_connected": case "auth_failed":
                 case "keyring_unavailable": case "busy": case "account_busy": case "store_busy": case "storage_error":
                 case "unsafe_path": case "no_quota_data": case "invalid_response": case "missing_environment":
                 case "node_start_failed": case "codex_launch_failed": case "codex_transport_closed":
                     return PollQueryOutcome.AccountFailure;
-                default: return PollQueryOutcome.ServiceFailure;
+                default: return PollQueryOutcome.AccountFailure;
             }
         }
 
@@ -729,13 +799,15 @@ namespace QuotaTrayApp
             int nextPriority = int.MaxValue;
             foreach (State state in states.Values)
             {
-                bool manual = manualRefreshSlots.Contains(state.account.slot);
+                bool manual = manualRefreshSlots.Contains(state.account.slot) || (manualRefresh != null && manualRefresh.Wants(state.account.slot));
                 if (manualOnly && !manual) continue;
                 if (!state.Schedule.CanQuery(now, manual || refreshSlots.Contains(state.account.slot), manual)) continue;
                 int priority = PollPriority(state.account.slot, manual);
-                if (next == null || state.Schedule.Due < next.Schedule.Due ||
+                bool sameRequestClass = (priority == 0) == (nextPriority == 0);
+                if (next == null || (manual && nextPriority != 0) ||
+                    (sameRequestClass && (state.Schedule.Due < next.Schedule.Due ||
                     (state.Schedule.Due == next.Schedule.Due && (priority < nextPriority ||
-                        (priority == nextPriority && string.CompareOrdinal(state.account.slot, next.account.slot) < 0))))
+                        (priority == nextPriority && string.CompareOrdinal(state.account.slot, next.account.slot) < 0))))))
                 {
                     next = state;
                     nextPriority = priority;
@@ -753,25 +825,31 @@ namespace QuotaTrayApp
 
         private ConnectionReply Execute(string command, string slot, bool includeCreditDetails, out TimeSpan started)
         {
-            lock (AccountOperationGate.Sync)
+            started = pollClock.Elapsed;
+            if (!Monitor.TryEnter(AccountOperationGate.Sync))
+                return new ConnectionReply { code = "account_busy", failedPhase = "prepare" };
+            try
             {
-                started = pollClock.Elapsed;
                 if (stopped) return new ConnectionReply { code = "cancelled" };
                 ConnectionReply result = null; bool bad = false; object outputLock = new object(); int lines = 0;
+                var outputComplete = new System.Threading.Tasks.TaskCompletionSource<bool>();
                 try
                 {
-                    var psi = new ProcessStartInfo(node, "\"" + script + "\" " + command + (slot.Length == 0 ? "" : " " + slot));
+                    AccountQueryRuntime.Paths runtime = queryRuntime.Resolve();
+                    if (command != "list" && runtime.Codex == null)
+                        return new ConnectionReply { code = "query_runtime_unavailable", failedPhase = "prepare" };
+                    var psi = new ProcessStartInfo(runtime.Node, "\"" + script + "\" " + command + (slot.Length == 0 ? "" : " " + slot));
                     psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardInput = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
                     psi.StandardOutputEncoding = Encoding.UTF8; psi.StandardErrorEncoding = Encoding.UTF8;
-                    if (command != "list" && (!Path.IsPathRooted(codex) || !File.Exists(codex))) return new ConnectionReply { code = "client_error" };
-                    if (!string.IsNullOrEmpty(codex)) psi.EnvironmentVariables["CODEX_CLI_PATH"] = codex;
+                    if (runtime.Codex != null) psi.EnvironmentVariables["CODEX_CLI_PATH"] = runtime.Codex;
+                    else psi.EnvironmentVariables.Remove("CODEX_CLI_PATH");
                     if (command == "query") psi.EnvironmentVariables["CODEX_QUOTA_CREDIT_DETAILS"] = includeCreditDetails ? "1" : "0";
                     using (Process p = new Process())
                     {
                         p.StartInfo = psi; p.ErrorDataReceived += delegate { };
                         p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
                         {
-                            if (e.Data == null) return;
+                            if (e.Data == null) { outputComplete.TrySetResult(true); return; }
                             lock (outputLock)
                             {
                                 if (++lines > 8 || e.Data.Length > 32768) { bad = true; return; }
@@ -784,27 +862,41 @@ namespace QuotaTrayApp
                             if (stopped) return new ConnectionReply { code = "cancelled" };
                             started = pollClock.Elapsed;
                             try { p.Start(); }
-                            catch (System.ComponentModel.Win32Exception) { return new ConnectionReply { code = "node_start_failed" }; }
+                            catch (System.ComponentModel.Win32Exception ex)
+                            {
+                                return new ConnectionReply { code = ex.NativeErrorCode == 2 || ex.NativeErrorCode == 3 ||
+                                    (Path.IsPathRooted(runtime.Node) && !File.Exists(runtime.Node))
+                                    ? "query_runtime_unavailable" : "node_start_failed", failedPhase = "prepare" };
+                            }
                             active = p;
                         }
                         p.BeginOutputReadLine(); p.BeginErrorReadLine();
                         Stopwatch sw = Stopwatch.StartNew(); bool cancelled = false; long cancelAt = 0;
+                        int timeoutMs = command == "list" ? 15000 : 40000;
                         while (!p.WaitForExit(200))
                         {
-                            if (!cancelled && (stopped || sw.ElapsedMilliseconds >= 90000)) { cancelled = true; cancelAt = sw.ElapsedMilliseconds; CancelProcess(); }
+                            if (!cancelled && (stopped || sw.ElapsedMilliseconds >= timeoutMs)) { cancelled = true; cancelAt = sw.ElapsedMilliseconds; CancelProcess(); }
                             if (cancelled && sw.ElapsedMilliseconds - cancelAt >= 12000)
                             {
                                 try { var kill = new ProcessStartInfo("taskkill.exe", "/PID " + p.Id + " /T /F"); kill.UseShellExecute = false; kill.CreateNoWindow = true; using (Process k = Process.Start(kill)) k.WaitForExit(5000); } catch { try { p.Kill(); } catch { } }
                                 return new ConnectionReply { code = stopped ? "cancelled" : "timeout" };
                             }
                         }
-                        p.WaitForExit();
-                        lock (outputLock) { if (cancelled) return new ConnectionReply { code = stopped ? "cancelled" : "timeout" }; if (bad || result == null || p.ExitCode != 0) return new ConnectionReply { code = "client_error" }; return result; }
+                        if (!outputComplete.Task.Wait(1500)) return new ConnectionReply { code = "timeout" };
+                        lock (outputLock)
+                        {
+                            if (cancelled) return new ConnectionReply { code = stopped ? "cancelled" : "timeout" };
+                            if (bad || result == null || p.ExitCode != 0) return new ConnectionReply { code = "client_error" };
+                            if (!result.ok && result.code == "codex_launch_failed" && runtime.Codex != null && !File.Exists(runtime.Codex))
+                                return new ConnectionReply { code = "query_runtime_unavailable", failedPhase = "prepare" };
+                            return result;
+                        }
                     }
                 }
                 catch { return new ConnectionReply { code = "client_error" }; }
                 finally { lock (processGate) active = null; }
             }
+            finally { Monitor.Exit(AccountOperationGate.Sync); }
         }
         private void CancelProcess()
         {
@@ -821,12 +913,77 @@ namespace QuotaTrayApp
         }
 
         // Called under gate to start a fresh discovery request.
-        private void RequestBindingList()
+        private void RequestBindingList(bool invalidate = true)
         {
+            if (!invalidate && (listNeeded || listPending)) return;
             listNeeded = true;
             listRetries = 0;
             listRetryAt = TimeSpan.Zero;
+            refreshExistingBindings = invalidate;
+            if (!invalidate) return;
             generation++;
+            if (manualRefresh != null) manualRefresh.Issued.Clear();
+        }
+
+        // All manual-refresh transitions are made under gate. The UI reads immutable snapshots.
+        private void FinishRefresh(string error = null)
+        {
+            if (manualRefresh == null) return;
+            ManualQuotaRefresh finished = manualRefresh;
+            manualRefresh = null;
+            if (error != null) finished.Failed++;
+            AccountRefreshPhase phase = finished.Succeeded == 0 ? AccountRefreshPhase.Failed :
+                finished.Failed > 0 ? AccountRefreshPhase.PartiallyFailed : AccountRefreshPhase.Succeeded;
+            refreshStatus = new AccountRefreshStatus(phase, error ?? finished.Error);
+        }
+
+        private void RecordManualResult(WorkResult work, string error)
+        {
+            lock (gate)
+            {
+                work.Applied = true;
+                work.ManualError = error;
+                ManualQuotaRefresh activeRefresh = manualRefresh;
+                if (activeRefresh != null && work.manualRefresh == activeRefresh)
+                {
+                    CompleteManualSlot(activeRefresh, work);
+                    FinishIfRefreshComplete();
+                }
+            }
+        }
+
+        private void CompleteManualSlot(ManualQuotaRefresh refresh, WorkResult work)
+        {
+            if (!refresh.Pending.Remove(work.slot)) return;
+            refresh.Issued.Remove(work.slot);
+            TimeSpan cooldown = work.queryStartedAt.Add(TimeSpan.FromSeconds(PollCadencePolicy.FastSeconds));
+            if (cooldown > nextManualRefreshAt) nextManualRefreshAt = cooldown;
+            if (work.ManualError == null) refresh.Succeeded++;
+            else { refresh.Failed++; if (refresh.Error == null) refresh.Error = work.ManualError; }
+        }
+
+        private void AddManualTarget(ManualQuotaRefresh refresh, State state, TimeSpan now)
+        {
+            string slot = state.account.slot;
+            if (!refresh.Targeted.Add(slot)) return;
+            refresh.Pending.Add(slot);
+            WorkResult current = state.LatestWork;
+            if (current == null || current.generation != generation || current.networkLossSequence != networkLossSequence ||
+                !SameIdentity(current.expected, state.account.identity)) return;
+            if (!current.Applied)
+            {
+                if (current.manualRefresh != null && current.manualRefresh != refresh) return;
+                current.manualRefresh = refresh;
+                refresh.Issued.Add(slot);
+            }
+            else if (now - current.queryStartedAt < TimeSpan.FromSeconds(PollCadencePolicy.FastSeconds))
+                CompleteManualSlot(refresh, current);
+        }
+
+        private void FinishIfRefreshComplete()
+        {
+            if (manualRefresh != null && !manualRefresh.WaitingForBindings && manualRefresh.Pending.Count == 0)
+                FinishRefresh();
         }
         internal void Pump()
         {
@@ -837,12 +994,24 @@ namespace QuotaTrayApp
                 lock (gate) { if (results.Count == 0) break; work = results.Dequeue(); if (work.generation != generation) continue; }
                 if (work.command == "list")
                 {
-                    ApplyList(work.reply);
+                    ApplyList(work.reply, work.refreshExistingBindings);
                     lock (gate) if (work.generation == generation) listPending = false;
                     wake.Set();
                 }
                 else ApplyQuery(work);
+                lock (gate) FinishIfRefreshComplete();
                 UpdateOverview();
+            }
+            AccountRefreshStatus currentRefresh;
+            lock (gate)
+            {
+                if (manualRefresh != null && pollClock.Elapsed >= manualRefresh.Deadline) FinishRefresh("timeout");
+                currentRefresh = refreshStatus;
+            }
+            if (publishedRefreshStatus != currentRefresh)
+            {
+                publishedRefreshStatus = currentRefresh;
+                host.RefreshSettingsAccounts();
             }
             if (Managed && SyncTrayRegistration(true)) SaveStatus();
         }
@@ -871,10 +1040,16 @@ namespace QuotaTrayApp
         private string QuotaDisplayError(State s)
         {
             if (displayOffline) return "network_unavailable";
-            if (s.error == null && s.lastVerifiedNetworkLoss != displayNetworkLoss) return "awaiting_reconnect";
+            if (s.lastVerifiedNetworkLoss != displayNetworkLoss && (s.error == null || TrayContext.KeepCachedQuotaDetails(s.error)))
+                return "awaiting_reconnect";
             if (s.error == "not_checked" && pollClock.Elapsed - s.DiscoveredAt >= TimeSpan.FromSeconds(QuotaReadMaxAgeSeconds))
                 return "refresh_delayed";
             return s.error == "not_checked" ? null : s.error;
+        }
+
+        private string QuotaViewError(State s)
+        {
+            return QuotaDisplayError(s) ?? (s.RefreshFailureCount > 0 ? "window_unavailable" : null);
         }
 
         internal static bool WindowExpired(WindowInfo window, DateTime utcNow)
@@ -932,9 +1107,11 @@ namespace QuotaTrayApp
         private ConnectionReply DisplayGaugeReply(State s)
         {
             if (s.reply == null) return null;
-            QuotaWindowFreshness state = FreshnessFor(s);
-            return WithWindows(s.reply, state.ShortError == null ? s.reply.primary : null,
-                state.LongError == null ? s.reply.secondary : null);
+            // Only verified samples can be presented as the last balance.
+            WindowInfo shortWindow = s.ShortLastSuccess != DateTime.MinValue ? s.reply.primary : null;
+            WindowInfo longWindow = s.LongLastSuccess != DateTime.MinValue ? s.reply.secondary : null;
+            if (shortWindow == null && longWindow == null) return null;
+            return shortWindow == s.reply.primary && longWindow == s.reply.secondary ? s.reply : WithWindows(s.reply, shortWindow, longWindow);
         }
 
         private static string AccountDisplayError(ConnectionReply reply, QuotaWindowFreshness state, string accountError)
@@ -943,21 +1120,32 @@ namespace QuotaTrayApp
             if ((reply.primary != null && state.ShortError == null) || (reply.secondary != null && state.LongError == null)) return null;
             return state.ShortError ?? state.LongError;
         }
-        private void ApplyList(ConnectionReply result)
+        private void ApplyList(ConnectionReply result, bool refreshExisting)
         {
-            if (result == null || !result.ok || result.accounts == null || result.accounts.Length > 5) { host.ReportMultiDiscoveryFailure(); return; }
+            if (result == null || !result.ok || result.accounts == null || result.accounts.Length > 5)
+            {
+                lock (gate) if (manualRefresh != null && manualRefresh.WaitingForBindings)
+                    FinishRefresh(SafeCode(result == null ? null : result.code));
+                host.ReportMultiDiscoveryFailure(result != null &&
+                    (result.code == "query_runtime_unavailable" || result.code == "node_start_failed"));
+                return;
+            }
             var incoming = new Dictionary<string, ConnectedSlot>();
             foreach (ConnectedSlot a in result.accounts)
             {
                 if (a == null || !DisplayPolicy.ValidSlot(a.slot) || incoming.ContainsKey(a.slot) ||
                     (a.connected && (a.identity == null || string.IsNullOrEmpty(a.identity.userId) || string.IsNullOrEmpty(a.identity.accountId))))
-                { host.ReportMultiDiscoveryFailure(); return; }
+                {
+                    lock (gate) if (manualRefresh != null && manualRefresh.WaitingForBindings) FinishRefresh("invalid_response");
+                    host.ReportMultiDiscoveryFailure(); return;
+                }
                 incoming.Add(a.slot, a);
             }
             // Keep the original tray icon available while removing or replacing icons.
             var before = bindingsDiscovered ? new HashSet<string>(states.Keys) : null;
             bindingsDiscovered = true;
             bool replacing = false;
+            bool removedDesktopSource = false;
             foreach (KeyValuePair<string, State> pair in states)
                 if (!incoming.ContainsKey(pair.Key) || !incoming[pair.Key].connected || !SameIdentity(pair.Value.account.identity, incoming[pair.Key].identity)) replacing = true;
             if (replacing && Managed) { StopGroup(); host.SetMultiMode(false, preservePendingToasts: true); Managed = false; }
@@ -968,6 +1156,13 @@ namespace QuotaTrayApp
                     if (!incoming.ContainsKey(pair.Key) || !incoming[pair.Key].connected || !SameIdentity(pair.Value.account.identity, incoming[pair.Key].identity)) remove.Add(pair.Key);
                 foreach (string key in remove)
                 {
+                    removedDesktopSource |= key == desktopSource;
+                    if (manualRefresh != null && manualRefresh.Pending.Remove(key))
+                    {
+                        manualRefresh.Issued.Remove(key);
+                        manualRefresh.Failed++;
+                        if (manualRefresh.Error == null) manualRefresh.Error = "not_connected";
+                    }
                     host.RemovePendingAccountToasts(key);
                     recentQueries.RemoveAll(query => query.slot == key);
                     if (states[key].icon != null) { states[key].icon.SetVisible(false); states[key].icon.Dispose(); }
@@ -993,12 +1188,29 @@ namespace QuotaTrayApp
                         states.Add(a.slot, state);
                     }
                     state.account = a;
-                    if (!canQuery) state.error = L.T("未识别到 Codex");
                 }
-                refreshSlots.Clear();
-                refreshSlots.UnionWith(states.Keys);
+                if (refreshExisting)
+                {
+                    refreshSlots.Clear();
+                    refreshSlots.UnionWith(states.Keys);
+                }
+                else refreshSlots.IntersectWith(states.Keys);
                 manualRefreshSlots.IntersectWith(states.Keys);
+                if (manualRefresh != null)
+                {
+                    if (manualRefresh.WaitingForBindings)
+                    {
+                        manualRefresh.WaitingForBindings = false;
+                        ManualQuotaRefresh waiting = manualRefresh;
+                        foreach (State state in states.Values)
+                            if (waiting.RequestedSlot == null || waiting.RequestedSlot == state.account.slot)
+                                AddManualTarget(waiting, state, pollClock.Elapsed);
+                        if (waiting.Targeted.Count == 0) FinishRefresh("not_connected");
+                    }
+                    FinishIfRefreshComplete();
+                }
             }
+            if (removedDesktopSource) host.SyncMultiDesktop(null);
             if (states.Count == 0)
             {
                 StopGroup();
@@ -1014,36 +1226,66 @@ namespace QuotaTrayApp
         private void ApplyQuery(WorkResult work)
         {
             State s;
-            if (!states.TryGetValue(work.slot, out s) || !SameIdentity(s.account.identity, work.expected)) return;
+            if (!states.TryGetValue(work.slot, out s) || !SameIdentity(s.account.identity, work.expected))
+            {
+                RecordManualResult(work, "identity_mismatch");
+                return;
+            }
             ConnectionReply r = work.reply;
             bool recorded = RecordRecentQuery(work);
             if (!r.ok && r.code == "cancelled")
             {
+                RecordManualResult(work, "cancelled");
                 if (recorded) SaveStatus();
                 return;
             }
-            s.Activities = work.activities;
-            s.ActivityReadAt = work.readAt;
+            string manualError = null;
             if (!r.ok)
             {
+                s.RefreshFailureCount = Math.Min(s.RefreshFailureCount + 1, RefreshFailureNoticeThreshold);
                 s.error = SafeCode(r.code);
+                s.FailedPhase = SafeQueryPhase(r.failedPhase);
+                lock (gate)
+                    manualError = networkUnavailable && (s.error == "timeout" || s.error == "server_error")
+                        ? "network_unavailable" : s.error;
                 s.EvaluationReply = null;
+                if (s.error == "identity_mismatch")
+                {
+                    s.reply = null;
+                    s.lastSuccess = s.ShortLastSuccess = s.LongLastSuccess = DateTime.MinValue;
+                    s.cachedResetCredits = null;
+                    s.Activities = null;
+                }
                 host.SuspendPendingQuotaToasts(s.account.slot);
                 reminderHistory.BreakActivity(s.account.slot, s.reminderIdentity);
             }
             else
             {
-                bool currentNetwork;
-                lock (gate) currentNetwork = !networkUnavailable && work.networkLossSequence == networkLossSequence;
+                DateTime sampledUtc = QuotaSampleUtc(r.at, work.completedUtc);
+                WindowInfo shortCurrent = WindowExpired(r.primary, sampledUtc) ? null : r.primary;
+                WindowInfo longCurrent = WindowExpired(r.secondary, sampledUtc) ? null : r.secondary;
+                bool currentNetwork, recoveredNetwork = false;
+                lock (gate)
+                {
+                    currentNetwork = work.networkLossSequence == networkLossSequence;
+                    // A checked quota reply in this network epoch also proves connectivity
+                    // when Windows' connection indicator has not caught up (VPN, resume).
+                    if (currentNetwork && networkUnavailable && (shortCurrent != null || longCurrent != null))
+                    {
+                        networkUnavailable = false;
+                        networkRecoveryPending = recoveredNetwork = true;
+                    }
+                }
                 if (!currentNetwork)
                 {
+                    RecordManualResult(work, "network_unavailable");
                     if (recorded) SaveStatus();
                     return;
                 }
-                DateTime sampledUtc = QuotaSampleUtc(r.at, work.completedUtc);
+                if (recoveredNetwork) RefreshNetworkDisplay();
                 DateTime sampledAt = sampledUtc.ToLocalTime();
-                WindowInfo shortCurrent = WindowExpired(r.primary, sampledUtc) ? null : r.primary;
-                WindowInfo longCurrent = WindowExpired(r.secondary, sampledUtc) ? null : r.secondary;
+                s.Activities = work.activities;
+                s.ActivityReadAt = work.readAt;
                 WindowInfo shortPrevious = s.reply == null ? null : s.reply.primary;
                 WindowInfo longPrevious = s.reply == null ? null : s.reply.secondary;
                 s.ShortWindowError = shortCurrent != null ? null : r.primary != null ? "window_expired" : shortPrevious != null ? "window_unavailable" : null;
@@ -1051,8 +1293,14 @@ namespace QuotaTrayApp
                 DateTime publishedUtc = DateTime.UtcNow;
                 if (shortCurrent != null) { s.ShortReadAt = work.readAt; s.ShortLastSuccess = sampledAt; s.ShortPublishedUtc = publishedUtc; }
                 if (longCurrent != null) { s.LongReadAt = work.readAt; s.LongLastSuccess = sampledAt; s.LongPublishedUtc = publishedUtc; }
-                if (shortCurrent != null || longCurrent != null) s.lastSuccess = sampledAt;
+                if (shortCurrent != null || longCurrent != null)
+                {
+                    s.lastSuccess = sampledAt;
+                    s.RefreshFailureCount = 0;
+                }
+                else s.RefreshFailureCount = Math.Min(s.RefreshFailureCount + 1, RefreshFailureNoticeThreshold);
                 s.error = null;
+                s.FailedPhase = null;
                 s.lastVerifiedNetworkLoss = work.networkLossSequence;
                 ResetCreditsInfo reportedCredits = r.resetCredits;
                 s.FreshVouchersEmpty = reportedCredits != null && reportedCredits.availableCount == 0;
@@ -1064,6 +1312,7 @@ namespace QuotaTrayApp
                 QuotaWindowFreshness freshness = FreshnessFor(s);
                 WindowInfo shortEvaluation = freshness.ShortError == null ? shortCurrent : null;
                 WindowInfo longEvaluation = freshness.LongError == null ? longCurrent : null;
+                if (shortEvaluation == null && longEvaluation == null) manualError = "window_unavailable";
                 s.EvaluationReply = WithWindows(r, shortEvaluation, longEvaluation);
                 s.EvaluationReply.resetCredits = reportedCredits;
                 Evaluate(s, work.creditDetailsRequested);
@@ -1079,6 +1328,7 @@ namespace QuotaTrayApp
             UpdateIcon(s);
             SyncDesktop();
             SyncGroup();
+            RecordManualResult(work, manualError);
             SaveStatus();
         }
 
@@ -1088,9 +1338,13 @@ namespace QuotaTrayApp
             ConnectionReply reply = work.reply;
             if (recentQueries.Count == RecentQueryCapacity) recentQueries.RemoveAt(0);
             // Values are from this reply. The due times reflect automatic polling at completion.
-            recentQueries.Add(new RecentQuery { slot = work.slot, startedUtc = StatusTimestamp(work.startedUtc),
+            recentQueries.Add(new RecentQuery { slot = work.slot, trigger = work.manualAtStart ? "manual" : "automatic",
+                startedUtc = StatusTimestamp(work.startedUtc),
                 finishedUtc = StatusTimestamp(work.completedUtc), success = reply.ok, error = reply.ok ? null : SafeCode(reply.code),
                 failedPhase = reply.ok ? null : SafeQueryPhase(reply.failedPhase),
+                failedMethod = reply.ok ? null : SafeQueryMethod(reply.failedMethod),
+                rpcCode = !reply.ok && SafeQueryMethod(reply.failedMethod) != null && reply.rpcCode >= -32768 && reply.rpcCode <= 599
+                    ? reply.rpcCode : null,
                 accountNextQueryUtc = StatusTimestamp(work.accountNextQueryUtc), sharedNextQueryUtc = StatusTimestamp(work.sharedNextQueryUtc),
                 primaryUsedPercent = reply.ok && reply.primary != null ? (double?)reply.primary.used : null,
                 secondaryUsedPercent = reply.ok && reply.secondary != null ? (double?)reply.secondary.used : null });
@@ -1102,6 +1356,15 @@ namespace QuotaTrayApp
             switch (phase)
             {
                 case "prepare": case "initialize": case "identity_before": case "rate_limits": case "identity_after": return phase;
+                default: return null;
+            }
+        }
+
+        private static string SafeQueryMethod(string method)
+        {
+            switch (method)
+            {
+                case "initialize": case "account/read": case "accountSession/list": case "account/rateLimits/read": return method;
                 default: return null;
             }
         }
@@ -1171,28 +1434,34 @@ namespace QuotaTrayApp
             string previous = desktopSource;
             desktopSource = DisplayPolicy.ChooseDesktop(Accounts(), prefs);
             State source;
-            if (desktopSource != null && states.TryGetValue(desktopSource, out source) && source.reply != null)
+            if (desktopSource != null && states.TryGetValue(desktopSource, out source) &&
+                (source.reply != null || source.error == "identity_mismatch"))
                 host.SyncMultiDesktop(DisplayGaugeReply(source));
             else if (previous != null && previous != desktopSource)
                 host.SyncMultiDesktop(null);
         }
-        private DailyPaceProgress DailyPaceFor(State s)
+        private DailyPaceProgress DailyPaceFor(State s, bool cachedDisplay = false)
         {
-            WindowInfo longWin = LongQuotaWindow(s == null || FreshnessFor(s).LongError != null ? null : s.reply);
+            if (s == null) return null;
+            WindowInfo longWin = LongQuotaWindow(s.reply);
+            bool keepCached = cachedDisplay && TrayContext.KeepCachedQuotaDetails(QuotaDisplayError(s)) &&
+                s.LongWindowError == null && !WindowExpired(longWin, DateTime.UtcNow);
+            if (!keepCached && FreshnessFor(s).LongError != null) return null;
             return longWin == null ? null : dailyPace.Progress(s.account.slot, longWin, new DateTimeOffset(s.LongLastSuccess));
         }
         private int? DailyPaceRemainingFor(State s)
         {
-            DailyPaceProgress pace = DailyPaceFor(s);
+            DailyPaceProgress pace = DailyPaceFor(s, true);
             return pace != null && pace.Available ? (int?)pace.RemainingPercent : null;
         }
-        private QuotaActivities ActivityFor(State s)
+        private QuotaActivities ActivityFor(State s, bool cachedDisplay = false)
         {
-            if (s.Activities == null || (pollClock.Elapsed - s.ActivityReadAt).TotalSeconds > QuotaActivity.MaxSampleSeconds)
+            bool keepCached = cachedDisplay && TrayContext.KeepCachedQuotaDetails(QuotaDisplayError(s));
+            if (s.Activities == null || (!keepCached && (pollClock.Elapsed - s.ActivityReadAt).TotalSeconds > QuotaActivity.MaxSampleSeconds))
                 return QuotaActivities.Empty;
             QuotaWindowFreshness state = FreshnessFor(s);
-            return new QuotaActivities(state.ShortError == null ? s.Activities.Short : null,
-                state.LongError == null ? s.Activities.Long : null);
+            return new QuotaActivities((keepCached ? s.ShortWindowError : state.ShortError) == null ? s.Activities.Short : null,
+                (keepCached ? s.LongWindowError : state.LongError) == null ? s.Activities.Long : null).WithWeeklyReference(DailyPaceFor(s, cachedDisplay));
         }
         private static WindowInfo LongQuotaWindow(ConnectionReply reply)
         {
@@ -1318,13 +1587,14 @@ namespace QuotaTrayApp
                     State captured = s;
                     var icon = new NativeTrayIcon((UiTrayMenu)menu);
                     ((UiTrayMenu)menu).Track(icon);
-                    icon.SetIcon(TrayContext.MakeMultiIcon(s.reply));
+                    icon.SetIcon(TrayContext.MakeMultiIcon(DisplayGaugeReply(s)));
                     icon.SetFallbackTip(ShortText(LabelFor(s)));
                     icon.MouseDown += delegate { selected = captured.account.slot; host.HideQuotaTip(); host.PrepareMultiMenu(selected, LabelFor(captured)); };
                     icon.MouseMove += delegate
                     {
-                        if (captured.icon.CustomHoverEnabled && !host.ShowQuotaTip(captured.icon, LabelFor(captured), captured.reply,
-                            QuotaDisplayError(captured), captured.lastSuccess, DailyPaceRemainingFor(captured), ActivityFor(captured), FreshnessFor(captured)))
+                        if (captured.icon.CustomHoverEnabled && !host.ShowQuotaTip(captured.icon, LabelFor(captured), DisplayGaugeReply(captured),
+                            QuotaViewError(captured), captured.lastSuccess, DailyPaceRemainingFor(captured), ActivityFor(captured, true),
+                            FreshnessFor(captured), captured.FailedPhase, captured.RefreshFailureCount))
                             captured.icon.DisableCustomHover();
                     };
                     icon.DoubleClick += delegate { selected = captured.account.slot; RefreshSelected(); };
@@ -1367,7 +1637,8 @@ namespace QuotaTrayApp
         private string TooltipFor(State s)
         {
             return BuildTooltip(s.account.slot, s.account.plan ?? (s.account.identity == null ? null : s.account.identity.plan),
-                s.account.emailMask ?? (s.account.identity == null ? null : s.account.identity.emailMask), s.reply, QuotaDisplayError(s), s.lastSuccess, FreshnessFor(s));
+                s.account.emailMask ?? (s.account.identity == null ? null : s.account.identity.emailMask), DisplayGaugeReply(s), QuotaViewError(s),
+                s.lastSuccess, FreshnessFor(s), s.RefreshFailureCount);
         }
         // 固定分体托盘；不创建任务栏宿主、定位探测或组合窗口。
         private bool SyncGroup() { return false; }
@@ -1377,9 +1648,10 @@ namespace QuotaTrayApp
         private void UpdateIcon(State s)
         {
             if (s.icon == null) return;
-            string error = QuotaDisplayError(s);
+            string error = QuotaViewError(s);
             ConnectionReply gauge = DisplayGaugeReply(s);
             string key = IconUsage(gauge == null ? null : gauge.primary) + "/" + IconUsage(gauge == null ? null : gauge.secondary);
+            if (TrayContext.IsMirroredMultiGauge(gauge)) key += "/mirror";
             if (key != s.iconKey)
             {
                 Icon old = s.icon.Icon;
@@ -1389,17 +1661,18 @@ namespace QuotaTrayApp
             }
             QuotaWindowFreshness freshness = FreshnessFor(s);
             string tooltip = BuildNativeTooltip(s.account.slot, s.account.plan ?? (s.account.identity == null ? null : s.account.identity.plan),
-                s.account.emailMask ?? (s.account.identity == null ? null : s.account.identity.emailMask), s.reply, error, s.lastSuccess, freshness);
+                s.account.emailMask ?? (s.account.identity == null ? null : s.account.identity.emailMask), gauge, error, s.lastSuccess,
+                freshness, s.RefreshFailureCount);
             // Keep NIF_TIP absent while custom hover owns the icon; store fallback text internally.
             s.icon.SetFallbackTip(tooltip);
-            if (s.icon.CustomHoverEnabled && !host.RefreshQuotaTip(s.icon, LabelFor(s), s.reply, error, s.lastSuccess,
-                DailyPaceRemainingFor(s), ActivityFor(s), freshness))
+            if (s.icon.CustomHoverEnabled && !host.RefreshQuotaTip(s.icon, LabelFor(s), gauge, error, s.lastSuccess,
+                DailyPaceRemainingFor(s), ActivityFor(s, true), freshness, s.FailedPhase, s.RefreshFailureCount))
                 s.icon.DisableCustomHover();
         }
 
         private static string IconUsage(WindowInfo quota)
         {
-            return quota == null ? "-" : QuotaWindow.DisplayUsed(quota.used).ToString();
+            return quota == null ? "-" : TrayContext.GaugeUsageKey(quota.used);
         }
 
         private static string TooltipQuota(WindowInfo window)
@@ -1416,12 +1689,14 @@ namespace QuotaTrayApp
         }
 
         internal static string BuildTooltip(string slot, string plan, string mask, ConnectionReply reply, string error, DateTime lastSuccess,
-            QuotaWindowFreshness freshness = null)
+            QuotaWindowFreshness freshness = null, int failureCount = RefreshFailureNoticeThreshold)
         {
             string header = L.F("账号 {0}", SlotNumber(slot)) + "  |  " + PlanTitle(plan);
             string body = "";
             if (error == "not_checked") error = null;
-            if (error != null && reply != null) body = L.T("上次额度");
+            bool showFailure = error != null && failureCount >= RefreshFailureNoticeThreshold;
+            bool keepDetails = !showFailure && TrayContext.KeepCachedQuotaDetails(error);
+            if (showFailure && reply != null) body = L.T("上次额度");
             if (reply != null)
             {
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
@@ -1430,21 +1705,22 @@ namespace QuotaTrayApp
                     if (body.Length > 0) body += "\n";
                     bool isLong = QuotaWindow.IsLong(w.windowMins);
                     body += TooltipQuota(w);
-                    if (error != null) continue;
-                    string windowError = freshness == null ? null : freshness.ErrorFor(isLong);
+                    if (error != null && (!keepDetails || WindowExpired(w, DateTime.UtcNow))) continue;
+                    string windowError = error != null || freshness == null ? null : freshness.ErrorFor(isLong);
                     body += windowError == null ? "｜" + TrayContext.MultiTooltipCountdown(w.resetsAt) :
                         "｜" + TrayContext.QuotaWindowLastRead(windowError, freshness.LastSuccessFor(isLong));
                 }
             }
-            if (error != null) body += (body.Length == 0 ? "" : "\n") + TrayContext.QuotaReadStatus(error) + "\n" + TrayContext.QuotaLastSuccess(lastSuccess);
+            if (showFailure) body += (body.Length == 0 ? "" : "\n") + TrayContext.QuotaReadStatus(error) +
+                (TrayContext.SuggestCheckingNetwork(error) ? " · " + L.T("请检查网络") : "") + "\n" + TrayContext.QuotaLastSuccess(lastSuccess);
             string suffix = body.Length == 0 ? "" : "\n" + body;
             return header + " " + Mask(mask) + suffix;
         }
         internal static string BuildNativeTooltip(string slot, string plan, string mask, ConnectionReply reply, string error, DateTime lastSuccess,
-            QuotaWindowFreshness freshness = null)
+            QuotaWindowFreshness freshness = null, int failureCount = RefreshFailureNoticeThreshold)
         {
             if (error == "not_checked") error = null;
-            string full = BuildTooltip(slot, plan, mask, reply, error, lastSuccess, freshness);
+            string full = BuildTooltip(slot, plan, mask, reply, error, lastSuccess, freshness, failureCount);
             if (full.Length <= 63) return full;
             string account = L.Lang == "en" ? "Acct " + SlotNumber(slot) : L.F("账号 {0}", SlotNumber(slot)).Replace(" ", "");
             if (error == null && reply != null && freshness != null && (freshness.ShortError != null || freshness.LongError != null))
@@ -1481,9 +1757,9 @@ namespace QuotaTrayApp
             // Extreme identity lengths still need the bounded native fallback below.
             // Keep the identity there too, shortening quota detail rather than removing the account.
             string compact = account + "|" + PlanTitle(plan) + "|" + Mask(mask);
-            if (error != null)
+            if (error != null && failureCount >= RefreshFailureNoticeThreshold)
             {
-                string status = TrayContext.QuotaReadStatus(error) + "\n";
+                string status = TrayContext.QuotaReadStatus(error) + (TrayContext.SuggestCheckingNetwork(error) ? " · " + L.T("请检查网络") : "") + "\n";
                 string withTime = status + compact + "\n" + TrayContext.QuotaLastSuccess(lastSuccess);
                 return withTime.Length <= 63 ? withTime : ShortText(status + compact);
             }
@@ -1510,6 +1786,7 @@ namespace QuotaTrayApp
                     QuotaWindowFreshness freshness = FreshnessFor(s);
                     string status = AccountDisplayError(s.reply, freshness, QuotaDisplayError(s)) ?? s.error;
                     list.Add(new { slot = s.account.slot, visible = visible, plan = SafePlan(s.account.plan),
+                        source = s.account.source == "current" ? "current" : "independent",
                         primary = s.reply == null ? null : s.reply.primary, secondary = s.reply == null ? null : s.reply.secondary,
                         error = status, lastSuccess = StatusTimestamp(s.lastSuccess),
                         primaryError = freshness.ShortError, primaryLastSuccess = StatusTimestamp(freshness.ShortLastSuccess),
@@ -1533,16 +1810,7 @@ namespace QuotaTrayApp
         }
 
         private static string StatusTimestamp(DateTime at) { return at == DateTime.MinValue ? null : at.ToUniversalTime().ToString("o"); }
-        internal void RefreshAccount(string slot)
-        {
-            if (!DisplayPolicy.ValidSlot(slot)) return;
-            lock (gate) if (states.ContainsKey(slot))
-            {
-                refreshSlots.Add(slot);
-                manualRefreshSlots.Add(slot);
-            }
-            wake.Set();
-        }
+        internal bool RefreshAccount(string slot) { return DisplayPolicy.ValidSlot(slot) && StartManualRefresh(slot, false); }
         internal void RefreshSelected() { if (selected != null) RefreshAccount(selected); }
         internal bool ShowBalloon(string title, string text)
         {
@@ -1578,7 +1846,7 @@ namespace QuotaTrayApp
         internal void CreateDesktopShortcut()
         {
             State s;
-            if (desktopSource != null && states.TryGetValue(desktopSource, out s) && s.reply != null && QuotaDisplayError(s) == null)
+            if (desktopSource != null && states.TryGetValue(desktopSource, out s) && s.reply != null)
             {
                 ConnectionReply gauge = DisplayGaugeReply(s);
                 if (gauge.primary != null || gauge.secondary != null) { host.EnsureMultiShortcut(gauge); return; }
@@ -1598,8 +1866,9 @@ namespace QuotaTrayApp
                 int line = full.IndexOf('\n');
                 string plan=PlanTitle(s.account.plan ?? (s.account.identity == null ? null : s.account.identity.plan));
                 string email=AccountMask(s);
-                string error = QuotaDisplayError(s);
-                rows.Add(new SettingsAccount { Primary = s.reply == null ? null : s.reply.primary, Secondary = s.reply == null ? null : s.reply.secondary, ResetCredits = s.reply == null ? s.cachedResetCredits : (s.reply.resetCredits ?? s.cachedResetCredits), DailyPaceProgress = DailyPaceFor(s), Activities = ActivityFor(s), Failed = error != null, ReadError = error, LastSuccess = s.lastSuccess, Freshness = FreshnessFor(s), Slot = slot, DisplayNumber = SlotNumber(slot), Plan = plan, EmailMask = email, Label = LabelFor(s), Quota = line < 0 ? L.T("正在读取额度…") : full.Substring(line + 1), Visible = prefs != null && Array.IndexOf(prefs.traySlots, slot) >= 0, NotifyLevel = settings.LevelFor(slot), DailyPace = settings.DailyPaceFor(slot), ResetCredit = settings.ResetCreditFor(slot) });
+                string error = QuotaViewError(s);
+                ConnectionReply balance = DisplayGaugeReply(s);
+                rows.Add(new SettingsAccount { Primary = balance == null ? null : balance.primary, Secondary = balance == null ? null : balance.secondary, ResetCredits = s.reply == null ? s.cachedResetCredits : (s.reply.resetCredits ?? s.cachedResetCredits), DailyPaceProgress = DailyPaceFor(s, true), Activities = ActivityFor(s, true), Failed = error != null, ReadError = error, ReadPhase = s.FailedPhase, RefreshFailureCount = s.RefreshFailureCount, LastSuccess = s.lastSuccess, Freshness = FreshnessFor(s), Slot = slot, Source = s.account.source, DisplayNumber = SlotNumber(slot), Plan = plan, EmailMask = email, Label = LabelFor(s), Quota = line < 0 ? L.T("正在读取额度…") : full.Substring(line + 1), Visible = prefs != null && Array.IndexOf(prefs.traySlots, slot) >= 0, NotifyLevel = settings.LevelFor(slot), DailyPace = settings.DailyPaceFor(slot), ResetCredit = settings.ResetCreditFor(slot) });
             }
             return rows;
         }
@@ -1625,21 +1894,43 @@ namespace QuotaTrayApp
             catch { return false; }
             finally { if (temporary != null) try { File.Delete(temporary); } catch { } }
         }
-        internal void RefreshAll()
+        private bool StartManualRefresh(string slot, bool rescanBindings)
         {
+            bool pending;
             lock (gate)
             {
-                if (states.Count == 0) RequestBindingList();
-                else
+                TimeSpan now = pollClock.Elapsed;
+                if (stopped || (manualRefresh == null && now < nextManualRefreshAt)) return false;
+                if (manualRefresh == null)
                 {
-                    refreshSlots.UnionWith(states.Keys);
-                    manualRefreshSlots.UnionWith(states.Keys);
+                    int seconds = states.Count == 0 ? 180 : 30 + 30 * states.Count;
+                    manualRefresh = new ManualQuotaRefresh(now.Add(TimeSpan.FromSeconds(seconds))) { RequestedSlot = slot };
+                    nextManualRefreshAt = now.Add(TimeSpan.FromSeconds(PollCadencePolicy.FastSeconds));
+                    refreshStatus = AccountRefreshStatus.Refreshing;
                 }
+                ManualQuotaRefresh refresh = manualRefresh;
+                if (slot == null) refresh.RequestedSlot = null;
+                State selectedState = null;
+                if (slot != null) states.TryGetValue(slot, out selectedState);
+                if ((rescanBindings || (slot == null ? states.Count == 0 : selectedState == null)) && !refresh.DiscoveryRequested)
+                {
+                    refresh.DiscoveryRequested = refresh.WaitingForBindings = true;
+                    // The tray's metadata check must not discard an already-running
+                    // quota read or retime existing accounts by itself.
+                    RequestBindingList(false);
+                    if (listNeeded) listRetryAt = TimeSpan.Zero;
+                }
+                if (slot == null) foreach (State state in states.Values) AddManualTarget(refresh, state, now);
+                else if (selectedState != null) AddManualTarget(refresh, selectedState, now);
+                FinishIfRefreshComplete();
+                pending = manualRefresh != null && (slot == null || refresh.Pending.Contains(slot) || refresh.WaitingForBindings);
             }
             wake.Set();
+            return pending;
         }
+        internal void RefreshAll() { StartManualRefresh(null, false); }
         // 右键“刷新”必须连同绑定列表一起重读，否则新绑定的账号要重启才出现。
-        internal void ReloadAndRefresh() { ReloadBindings(true); }
+        internal void ReloadAndRefresh() { StartManualRefresh(null, true); }
         internal void ResetReminder(string slot)
         {
             reminderHistory.Forget(slot);
