@@ -340,9 +340,14 @@ namespace QuotaTrayApp
 
         internal string CurrentPage { get { return page; } }
 
+        internal static string PageOrAccounts(string page)
+        {
+            return Array.IndexOf(Pages, page) >= 0 ? page : "accounts";
+        }
+
         internal void Navigate(string page)
         {
-            string nextPage = Array.IndexOf(Pages, page) >= 0 ? page : "accounts";
+            string nextPage = PageOrAccounts(page);
             bool samePage = this.page == nextPage;
             if (samePage && nextPage == "display" && desktop != null) return;
             if (samePage && nextPage == "accounts" && snapshot != null) { RefreshAccounts(); return; }

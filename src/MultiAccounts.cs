@@ -457,6 +457,7 @@ namespace QuotaTrayApp
             internal DateTime CadenceFinishedUtc;
             internal int CadenceNetworkLoss;
             internal readonly PollCadencePolicy Cadence = new PollCadencePolicy();
+            internal readonly WeeklyQuotaPace WeeklyPace = new WeeklyQuotaPace();
             internal readonly PollQuerySchedule Schedule = new PollQuerySchedule();
         }
         private sealed class WorkResult
@@ -1028,7 +1029,7 @@ namespace QuotaTrayApp
             }
             foreach (State s in states.Values)
             {
-                if (interrupted) reminderHistory.BreakActivity(s.account.slot, s.reminderIdentity);
+                if (interrupted) InterruptQuotaActivity(s);
                 if (RefreshDisplayState(s)) { UpdateIcon(s); changed = true; }
             }
             if (states.Count == 0 || !changed) return;
@@ -1183,8 +1184,9 @@ namespace QuotaTrayApp
                     if (!states.TryGetValue(a.slot, out state))
                     {
                         state = new State { reminderIdentity = QuotaReminderHistory.IdentityKey(a.identity), DiscoveredAt = pollClock.Elapsed };
-                        state.Cadence.RestoreActivity(reminderHistory.ReadActivity(a.slot, state.reminderIdentity),
-                            pollClockEpochTicks, pollClock.Elapsed);
+                        var saved = reminderHistory.ReadActivity(a.slot, state.reminderIdentity);
+                        state.Cadence.RestoreActivity(saved, pollClockEpochTicks, pollClock.Elapsed);
+                        if (saved != null) state.WeeklyPace.Restore(saved.WeeklyPace, pollClockEpochTicks + pollClock.Elapsed.Ticks);
                         states.Add(a.slot, state);
                     }
                     state.account = a;
@@ -1255,9 +1257,10 @@ namespace QuotaTrayApp
                     s.lastSuccess = s.ShortLastSuccess = s.LongLastSuccess = DateTime.MinValue;
                     s.cachedResetCredits = null;
                     s.Activities = null;
+                    s.WeeklyPace.Clear();
                 }
                 host.SuspendPendingQuotaToasts(s.account.slot);
-                reminderHistory.BreakActivity(s.account.slot, s.reminderIdentity);
+                InterruptQuotaActivity(s);
             }
             else
             {
@@ -1317,11 +1320,15 @@ namespace QuotaTrayApp
                 s.EvaluationReply.resetCredits = reportedCredits;
                 Evaluate(s, work.creditDetailsRequested);
                 if (shortEvaluation != null || longEvaluation != null)
-                    reminderHistory.RecordActivity(s.account.slot, s.reminderIdentity, work.activityCheckpoint);
+                {
+                    var checkpoint = work.activityCheckpoint ?? new PollCadencePolicy.SavedActivity();
+                    checkpoint.WeeklyPace = s.WeeklyPace.Save();
+                    reminderHistory.RecordActivity(s.account.slot, s.reminderIdentity, checkpoint);
+                }
                 else
                 {
                     host.SuspendPendingQuotaToasts(s.account.slot);
-                    reminderHistory.BreakActivity(s.account.slot, s.reminderIdentity);
+                    InterruptQuotaActivity(s);
                 }
             }
             RefreshDisplayState(s);
@@ -1454,14 +1461,26 @@ namespace QuotaTrayApp
             DailyPaceProgress pace = DailyPaceFor(s, true);
             return pace != null && pace.Available ? (int?)pace.RemainingPercent : null;
         }
+        private void InterruptQuotaActivity(State s)
+        {
+            s.WeeklyPace.Interrupt();
+            var weekly = s.WeeklyPace.Save();
+            if (weekly == null) reminderHistory.BreakActivity(s.account.slot, s.reminderIdentity);
+            else reminderHistory.RecordActivity(s.account.slot, s.reminderIdentity,
+                new PollCadencePolicy.SavedActivity { WeeklyPace = weekly });
+        }
+
         private QuotaActivities ActivityFor(State s, bool cachedDisplay = false)
         {
             bool keepCached = cachedDisplay && TrayContext.KeepCachedQuotaDetails(QuotaDisplayError(s));
-            if (s.Activities == null || (!keepCached && (pollClock.Elapsed - s.ActivityReadAt).TotalSeconds > QuotaActivity.MaxSampleSeconds))
+            if (!keepCached && (pollClock.Elapsed - s.ActivityReadAt).TotalSeconds > QuotaActivity.MaxSampleSeconds)
                 return QuotaActivities.Empty;
             QuotaWindowFreshness state = FreshnessFor(s);
-            return new QuotaActivities((keepCached ? s.ShortWindowError : state.ShortError) == null ? s.Activities.Short : null,
-                (keepCached ? s.LongWindowError : state.LongError) == null ? s.Activities.Long : null).WithWeeklyReference(DailyPaceFor(s, cachedDisplay));
+            QuotaActivity shortActivity = s.Activities == null ? null : s.Activities.Short;
+            QuotaActivity longActivity = s.WeeklyPace.HasReading ? s.WeeklyPace.Current :
+                (s.Activities == null ? null : s.Activities.Long);
+            return new QuotaActivities((keepCached ? s.ShortWindowError : state.ShortError) == null ? shortActivity : null,
+                (keepCached ? s.LongWindowError : state.LongError) == null ? longActivity : null).WithWeeklyReference(DailyPaceFor(s, cachedDisplay));
         }
         private static WindowInfo LongQuotaWindow(ConnectionReply reply)
         {
@@ -1484,11 +1503,18 @@ namespace QuotaTrayApp
                     reminderHistory.PreviousLongWindow(s.account.slot, s.reminderIdentity));
                 progress = dailyPace.Progress(s.account.slot, longWin, at);
             }
+            if (longWin == null) s.WeeklyPace.Interrupt();
+            else if (longWin.windowMins == QuotaWindow.WeeklyMinutes)
+                s.WeeklyPace.Record(longWin, pollClockEpochTicks + s.ActivityReadAt.Ticks,
+                    s.LongLastSuccess.ToUniversalTime(), progress, pace.NewWindow, pace.WindowStartedAt, pace.ReplacedDeadline);
+            else s.WeeklyPace.Clear();
             int? remaining = progress != null && progress.Available ? (int?)progress.RemainingPercent : null;
             bool recoveredTogether = pace != null && pace.RecoveredEarly && shortWin != null && shortWin.used == 0;
             QuotaActivities activities = shortWin != null || longWin != null ? ActivityFor(s) : QuotaActivities.Empty;
             QuotaToastReading shortReading = ToastReading(shortWin, remaining, activities.For(false), recoveredTogether);
-            QuotaToastReading longReading = ToastReading(longWin, remaining, activities.For(true), pace != null && pace.NewWindow,
+            bool newWeeklyWindow = pace != null && pace.NewWindow;
+            QuotaToastReading longReading = ToastReading(longWin, remaining,
+                newWeeklyWindow ? QuotaActivity.Waiting : activities.For(true), newWeeklyWindow,
                 pace == null ? 0 : pace.ReplacedDeadline);
             if (longReading != null)
                 longReading.DailyPaceReached = progress != null && progress.Available && !progress.LongExhausted && !progress.FinalDay &&

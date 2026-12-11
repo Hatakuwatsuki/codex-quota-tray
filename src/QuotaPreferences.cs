@@ -102,6 +102,7 @@ namespace QuotaTrayApp
         internal bool Recovered;
         internal bool RecoveredEarly;
         internal bool NewWindow;
+        internal double WindowStartedAt;
         internal double ReplacedDeadline;
         internal bool StateChanged;
         internal int RemainingDays;
@@ -131,9 +132,10 @@ namespace QuotaTrayApp
         internal readonly double WindowMinutes, UsedPoints, ReferencePointsPerMinute;
         private readonly double? estimatedRate;
         private readonly double rateUncertainty;
+        private readonly int? observedBand;
         internal readonly TimeSpan Elapsed;
         internal QuotaActivity(double windowMinutes, double usedPoints, TimeSpan elapsed, double referencePointsPerMinute = 0,
-            double? estimatedRate = null, double rateUncertainty = 0)
+            double? estimatedRate = null, double rateUncertainty = 0, int? observedBand = null)
         {
             WindowMinutes = windowMinutes;
             UsedPoints = usedPoints;
@@ -141,11 +143,12 @@ namespace QuotaTrayApp
             ReferencePointsPerMinute = referencePointsPerMinute;
             this.estimatedRate = estimatedRate;
             this.rateUncertainty = rateUncertainty;
+            this.observedBand = observedBand;
         }
 
         internal QuotaActivity WithReference(double reference)
         {
-            return new QuotaActivity(WindowMinutes, UsedPoints, Elapsed, reference, estimatedRate, rateUncertainty);
+            return new QuotaActivity(WindowMinutes, UsedPoints, Elapsed, reference, estimatedRate, rateUncertainty, observedBand);
         }
 
         internal double PointsPerMinute
@@ -157,6 +160,7 @@ namespace QuotaTrayApp
         {
             get
             {
+                if (observedBand.HasValue) return observedBand.Value;
                 if (Elapsed <= TimeSpan.Zero || UsedPoints <= 1e-6) return 0;
                 double rate = PointsPerMinute;
                 if (rate <= 1e-9) return 0;
@@ -188,6 +192,125 @@ namespace QuotaTrayApp
             double multiple = rate * windowMinutes / 100.0;
             if (multiple <= 1.0 + 1e-9) return 1;
             return multiple <= 2.0 + 1e-9 ? 2 : 3;
+        }
+    }
+
+    internal sealed class WeeklyQuotaPace
+    {
+        private const long WeekTicks = 7 * TimeSpan.TicksPerDay;
+        private const double Epsilon = 1e-6;
+
+        internal sealed class Checkpoint
+        {
+            public double Deadline, Used, Counted;
+            public long ReadAt, LastPointAt, RoundAt;
+            public int Points, Band;
+            public bool Interrupted;
+
+            internal Checkpoint Copy() { return (Checkpoint)MemberwiseClone(); }
+        }
+
+        private Checkpoint state;
+        internal QuotaActivity Current { get; private set; }
+        internal bool HasReading { get { return state != null; } }
+        internal Checkpoint Save() { return state == null ? null : state.Copy(); }
+        internal void Interrupt() { if (state != null) state.Interrupted = true; }
+        internal void Clear() { state = null; Current = null; }
+
+        internal void Restore(Checkpoint saved, long now)
+        {
+            if (saved == null || saved.ReadAt <= 0 || saved.ReadAt > now || now - saved.ReadAt > WeekTicks ||
+                saved.LastPointAt <= 0 || saved.LastPointAt > saved.ReadAt || saved.RoundAt < 0 ||
+                saved.RoundAt > saved.LastPointAt || (saved.Band == 0) != (saved.RoundAt == 0) ||
+                saved.Band < 0 || saved.Band > 3 || saved.Points < 0 || saved.Points > 100 ||
+                ((saved.Points == 0) != (saved.Band == 0)) ||
+                !(saved.Counted >= 0 && saved.Used >= saved.Counted - Epsilon && saved.Used <= 100) ||
+                !(saved.Deadline > 0 && saved.Deadline <= 253402300799d)) return;
+            state = saved.Copy();
+        }
+
+        private static int BandFor(double fraction)
+        {
+            if (fraction <= 0.5 + Epsilon) return 3;
+            if (fraction <= 1.0 + Epsilon) return 2;
+            return fraction <= 1.5 + Epsilon ? 1 : 0;
+        }
+
+        internal void Record(WindowInfo window, long now, DateTime sampledUtc, DailyPaceProgress recommendation,
+            bool newCycle, double windowStartedAt = 0, double replacedDeadline = 0)
+        {
+            if (window == null || window.windowMins != QuotaWindow.WeeklyMinutes ||
+                !(window.used >= 0 && window.used <= 100) ||
+                !(window.resetsAt > 0 && window.resetsAt <= 253402300799d))
+            {
+                Current = null;
+                return;
+            }
+
+            bool correctedDeadline = state != null && replacedDeadline > 0 &&
+                Math.Abs(replacedDeadline - state.Deadline) <= QuotaWindow.WeeklyResetToleranceSeconds;
+            if (state == null || newCycle || now < state.ReadAt || now - state.ReadAt > WeekTicks ||
+                (!correctedDeadline && Math.Abs(window.resetsAt - state.Deadline) > QuotaWindow.WeeklyResetToleranceSeconds) ||
+                window.used + Epsilon < state.Used)
+            {
+                long idleSince = now;
+                if (window.used <= Epsilon)
+                {
+                    double seconds = (sampledUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                    double origin = windowStartedAt > 0 ? windowStartedAt : window.resetsAt - QuotaWindow.WeeklyMinutes * 60d;
+                    double age = seconds - origin;
+                    idleSince -= TimeSpan.FromSeconds(Math.Max(0, Math.Min(TimeSpan.FromTicks(WeekTicks).TotalSeconds, age))).Ticks;
+                }
+                state = new Checkpoint { Deadline = window.resetsAt, Used = window.used,
+                    Counted = window.used, ReadAt = now, LastPointAt = idleSince };
+            }
+
+            double reference = recommendation != null && recommendation.Available ? recommendation.ReferencePointsPerMinute : 0;
+            if (!(reference > 0 && reference < double.PositiveInfinity)) reference = 100d / QuotaWindow.WeeklyMinutes;
+            double gap = TimeSpan.FromTicks(now - state.LastPointAt).TotalMinutes;
+            int waitingBand = BandFor(gap * reference);
+            int points = (int)Math.Floor(window.used - state.Counted + Epsilon);
+            if (window.used > state.Used + Epsilon && (state.Interrupted ||
+                now - state.ReadAt > QuotaActivity.MaxSampleSeconds * TimeSpan.TicksPerSecond))
+            {
+                // We know the new balance, but not when the points were spent while readings were unavailable.
+                state = new Checkpoint { Deadline = window.resetsAt, Used = window.used,
+                    Counted = window.used, ReadAt = now, LastPointAt = now };
+                Current = null;
+                return;
+            }
+            if (points > 0)
+            {
+                bool canContinue = state.Band > 0 && waitingBand > 0;
+                if (canContinue)
+                {
+                    state.Points += points;
+                    state.Band = BandFor(gap * reference / points);
+                }
+                else
+                {
+                    state.RoundAt = now;
+                    state.Points = points;
+                    state.Band = 1;
+                }
+                state.Counted = Math.Min(window.used, state.Counted + points);
+                state.LastPointAt = now;
+            }
+            else if (waitingBand == 0)
+            {
+                state.RoundAt = 0;
+                state.Points = state.Band = 0;
+            }
+            else state.Band = Math.Min(state.Band, waitingBand);
+
+            state.Used = window.used;
+            state.ReadAt = now;
+            state.Deadline = window.resetsAt;
+            state.Interrupted = false;
+            long start = state.Band == 0 ? state.LastPointAt : state.RoundAt;
+            Current = new QuotaActivity(window.windowMins, state.Points,
+                TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMinute, Math.Min(WeekTicks, now - start))),
+                reference, observedBand: state.Band);
         }
     }
 
@@ -419,6 +542,7 @@ namespace QuotaTrayApp
             public int Interval;
             public WindowInfo ShortWindow, LongWindow;
             public QuotaActivitySeries.SavedSeries ShortSeries, LongSeries;
+            public WeeklyQuotaPace.Checkpoint WeeklyPace;
         }
 
         internal SavedActivity CaptureActivity(long epochTicks)
@@ -754,6 +878,7 @@ namespace QuotaTrayApp
             if (decision.NewWindow)
             {
                 double windowStart = knownNewWindow ? serverStart : now;
+                decision.WindowStartedAt = windowStart;
                 bool startedEarly = windowStart < previousReset;
                 decision.RecoveredEarly = decision.Recovered && startedEarly;
                 originAt = startedEarly ? windowStart : 0;

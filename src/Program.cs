@@ -33,7 +33,7 @@ namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.73.0";
+        internal const string ProductVersion = "1.9.74.0";
 
         internal static string SettingsRequestName(string[] args)
         {
@@ -1070,6 +1070,19 @@ namespace QuotaTrayApp
         public string codexPath = "";      // 手动指定或自动找到的 codex.exe
         public bool codexLookupAttempted;
         public bool bindingSetupDone;
+        private string lastSettingsPage = "accounts";
+        private string savedSettingsPage = "accounts";
+
+        internal string ResolveSettingsPage(string requestedPage)
+        {
+            return QuotaSettingsForm.PageOrAccounts(requestedPage ?? lastSettingsPage);
+        }
+
+        internal void RememberSettingsPage(string root, string page)
+        {
+            lastSettingsPage = QuotaSettingsForm.PageOrAccounts(page);
+            if (lastSettingsPage != savedSettingsPage) Save(root);
+        }
         internal bool HasCodex { get { return !String.IsNullOrEmpty(codexPath) && File.Exists(codexPath); } }
 
         internal string DetectCodexOnce(string root, Func<string> find)
@@ -1224,6 +1237,7 @@ namespace QuotaTrayApp
                         s.codexPath = line.Substring(eq + 1).Trim();
                     }
                     else if (k == "theme") s.theme = UiTheme.Normalize(v);
+                    else if (k == "lastsettingspage") s.savedSettingsPage = s.lastSettingsPage = QuotaSettingsForm.PageOrAccounts(v);
                     else if (k == "bindingsetupdone") s.bindingSetupDone = v == "true";
                     else if (k == "codexlookupattempted") s.codexLookupAttempted = v == "true";
                     else if (k == "notifysound" && (v == "true" || v == "false")) s.notifySound = v == "true";
@@ -1290,6 +1304,7 @@ namespace QuotaTrayApp
                             + "# 找不到 Codex 时可手填 codex.exe 完整路径" + Environment.NewLine
                             + (string.IsNullOrEmpty(codexPath) ? "" : "codexPath=" + codexPath + Environment.NewLine);
                 text += "theme=" + UiTheme.Normalize(theme) + Environment.NewLine;
+                text += "lastSettingsPage=" + lastSettingsPage + Environment.NewLine;
                 text += "bindingSetupDone=" + bindingSetupDone.ToString().ToLowerInvariant() + Environment.NewLine;
                 text += "codexLookupAttempted=" + codexLookupAttempted.ToString().ToLowerInvariant() + Environment.NewLine;
                 foreach (string slot in new string[] { "a", "b", "c", "d", "e" })
@@ -1303,6 +1318,7 @@ namespace QuotaTrayApp
                 File.WriteAllText(temp, text, new UTF8Encoding(false));
                 if (File.Exists(target)) File.Replace(temp, target, null);
                 else File.Move(temp, target);
+                savedSettingsPage = lastSettingsPage;
                 return true;
             }
             catch { return false; }
@@ -2209,29 +2225,37 @@ namespace QuotaTrayApp
         private readonly Func<string, string> findNode;
         private string configuredCodex, configuredNode;
         private Paths current;
+        // The UI reads the last completed probe while the worker resolves paths under gate.
+        private volatile bool hasKnownHelper;
 
         internal AccountQueryRuntime(string codex, string node, Func<string> findCodex = null,
             Func<string, string> findNode = null)
         {
-            configuredCodex = codex;
-            configuredNode = node;
             this.findCodex = findCodex;
             this.findNode = findNode;
+            Configure(codex, node);
         }
 
         internal void Configure(string codex, string node)
         {
-            lock (gate) { configuredCodex = codex; configuredNode = node; current = null; }
+            lock (gate)
+            {
+                configuredCodex = codex;
+                configuredNode = node;
+                current = null;
+                hasKnownHelper = IsExecutable(codex);
+            }
         }
 
         internal bool HasKnownHelper
         {
-            get { lock (gate) return IsExecutable(configuredCodex) || (current != null && IsExecutable(current.Codex)); }
+            get { return hasKnownHelper; }
         }
 
         private static bool IsExecutable(string path)
         {
-            return !String.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path) && File.Exists(path);
+            try { return !String.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path) && File.Exists(path); }
+            catch (ArgumentException) { return false; }
         }
 
         internal Paths Resolve()
@@ -2240,11 +2264,15 @@ namespace QuotaTrayApp
             {
                 string helper = IsExecutable(configuredCodex) ? configuredCodex :
                     current != null && IsExecutable(current.Codex) ? current.Codex : null;
-                if (helper == null && findCodex != null)
+                try
                 {
-                    string found = findCodex();
-                    if (IsExecutable(found)) helper = found;
+                    if (helper == null && findCodex != null)
+                    {
+                        string found = findCodex();
+                        if (IsExecutable(found)) helper = found;
+                    }
                 }
+                finally { hasKnownHelper = helper != null; }
                 if (current != null && current.Codex == helper &&
                     (IsExecutable(current.Node) || (findNode == null && !String.IsNullOrEmpty(current.Node)))) return current;
                 string node = findNode == null ? configuredNode : findNode(helper);
@@ -2714,6 +2742,8 @@ namespace QuotaTrayApp
         // 桌面图标同步
         private string desktopIconKey = "";
         private string desktopIconLink;
+        private string windowIconKey;
+        private Icon windowQuotaIcon;
         private int desktopIconSeq = 0;
         private readonly string desktopIconRunTag = DateTime.Now.ToString("MMddHHmmss");
 
@@ -2781,7 +2811,7 @@ namespace QuotaTrayApp
             menuAccountHeader.Enabled = false;
             menuAccountHeader.Visible = false;
             menuDisplay = new ToolStripMenuItem();
-            menuDisplay.Click += delegate { ShowSettingsPage("general"); };
+            menuDisplay.Click += delegate { ShowSettingsPage(); };
             menuAccounts = new ToolStripMenuItem();
             menuAccounts.Click += delegate { ShowSettingsPage("accounts"); };
 
@@ -2927,7 +2957,7 @@ namespace QuotaTrayApp
                 if (exitRequest.WaitOne(0)) { Shutdown(); return; }
                 if (multiAccounts != null) multiAccounts.Pump();
                 if (accountsRequest.WaitOne(0)) ShowAccountConnections();
-                if (settingsRequest.WaitOne(0)) ShowSettingsPage("accounts");
+                if (settingsRequest.WaitOne(0)) ShowSettingsPage();
                 if (displayRequest.WaitOne(0)) ShowDisplaySettings();
                 if (groupTestRequest.WaitOne(0) && multiAccounts != null) multiAccounts.RunGroupUiTest();
                 if (detailsRequest.WaitOne(0)) pendingDetails = true;
@@ -2996,12 +3026,14 @@ namespace QuotaTrayApp
             if (accountForm != null && !accountForm.IsDisposed && multiAccounts != null)
                 accountForm.SyncQuotaRefresh(multiAccounts.RefreshStatus, multiAccounts.SettingsAccounts());
         }
-        internal void ShowSettingsPage(string page)
+        internal void ShowSettingsPage(string page = null)
         {
             releaseUpdates.Check(false);
             if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed)
             {
-                quotaSettingsForm.Navigate(page); UiTheme.Present(quotaSettingsForm); return;
+                if (page != null) quotaSettingsForm.Navigate(page);
+                UiTheme.Present(quotaSettingsForm);
+                return;
             }
             var actions = new SettingsActions();
             AccountRefreshStatus refreshWithoutController = AccountRefreshStatus.Idle;
@@ -3079,8 +3111,13 @@ namespace QuotaTrayApp
             actions.ReadUpdate = delegate { return releaseUpdates.State; };
             actions.CheckUpdate = delegate { releaseUpdates.Check(true); };
             actions.ApplyUpdate = releaseUpdates.Install;
-            quotaSettingsForm = new QuotaSettingsForm(actions, page);
-            quotaSettingsForm.FormClosed += delegate { quotaSettingsForm = null; };
+            quotaSettingsForm = new QuotaSettingsForm(actions, settings.ResolveSettingsPage(page));
+            if (windowQuotaIcon != null) quotaSettingsForm.Icon = windowQuotaIcon;
+            quotaSettingsForm.FormClosed += delegate(object sender, FormClosedEventArgs e)
+            {
+                settings.RememberSettingsPage(root, ((QuotaSettingsForm)sender).CurrentPage);
+                quotaSettingsForm = null;
+            };
             UiTheme.Present(quotaSettingsForm);
         }
 
@@ -3097,6 +3134,7 @@ namespace QuotaTrayApp
                 accountForm = new AccountConnectionForm(nodeExe, settings.codexPath, root,
                     multiAccounts == null ? null : multiAccounts.SettingsAccounts(), queryRuntime,
                     delegate(string slot) { return multiAccounts != null && multiAccounts.RefreshAccount(slot); });
+                if (windowQuotaIcon != null) accountForm.Icon = windowQuotaIcon;
                 if (quotaSettingsForm != null && quotaSettingsForm.Visible) accountForm.Owner = quotaSettingsForm;
                 accountForm.InitialSetup = !settings.bindingSetupDone;
                 accountForm.BindingChanged += delegate { if (multiAccounts != null) multiAccounts.ReloadBindings(); else RestartMultiAccounts(); };
@@ -4065,6 +4103,8 @@ namespace QuotaTrayApp
         private void UpdateDesktopIcon(double pUsed, double sUsed, string gaugePlan)
         {
             if (noDesktopTouch || accountDiscoveryPending) return;
+            try { UpdateWindowGauge(pUsed, sUsed, gaugePlan); }
+            catch (Exception ex) { Log("任务栏图标同步失败：" + ex.Message); }
             try
             {
                 // 关闭开关：程序目录里放一个 disable-desktop-icon.txt 就不动桌面图标
@@ -4118,14 +4158,50 @@ namespace QuotaTrayApp
             return QuotaWindow.DisplayUsed(used).ToString();
         }
 
+        private static string DesktopGaugeKey(double pUsed, double sUsed, bool single, bool mirror)
+        {
+            return DesktopGaugeCachePrefix + (mirror ? "M" : single ? "S" : "D")
+                + GaugeUsageKey(pUsed) + "/" + GaugeUsageKey(sUsed);
+        }
+
+        private void RestoreWindowGauge(string key)
+        {
+            string[] values = key.Substring(DesktopGaugeCachePrefix.Length + 1).Split('/');
+            int primary, secondary;
+            if (values.Length != 2 || !Int32.TryParse(values[0], out primary) || !Int32.TryParse(values[1], out secondary) ||
+                primary < -1 || primary > 100 || secondary < -1 || secondary > 100) return;
+            char kind = key[DesktopGaugeCachePrefix.Length];
+            bool single = (primary < 0) != (secondary < 0);
+            bool mirror = kind == 'M';
+            if ((mirror && !single) || DesktopGaugeKey(primary, secondary, single, mirror) != key) return;
+            UpdateWindowGauge(primary, secondary, mirror ? "pro" : null);
+        }
+
+        private void UpdateWindowGauge(double pUsed, double sUsed, string plan)
+        {
+            bool hasQuota = pUsed >= 0 || sUsed >= 0;
+            bool single = hasQuota && (pUsed < 0 || sUsed < 0);
+            bool mirror = single && IsProGaugePlan(plan);
+            string key = DesktopGaugeKey(pUsed, sUsed, single, mirror);
+            if (key == windowIconKey) return;
+            Icon next;
+            using (Bitmap frame = RenderShortcutGauge(32, Math.Max(0, pUsed), Math.Max(0, single && sUsed < 0 ? pUsed : sUsed),
+                single, hasQuota, mirror, true))
+                next = CopyBitmapIcon(frame);
+            if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.Icon = next;
+            if (accountForm != null && !accountForm.IsDisposed) accountForm.Icon = next;
+            if (windowQuotaIcon != null) windowQuotaIcon.Dispose();
+            windowQuotaIcon = next;
+            windowIconKey = key;
+        }
+
         internal static string WriteDesktopGaugeIfChanged(string path, double pUsed, double sUsed, string plan, string cachedKey)
         {
             bool hasQuota = pUsed >= 0 || sUsed >= 0;
             bool single = hasQuota && (pUsed < 0 || sUsed < 0);
             bool mirror = single && IsProGaugePlan(plan);
             // 配色更新后，即使额度未变化也重绘桌面图标。
-            string key = DesktopGaugeCachePrefix + (mirror ? "M" : single ? "S" : "D")
-                + GaugeUsageKey(pUsed) + "/" + GaugeUsageKey(sUsed);
+            string key = DesktopGaugeKey(pUsed, sUsed, single, mirror);
             if (key == cachedKey) return null;
             WriteIco(path, Math.Max(0, pUsed), Math.Max(0, single && sUsed < 0 ? pUsed : sUsed), single, hasQuota, mirror, true);
             return key;
@@ -4198,7 +4274,8 @@ namespace QuotaTrayApp
                 if (parts.Length < 2) return;
                 string key = parts[0].Trim();
                 string ico = parts[1].Trim();
-                if (!key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal) || ico.Length == 0) return;
+                if (!key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal) ||
+                    key.Length <= DesktopGaugeCachePrefix.Length + 1 || ico.Length == 0) return;
                 if (!File.Exists(ico)) return;
 
                 string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Application.ExecutablePath);
@@ -4227,6 +4304,7 @@ namespace QuotaTrayApp
 
                 desktopIconKey = key;
                 desktopIconLink = lnkPath;
+                RestoreWindowGauge(key);
                 Log("桌面图标沿用上次状态：" + key + "（不重绘）");
             }
             catch (Exception ex)
@@ -4950,44 +5028,33 @@ namespace QuotaTrayApp
         private static Icon DrawSingleIcon(double used, bool hasData, bool mirror, bool roundUsage = false)
         {
             using (var bmp = RenderSingleGauge(32, used, hasData, true, mirror, roundUsage))
-            {
-                IntPtr h = bmp.GetHicon();
-                try
-                {
-                    using (var tmp = Icon.FromHandle(h))
-                    {
-                        return (Icon)tmp.Clone();
-                    }
-                }
-                finally
-                {
-                    DestroyIcon(h);
-                }
-            }
+                return CopyBitmapIcon(bmp);
         }
 
         private static Icon DrawIcon(double pUsed, double sUsed, bool hasData, bool roundUsage = false)
         {
-            var bmp = RenderTrayGauge(32, pUsed, sUsed, hasData, roundUsage);
+            using (var bmp = RenderTrayGauge(32, pUsed, sUsed, hasData, roundUsage))
+                return CopyBitmapIcon(bmp);
+        }
+
+        private static Icon CopyBitmapIcon(Bitmap bitmap)
+        {
+            IntPtr handle = bitmap.GetHicon();
             try
             {
-                IntPtr h = bmp.GetHicon();
-                try
-                {
-                    using (var tmp = Icon.FromHandle(h))
-                    {
-                        return (Icon)tmp.Clone();
-                    }
-                }
-                finally
-                {
-                    DestroyIcon(h);
-                }
+                using (Icon icon = Icon.FromHandle(handle))
+                    return (Icon)icon.Clone();
             }
             finally
             {
-                bmp.Dispose();
+                DestroyIcon(handle);
             }
+        }
+
+        private static Bitmap RenderShortcutGauge(int size, double pUsed, double sUsed, bool single, bool hasQuota, bool mirror, bool roundUsage)
+        {
+            return single ? RenderSingleGauge(size, sUsed, hasQuota, false, mirror, roundUsage)
+                : RenderGaugeCore(size, pUsed, sUsed, hasQuota, false, roundUsage);
         }
 
         /// <summary>把同一个图案写成多尺寸 .ico，供 exe 和桌面快捷方式使用。</summary>
@@ -4998,8 +5065,7 @@ namespace QuotaTrayApp
 
             foreach (int s in sizes)
             {
-                using (var bmp = single ? RenderSingleGauge(s, sUsed, hasQuota, false, mirror, roundUsage)
-                    : RenderGaugeCore(s, pUsed, sUsed, hasQuota, false, roundUsage))
+                using (var bmp = RenderShortcutGauge(s, pUsed, sUsed, single, hasQuota, mirror, roundUsage))
                 using (var ms = new MemoryStream())
                 {
                     bmp.Save(ms, ImageFormat.Png);
@@ -5285,6 +5351,7 @@ namespace QuotaTrayApp
                 try { if (quotaTip != null && !quotaTip.IsDisposed) quotaTip.Dispose(); } catch { }
                 try { if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.Close(); } catch { }
                 try { if (accountForm != null && !accountForm.IsDisposed) accountForm.Close(); } catch { }
+                if (windowQuotaIcon != null) windowQuotaIcon.Dispose();
                 try { accountsRequest.Dispose(); settingsRequest.Dispose(); displayRequest.Dispose(); detailsRequest.Dispose(); exitRequest.Dispose(); groupTestRequest.Dispose(); } catch { }
                 try { uiTimer.Stop(); uiTimer.Dispose(); } catch { }
                 try { if (tray != null) { tray.Visible = false; tray.Dispose(); } } catch { }
