@@ -96,9 +96,37 @@ namespace QuotaTrayApp
         internal static bool RoundsToZeroRemaining(double used) { return used < 100.0 && Remaining(used) == 0; }
     }
 
+    // A reservation belongs to a single toast. The queue releases it on every drop path.
+    internal sealed class PendingQuotaNotice
+    {
+        private readonly Func<DateTimeOffset, bool> eligible;
+        private readonly Action confirm;
+        private bool finished;
+
+        internal PendingQuotaNotice(Func<DateTimeOffset, bool> eligible, Action confirm)
+        {
+            this.eligible = eligible;
+            this.confirm = confirm;
+        }
+
+        internal bool CanShow(DateTimeOffset nowUtc) { return !finished && eligible(nowUtc); }
+
+        internal bool Confirm(DateTimeOffset nowUtc)
+        {
+            bool canShow = CanShow(nowUtc);
+            finished = true;
+            if (canShow) confirm();
+            return canShow;
+        }
+
+        internal void Cancel() { finished = true; }
+    }
+
     internal sealed class DailyPaceDecision
     {
         internal bool Triggered;
+        internal bool SampleAccepted;
+        internal PendingQuotaNotice PendingNotice;
         internal bool Recovered;
         internal bool RecoveredEarly;
         internal bool NewWindow;
@@ -116,6 +144,8 @@ namespace QuotaTrayApp
     internal sealed class DailyPaceProgress
     {
         internal bool Available;
+        internal bool IsStale;
+        internal DateTimeOffset? SampledAtUtc;
         internal bool FinalDay;
         internal bool LongExhausted;
         internal int RemainingPercent;
@@ -219,14 +249,19 @@ namespace QuotaTrayApp
 
         internal void Restore(Checkpoint saved, long now)
         {
+            Clear();
             if (saved == null || saved.ReadAt <= 0 || saved.ReadAt > now || now - saved.ReadAt > WeekTicks ||
                 saved.LastPointAt <= 0 || saved.LastPointAt > saved.ReadAt || saved.RoundAt < 0 ||
+                saved.ReadAt - saved.LastPointAt > WeekTicks ||
                 saved.RoundAt > saved.LastPointAt || (saved.Band == 0) != (saved.RoundAt == 0) ||
                 saved.Band < 0 || saved.Band > 3 || saved.Points < 0 || saved.Points > 100 ||
                 ((saved.Points == 0) != (saved.Band == 0)) ||
                 !(saved.Counted >= 0 && saved.Used >= saved.Counted - Epsilon && saved.Used <= 100) ||
                 !(saved.Deadline > 0 && saved.Deadline <= 253402300799d)) return;
             state = saved.Copy();
+            // A restart leaves the time of any intervening consumption unknown.
+            state.Interrupted = true;
+            UpdateCurrent(100d / QuotaWindow.WeeklyMinutes);
         }
 
         private static int BandFor(double fraction)
@@ -307,9 +342,14 @@ namespace QuotaTrayApp
             state.ReadAt = now;
             state.Deadline = window.resetsAt;
             state.Interrupted = false;
+            UpdateCurrent(reference);
+        }
+
+        private void UpdateCurrent(double reference)
+        {
             long start = state.Band == 0 ? state.LastPointAt : state.RoundAt;
-            Current = new QuotaActivity(window.windowMins, state.Points,
-                TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMinute, Math.Min(WeekTicks, now - start))),
+            Current = new QuotaActivity(QuotaWindow.WeeklyMinutes, state.Points,
+                TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMinute, Math.Min(WeekTicks, state.ReadAt - start))),
                 reference, observedBand: state.Band);
         }
     }
@@ -367,10 +407,15 @@ namespace QuotaTrayApp
             };
         }
 
-        internal bool Restore(SavedSeries saved, long epochTicks, long nowTicks, long latestTicks, double latestUsed)
+        internal bool Restore(SavedSeries saved, long epochTicks, long nowTicks, long latestTicks, WindowInfo window)
         {
             TimeSpan retention = weekly ? WholePointWindow : MaxWindow;
-            if (saved == null || saved.Points == null || saved.Points.Length == 0 ||
+            if (window == null || !(window.windowMins > 0 && window.windowMins <= 525600) ||
+                QuotaWindow.IsLong(window.windowMins) != weekly ||
+                !(window.resetsAt >= 0 && window.resetsAt <= 253402300799d) ||
+                nowTicks - latestTicks > TimeSpan.FromMinutes(window.windowMins).Ticks ||
+                (window.resetsAt == 0 && nowTicks - latestTicks > MaxWindow.Ticks) ||
+                saved == null || saved.Points == null || saved.Points.Length == 0 ||
                 saved.Points.Length > retention.TotalSeconds / PollCadencePolicy.MinCooldownSeconds + 1 ||
                 saved.LastChangeTicks <= 0 || saved.LastChangeTicks > latestTicks ||
                 saved.WindowStartTicks <= 0 || saved.WindowStartTicks > latestTicks ||
@@ -386,10 +431,11 @@ namespace QuotaTrayApp
                     !(point.Used >= lastUsed && point.Used <= 100)) return false;
                 lastTicks = point.UtcTicks;
                 lastUsed = point.Used;
-                if (nowTicks - lastTicks <= retention.Ticks)
+                // Recreate the last successful observation, without aging it while offline.
+                if (latestTicks - lastTicks <= retention.Ticks)
                     restored.Add(new Sample { Time = TimeSpan.FromTicks(lastTicks - epochTicks), Used = lastUsed });
             }
-            if (restored.Count == 0 || lastTicks != latestTicks || lastUsed != latestUsed) return false;
+            if (restored.Count == 0 || lastTicks != latestTicks || lastUsed != window.used) return false;
             samples.Clear();
             foreach (Sample point in restored) samples.AddLast(point);
             lastChange = TimeSpan.FromTicks(saved.LastChangeTicks - epochTicks);
@@ -401,16 +447,27 @@ namespace QuotaTrayApp
 
         internal QuotaActivity Record(WindowInfo window, TimeSpan now, TimeSpan elapsed, bool comparable, double delta)
         {
-            if (window == null || !comparable || (elapsed.TotalSeconds > QuotaActivity.MaxSampleSeconds && delta > 1e-6))
+            if (window == null || !comparable)
             {
                 samples.Clear();
+                paused = false;
                 lastChange = windowStartedAt = now;
                 targetSeconds = MaxWindowSeconds;
                 if (window != null) samples.AddLast(new Sample { Time = now, Used = window.used });
                 return null;
             }
 
-            if (weekly) return RecordWeekly(window, now, delta);
+            if (weekly)
+            {
+                if (delta > 1e-6) lastChange = now;
+                while (samples.First != null && now - samples.First.Value.Time > WholePointWindow)
+                    samples.RemoveFirst();
+                if (samples.Count >= 2 && samples.Last.Previous.Value.Used == window.used && samples.Last.Value.Used == window.used &&
+                    now - samples.Last.Previous.Value.Time <= TimeSpan.FromMinutes(1))
+                    samples.RemoveLast(); // retain at least one point per minute on a flat stretch
+                samples.AddLast(new Sample { Time = now, Used = window.used });
+                return ReadWeekly(window, now);
+            }
 
             if (delta > 1e-6)
             {
@@ -424,11 +481,9 @@ namespace QuotaTrayApp
             }
             else if (paused || (now - lastChange).TotalSeconds >= MaxWindowSeconds)
             {
-                // Keep a baseline for the next change, without publishing a stale zero-rate window.
+                // Pause rate sampling, retaining the last change separately from the rolling samples.
                 paused = true;
                 samples.Clear();
-                samples.AddLast(new Sample { Time = now, Used = window.used });
-                return null;
             }
             else if ((now - lastChange).TotalSeconds >= targetSeconds)
             {
@@ -438,24 +493,31 @@ namespace QuotaTrayApp
 
             while (samples.First != null && (now - samples.First.Value.Time).TotalSeconds > MaxWindowSeconds)
                 samples.RemoveFirst();
-            Sample start = samples.Last == null ? null : samples.Last.Value;
-            for (var node = samples.First; node != null; node = node.Next)
-                if (node.Value.Time >= windowStartedAt && (now - node.Value.Time).TotalSeconds <= targetSeconds) { start = node.Value; break; }
             samples.AddLast(new Sample { Time = now, Used = window.used });
-            return start == null ? null : new QuotaActivity(window.windowMins, window.used - start.Used, now - start.Time);
+            return Read(window);
         }
 
-        private QuotaActivity RecordWeekly(WindowInfo window, TimeSpan now, double delta)
+        internal QuotaActivity Read(WindowInfo window)
         {
-            if (delta > 1e-6) lastChange = now;
-            while (samples.First != null && now - samples.First.Value.Time > WholePointWindow)
-                samples.RemoveFirst();
-            var latest = new Sample { Time = now, Used = window.used };
-            if (samples.Count >= 2 && samples.Last.Previous.Value.Used == latest.Used && samples.Last.Value.Used == latest.Used &&
-                now - samples.Last.Previous.Value.Time <= TimeSpan.FromMinutes(1))
-                samples.RemoveLast(); // retain at least one point per minute on a flat stretch
-            samples.AddLast(latest);
+            if (window == null || samples.Last == null) return null;
+            TimeSpan now = samples.Last.Value.Time;
+            if (weekly) return ReadWeekly(window, now);
+            if (paused)
+            {
+                TimeSpan idle = now - lastChange;
+                return idle >= MaxWindow && idle.TotalMinutes < window.windowMins
+                    ? new QuotaActivity(window.windowMins, 0, idle) : null;
+            }
+            if (samples.Count < 2) return null;
+            Sample start = samples.Last.Previous.Value;
+            for (var node = samples.First; node != samples.Last; node = node.Next)
+                if (node.Value.Time >= windowStartedAt && (now - node.Value.Time).TotalSeconds <= targetSeconds) { start = node.Value; break; }
+            return new QuotaActivity(window.windowMins, window.used - start.Used, now - start.Time);
+        }
 
+        private QuotaActivity ReadWeekly(WindowInfo window, TimeSpan now)
+        {
+            Sample latest = samples.Last.Value;
             bool wholePoints = true;
             for (var node = samples.Last; node != null; node = node.Previous)
             {
@@ -469,7 +531,9 @@ namespace QuotaTrayApp
             while (samples.First.Next != null && now - samples.First.Value.Time > lookback)
                 samples.RemoveFirst();
             var start = samples.First;
-            if (start.Next == null || now - lastChange >= lookback) return null;
+            if (now - lastChange >= WholePointWindow) return null;
+            if (now - lastChange >= lookback || start.Next == null)
+                return now > lastChange ? new QuotaActivity(window.windowMins, 0, now - lastChange) : null;
 
             double weightedPoints = 0, weightedMinutes = 0;
             double limit = lookback.TotalMinutes;
@@ -535,6 +599,7 @@ namespace QuotaTrayApp
         private readonly QuotaActivitySeries longHistory = new QuotaActivitySeries(true);
         private TimeSpan observedAt, lastConsumption;
         private int interval = NormalSeconds;
+        private bool interrupted, restored;
 
         internal sealed class SavedActivity
         {
@@ -553,21 +618,24 @@ namespace QuotaTrayApp
                 LastConsumptionTicks = epochTicks + lastConsumption.Ticks,
                 Interval = interval,
                 ShortWindow = previousShort, LongWindow = previousLong,
-                ShortSeries = shortHistory.Capture(epochTicks), LongSeries = longHistory.Capture(epochTicks)
+                ShortSeries = previousShort == null ? null : shortHistory.Capture(epochTicks),
+                LongSeries = previousLong == null ? null : longHistory.Capture(epochTicks)
             };
         }
 
         internal void RestoreActivity(SavedActivity saved, long epochTicks, TimeSpan now)
         {
+            ClearSample();
             long nowTicks = epochTicks + now.Ticks;
-            if (saved == null || saved.ObservedTicks <= 0 || saved.ObservedTicks > nowTicks ||
-                nowTicks - saved.ObservedTicks > QuotaActivitySeries.MaxWindow.Ticks) return;
+            if (saved == null || saved.ObservedTicks <= 0 || saved.ObservedTicks > nowTicks) return;
 
-            if (saved.ShortWindow != null && shortHistory.Restore(saved.ShortSeries, epochTicks,
-                nowTicks, saved.ObservedTicks, saved.ShortWindow.used)) previousShort = saved.ShortWindow;
-            if (saved.LongWindow != null && longHistory.Restore(saved.LongSeries, epochTicks,
-                nowTicks, saved.ObservedTicks, saved.LongWindow.used)) previousLong = saved.LongWindow;
+            if (shortHistory.Restore(saved.ShortSeries, epochTicks, nowTicks, saved.ObservedTicks, saved.ShortWindow))
+                previousShort = saved.ShortWindow;
+            if (longHistory.Restore(saved.LongSeries, epochTicks, nowTicks, saved.ObservedTicks, saved.LongWindow))
+                previousLong = saved.LongWindow;
             if (previousShort == null && previousLong == null) return;
+            SetActivities(shortHistory.Read(previousShort), longHistory.Read(previousLong));
+            restored = true;
             observedAt = TimeSpan.FromTicks(saved.ObservedTicks - epochTicks);
             lastConsumption = saved.LastConsumptionTicks > 0 && saved.LastConsumptionTicks <= saved.ObservedTicks
                 ? TimeSpan.FromTicks(saved.LastConsumptionTicks - epochTicks) : observedAt;
@@ -586,6 +654,11 @@ namespace QuotaTrayApp
 
         internal QuotaActivities Activities { get; private set; }
 
+        private void SetActivities(QuotaActivity shortActivity, QuotaActivity longActivity)
+        {
+            Activities = shortActivity == null && longActivity == null ? null : new QuotaActivities(shortActivity, longActivity);
+        }
+
         internal static int BurnBand(double pointsPerMinute)
         {
             if (pointsPerMinute >= FastPointsPerMinute) return 3;
@@ -596,17 +669,25 @@ namespace QuotaTrayApp
         internal int RecordSample(WindowInfo shortWindow, WindowInfo longWindow, TimeSpan now)
         {
             TimeSpan elapsed = now - observedAt;
-            bool shortComparable = elapsed > TimeSpan.Zero && SameWindow(previousShort, shortWindow);
-            bool longComparable = elapsed > TimeSpan.Zero && SameWindow(previousLong, longWindow);
+            if (elapsed == TimeSpan.Zero && SameReading(previousShort, shortWindow) && SameReading(previousLong, longWindow))
+                return interval;
+            // A matching balance can bridge a break. A changed balance needs a fresh rate baseline.
+            bool restartPolling = interrupted || elapsed.TotalSeconds > QuotaActivity.MaxSampleSeconds;
+            bool continuous = !restartPolling && !restored;
+            bool shortComparable = elapsed > TimeSpan.Zero && SameWindow(previousShort, shortWindow) &&
+                (continuous || previousShort.used == shortWindow.used);
+            bool longComparable = elapsed > TimeSpan.Zero && SameWindow(previousLong, longWindow) &&
+                (continuous || previousLong.used == longWindow.used);
             double shortDelta = shortComparable ? shortWindow.used - previousShort.used : 0;
             double longDelta = longComparable ? longWindow.used - previousLong.used : 0;
             double used = Math.Max(shortDelta, longDelta);
             QuotaActivity shortActivity = shortHistory.Record(shortWindow, now, elapsed, shortComparable, shortDelta);
             QuotaActivity longActivity = longHistory.Record(longWindow, now, elapsed, longComparable, longDelta);
-            Activities = shortActivity == null && longActivity == null ? null : new QuotaActivities(shortActivity, longActivity);
+            SetActivities(shortActivity, longActivity);
             previousShort = shortWindow;
             previousLong = longWindow;
             observedAt = now;
+            interrupted = restored = false;
 
             int band = BurnBand(elapsed > TimeSpan.Zero ? used / elapsed.TotalMinutes : 0);
             if (band > 0)
@@ -614,7 +695,7 @@ namespace QuotaTrayApp
                 lastConsumption = now;
                 interval = band == 3 ? FastSeconds : band == 2 ? ActiveSeconds : NormalSeconds;
             }
-            else if (!shortComparable && !longComparable)
+            else if (restartPolling || (!shortComparable && !longComparable))
             {
                 lastConsumption = now;
                 interval = NormalSeconds;
@@ -629,10 +710,23 @@ namespace QuotaTrayApp
             return interval;
         }
 
+        private static bool SameReading(WindowInfo previous, WindowInfo current)
+        {
+            return previous == null ? current == null : SameWindow(previous, current) && previous.used == current.used;
+        }
+
+        internal void Interrupt()
+        {
+            interrupted = true;
+        }
+
         internal void ClearSample()
         {
             previousShort = previousLong = null;
             Activities = null;
+            interrupted = restored = false;
+            observedAt = lastConsumption = TimeSpan.Zero;
+            interval = NormalSeconds;
         }
     }
 
@@ -721,9 +815,12 @@ namespace QuotaTrayApp
         internal double LastWeeklyReadAt;
         internal double LastWeeklyResetsAt;
         internal double LastWeeklyUsed;
+        internal double LastPaceReadAt, LastPaceResetsAt, LastPaceUsed;
+        internal bool ClockReversed;
         internal string DayKey = "";
         internal double DayStartRemaining;
         internal string NotifiedDayKey = "";
+        internal PendingQuotaNotice PendingNotice;
     }
 
     // 7 天（及更长）周期的「推荐用量提醒」动态节奏追踪。
@@ -749,6 +846,9 @@ namespace QuotaTrayApp
                 LastWeeklyReadAt = state.LastWeeklyReadAt,
                 LastWeeklyResetsAt = state.LastWeeklyResetsAt,
                 LastWeeklyUsed = state.LastWeeklyUsed,
+                LastPaceReadAt = state.LastPaceReadAt,
+                LastPaceResetsAt = state.LastPaceResetsAt,
+                LastPaceUsed = state.LastPaceUsed,
                 DayKey = state.DayKey,
                 DayStartRemaining = state.DayStartRemaining,
                 NotifiedDayKey = state.NotifiedDayKey
@@ -820,27 +920,38 @@ namespace QuotaTrayApp
                 state.DayKey.StartsWith(PeriodKeyPrefix, StringComparison.Ordinal);
         }
 
-        internal DailyPaceDecision Evaluate(string slot, bool enabled, double used, double resetsAt, DateTimeOffset nowUtc)
+        internal DailyPaceDecision Evaluate(string slot, bool enabled, double used, double resetsAt, DateTimeOffset nowUtc,
+            bool deferConfirmation = false)
         {
-            return Evaluate(slot, enabled, new WindowInfo { used = used, resetsAt = resetsAt }, nowUtc, null);
+            return Evaluate(slot, enabled, new WindowInfo { used = used, resetsAt = resetsAt }, nowUtc, null,
+                deferConfirmation: deferConfirmation);
         }
 
         internal DailyPaceDecision Evaluate(string slot, bool enabled, WindowInfo window, DateTimeOffset sampledAt,
-            string identity, WindowInfo legacyWeeklySample = null)
+            string identity, WindowInfo legacyWeeklySample = null, bool deferConfirmation = false)
         {
             string safeSlot = SafeSlot(slot);
             var decision = new DailyPaceDecision { Reason = "invalid" };
-            if (window == null || !ValidUsed(window.used)) return decision;
+            double now = sampledAt.ToUnixTimeSeconds();
+            identity = identity ?? "";
+            DailyPaceSlotState state;
+            states.TryGetValue(safeSlot, out state);
+            // Five-field records are older baselines with no identity or sample history.
+            if (state != null && state.Identity.Length > 0 && state.Identity != identity)
+            {
+                CancelPending(state);
+                state = null;
+            }
+            bool outOfOrder = state != null && now < state.LastPaceReadAt;
+            if (outOfOrder) state.ClockReversed = true;
+            if (window == null || !ValidUsed(window.used) || outOfOrder)
+            {
+                CancelPending(state);
+                return decision;
+            }
             double used = window.used;
             double remaining = 100.0 - used;
             decision.CurrentRemaining = remaining;
-            double now = sampledAt.ToUnixTimeSeconds();
-            identity = identity ?? "";
-
-            DailyPaceSlotState state;
-            states.TryGetValue(safeSlot, out state);
-            // A five-field record is an older recommendation baseline with no identity or sample history.
-            if (state != null && state.Identity.Length > 0 && state.Identity != identity) state = null;
             bool weekly = identity.Length > 0 && window.windowMins == QuotaWindow.WeeklyMinutes;
             double previousAt = 0, previousReset = 0, previousUsed = 0;
             if (weekly && state != null && state.Identity == identity)
@@ -854,10 +965,13 @@ namespace QuotaTrayApp
                 previousReset = legacyWeeklySample.resetsAt;
                 previousUsed = legacyWeeklySample.used;
             }
-            if (previousAt > now) return decision;
-
             double resetsAt = ValidResetTime(window.resetsAt) ? window.resetsAt : previousReset;
-            if (!ValidResetTime(resetsAt)) return decision;
+            if (!ValidResetTime(resetsAt))
+            {
+                CancelPending(state);
+                return decision;
+            }
+            decision.SampleAccepted = true;
             bool sameCycle = SameCycle(state, resetsAt);
             double resetAt = sameCycle ? state.CycleResetsAt : resetsAt;
             const double weeklySeconds = QuotaWindow.WeeklyMinutes * 60.0;
@@ -892,14 +1006,19 @@ namespace QuotaTrayApp
                 states[safeSlot] = state;
             }
 
-            bool observationChanged = state.Identity != identity || state.LastWeeklyReadAt != (weekly ? now : 0) ||
-                (weekly && (state.LastWeeklyUsed != used || state.LastWeeklyResetsAt != resetsAt));
+            bool observationChanged = state.Identity != identity || state.LastPaceReadAt != now ||
+                state.LastPaceUsed != used || state.LastPaceResetsAt != resetsAt || state.LastWeeklyReadAt != (weekly ? now : 0);
             state.Identity = identity;
+            state.ClockReversed = false;
+            state.LastPaceReadAt = now;
+            state.LastPaceUsed = used;
+            state.LastPaceResetsAt = resetsAt;
             state.LastWeeklyReadAt = weekly ? now : 0;
             state.LastWeeklyUsed = weekly ? used : 0;
             state.LastWeeklyResetsAt = weekly ? resetsAt : 0;
             if (period.DaysLeft == 0)
             {
+                CancelPending(state);
                 if (observationChanged) SaveIfConfigured();
                 return decision;
             }
@@ -908,6 +1027,7 @@ namespace QuotaTrayApp
             bool keepOrigin = originAt > 0 && originAt == state.PeriodOriginAt;
             if (decision.NewWindow || (!sameCycle && !keepOrigin) || state.DayKey != dayKey)
             {
+                CancelPending(state);
                 state.CycleResetsAt = resetAt;
                 state.PeriodOriginAt = originAt;
                 state.DayKey = dayKey;
@@ -941,42 +1061,81 @@ namespace QuotaTrayApp
             else if (state.NotifiedDayKey == dayKey) decision.Reason = "already_notified";
             else if (dailyBudget > 0.0 && decision.TodayUsed + 1e-6 >= dailyBudget)
             {
-                state.NotifiedDayKey = dayKey;
-                decision.Triggered = true;
-                decision.StateChanged = true;
-                decision.Reason = "triggered";
+                if (deferConfirmation && state.PendingNotice != null && state.PendingNotice.CanShow(sampledAt))
+                    decision.Reason = "pending";
+                else
+                {
+                    CancelPending(state);
+                    decision.Triggered = true;
+                    decision.Reason = "triggered";
+                    if (deferConfirmation)
+                    {
+                        double expiresAt = Math.Min(period.EndsAt, resetAt - SecondsPerDay);
+                        decision.PendingNotice = state.PendingNotice = new PendingQuotaNotice(
+                            at => IsCurrent(state, safeSlot, at, expiresAt),
+                            delegate { state.NotifiedDayKey = dayKey; SaveIfConfigured(); });
+                    }
+                    else
+                    {
+                        state.NotifiedDayKey = dayKey;
+                        decision.StateChanged = true;
+                    }
+                }
             }
             else decision.Reason = "below_budget";
+            if (!decision.Triggered && decision.Reason != "pending") CancelPending(state);
             if (decision.StateChanged || observationChanged) SaveIfConfigured();
             return decision;
         }
 
-        // 只读计算今日推荐用量剩余比例，不修改状态也不写盘。
-        internal DailyPaceProgress Progress(string slot, WindowInfo longWindow, DateTimeOffset nowUtc)
+        private bool IsCurrent(DailyPaceSlotState state, string slot, DateTimeOffset at, double expiresAt)
         {
-            if (longWindow == null || !ValidUsed(longWindow.used)) return new DailyPaceProgress { Available = false };
+            DailyPaceSlotState current;
+            double now = at.ToUnixTimeSeconds();
+            return now >= state.LastPaceReadAt && now < expiresAt && states.TryGetValue(slot, out current) && current == state;
+        }
+
+        private static void CancelPending(DailyPaceSlotState state)
+        {
+            if (state == null || state.PendingNotice == null) return;
+            state.PendingNotice.Cancel();
+            state.PendingNotice = null;
+        }
+
+        // 只读计算今日推荐用量剩余比例，不修改状态也不写盘。
+        internal DailyPaceProgress Progress(string slot, WindowInfo longWindow, DateTimeOffset nowUtc, string identity = null)
+        {
             DailyPaceSlotState state;
             states.TryGetValue(SafeSlot(slot), out state);
-            double resetsAt = longWindow.resetsAt;
+            if (state != null && identity != null && state.Identity.Length > 0 && state.Identity != identity) state = null;
+            double now = nowUtc.ToUnixTimeSeconds();
+            bool stale = state != null && (state.ClockReversed || now < state.LastPaceReadAt);
+            if (!stale && (longWindow == null || !ValidUsed(longWindow.used))) return new DailyPaceProgress();
+            double resetsAt = stale ? state.LastPaceResetsAt : longWindow.resetsAt;
+            double used = stale ? state.LastPaceUsed : longWindow.used;
+            if (stale) now = state.LastPaceReadAt;
             if (!ValidResetTime(resetsAt) && state != null) resetsAt = state.LastWeeklyResetsAt;
             if (!ValidResetTime(resetsAt)) return new DailyPaceProgress { Available = false };
             bool sameCycle = SameCycle(state, resetsAt);
             double resetAt = sameCycle ? state.CycleResetsAt : resetsAt;
             double originAt = sameCycle ? state.PeriodOriginAt : 0;
-            PacePeriod period = Period(resetAt, originAt, nowUtc.ToUnixTimeSeconds());
+            PacePeriod period = Period(resetAt, originAt, now);
             if (period.DaysLeft == 0) return new DailyPaceProgress { Available = false };
-            double remaining = Math.Max(0.0, Math.Min(100.0, 100.0 - longWindow.used));
+            double remaining = 100.0 - used;
+            DateTimeOffset? sampledAt = DateTimeOffset.FromUnixTimeSeconds((long)now);
 
             double dayStartRemaining = remaining;
             if (sameCycle && state.DayKey == PeriodKey(period, originAt))
                 dayStartRemaining = Math.Max(state.DayStartRemaining, remaining);
             double dailyBudget = dayStartRemaining / period.DaysLeft;
             double reference = dailyBudget / ((period.EndsAt - period.StartsAt) / 60.0);
-            if (QuotaWindow.IsExhausted(longWindow.used))
+            if (QuotaWindow.IsExhausted(used))
             {
                 return new DailyPaceProgress
                 {
                     Available = true,
+                    IsStale = stale,
+                    SampledAtUtc = sampledAt,
                     LongExhausted = true,
                     PeriodEndsAt = period.EndsAt,
                     ReferencePointsPerMinute = reference,
@@ -994,6 +1153,8 @@ namespace QuotaTrayApp
                 return new DailyPaceProgress
                 {
                     Available = true,
+                    IsStale = stale,
+                    SampledAtUtc = sampledAt,
                     FinalDay = true,
                     PeriodEndsAt = period.EndsAt,
                     ReferencePointsPerMinute = reference,
@@ -1010,6 +1171,8 @@ namespace QuotaTrayApp
             return new DailyPaceProgress
             {
                 Available = true,
+                IsStale = stale,
+                SampledAtUtc = sampledAt,
                 FinalDay = false,
                 PeriodEndsAt = period.EndsAt,
                 ReferencePointsPerMinute = reference,
@@ -1058,7 +1221,20 @@ namespace QuotaTrayApp
                             state.LastWeeklyReadAt = sampledAt;
                             state.LastWeeklyResetsAt = previousReset;
                             state.LastWeeklyUsed = previousUsed;
+                            state.LastPaceReadAt = sampledAt;
+                            state.LastPaceResetsAt = previousReset;
+                            state.LastPaceUsed = previousUsed;
                         }
+                    }
+                    if (parts.Length >= 13 &&
+                        double.TryParse(parts[10], NumberStyles.Float, CultureInfo.InvariantCulture, out sampledAt) &&
+                        double.TryParse(parts[11], NumberStyles.Float, CultureInfo.InvariantCulture, out previousReset) &&
+                        double.TryParse(parts[12], NumberStyles.Float, CultureInfo.InvariantCulture, out previousUsed) &&
+                        ValidResetTime(sampledAt) && ValidResetTime(previousReset) && ValidUsed(previousUsed))
+                    {
+                        state.LastPaceReadAt = sampledAt;
+                        state.LastPaceResetsAt = previousReset;
+                        state.LastPaceUsed = previousUsed;
                     }
                     tracker.states[SafeSlot(parts[0])] = state;
                 }
@@ -1089,7 +1265,10 @@ namespace QuotaTrayApp
                       .Append(SanitizeField(s.Identity)).Append('|')
                       .Append(s.LastWeeklyReadAt.ToString("R", CultureInfo.InvariantCulture)).Append('|')
                       .Append(s.LastWeeklyResetsAt.ToString("R", CultureInfo.InvariantCulture)).Append('|')
-                      .Append(s.LastWeeklyUsed.ToString("R", CultureInfo.InvariantCulture)).AppendLine();
+                      .Append(s.LastWeeklyUsed.ToString("R", CultureInfo.InvariantCulture)).Append('|')
+                      .Append(s.LastPaceReadAt.ToString("R", CultureInfo.InvariantCulture)).Append('|')
+                      .Append(s.LastPaceResetsAt.ToString("R", CultureInfo.InvariantCulture)).Append('|')
+                      .Append(s.LastPaceUsed.ToString("R", CultureInfo.InvariantCulture)).AppendLine();
                 }
                 string target = Path.Combine(root, "daily-pace-state.txt");
                 temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -1116,6 +1295,7 @@ namespace QuotaTrayApp
 
     internal sealed class ResetCreditDecision
     {
+        internal PendingQuotaNotice PendingNewNotice, PendingExpiringNotice;
         internal bool Initialized;
         internal bool StateChanged;
         internal bool NewCreditTriggered;
@@ -1133,10 +1313,24 @@ namespace QuotaTrayApp
     internal sealed class ResetCreditSlotState
     {
         internal bool Initialized;
+        internal double LastObservedAt;
         internal int LastKnownCount;
         internal int UnidentifiedCount;
+        internal int UnannouncedCount;
         internal readonly HashSet<string> KnownIds = new HashSet<string>(StringComparer.Ordinal);
         internal readonly HashSet<string> ExpiringNotifiedIds = new HashSet<string>(StringComparer.Ordinal);
+        internal readonly HashSet<string> UnannouncedIds = new HashSet<string>(StringComparer.Ordinal);
+        internal readonly HashSet<string> LegacyKnownIds = new HashSet<string>(StringComparer.Ordinal);
+        internal readonly HashSet<string> LegacyNotifiedIds = new HashSet<string>(StringComparer.Ordinal);
+        internal ResetCreditOffer NewOffer, ExpiringOffer;
+    }
+
+    internal sealed class ResetCreditOffer
+    {
+        internal HashSet<string> Ids;
+        internal int CountOnly;
+        internal double ExpiresAt;
+        internal PendingQuotaNotice Notice;
     }
 
     // 仅只读跟踪重置券张数与过期时间，绝不自动核销；首轮静默建基线，新券或 24 小时内临期才提醒。
@@ -1184,162 +1378,263 @@ namespace QuotaTrayApp
             SaveIfConfigured();
         }
 
-        internal ResetCreditDecision Evaluate(string slot, bool enabled, ResetCreditsInfo info, DateTimeOffset nowUtc, bool allowCountOnly = false)
+        internal ResetCreditDecision Evaluate(string slot, bool enabled, ResetCreditsInfo info, DateTimeOffset nowUtc,
+            bool allowCountOnly = false, bool deferConfirmation = false)
         {
             string key = SafeSlot(slot);
             var decision = new ResetCreditDecision();
-            if (info == null || info.availableCount < 0)
+            ResetCreditSlotState state;
+            states.TryGetValue(key, out state);
+            double nowUnix = nowUtc.ToUnixTimeSeconds();
+            if (info == null || info.availableCount < 0 || (state != null && nowUnix < state.LastObservedAt))
             {
+                if (state != null)
+                {
+                    CancelOffer(ref state.NewOffer);
+                    CancelOffer(ref state.ExpiringOffer);
+                }
                 decision.Reason = "unavailable";
                 return decision;
             }
 
-            double nowUnix = nowUtc.ToUnixTimeSeconds();
-            double soonest = SoonestExpiry(info, nowUtc);
             decision.AvailableCount = info.availableCount;
-            decision.SoonestExpiresAt = soonest;
-
-            ResetCreditSlotState state;
-            if (!states.TryGetValue(key, out state))
+            decision.SoonestExpiresAt = SoonestExpiry(info, nowUtc);
+            if (state == null)
             {
                 state = new ResetCreditSlotState();
                 states[key] = state;
             }
+            state.LastObservedAt = nowUnix;
 
             var activeItems = new List<ResetCreditItem>();
             var activeIdSet = new HashSet<string>(StringComparer.Ordinal);
+            var retiredIds = new HashSet<string>(StringComparer.Ordinal);
             if (info.hasDetails && info.credits != null)
             {
                 foreach (ResetCreditItem item in info.credits)
                 {
-                    if (!IsActiveItem(item, nowUnix)) continue;
-                    if (activeIdSet.Add(item.id)) activeItems.Add(item);
+                    if (IsActiveItem(item, nowUnix))
+                    {
+                        if (activeIdSet.Add(item.id)) activeItems.Add(item);
+                    }
+                    else if (IsRetiredItem(item, nowUnix)) retiredIds.Add(item.id);
                 }
             }
+            // The reported count is authoritative when zero. Duplicates cannot make a list complete.
+            if (info.availableCount == 0)
+            {
+                activeItems.Clear();
+                activeIdSet.Clear();
+            }
+            bool complete = info.availableCount == 0 || (info.hasDetails && activeIdSet.Count == info.availableCount);
+            retiredIds.ExceptWith(activeIdSet);
 
+            bool baseline = !state.Initialized;
+            int alreadyAccounted = 0;
             if (!state.Initialized)
             {
                 state.Initialized = true;
-                state.LastKnownCount = info.availableCount;
-                foreach (string id in activeIdSet) state.KnownIds.Add(id);
                 state.UnidentifiedCount = Math.Max(0, info.availableCount - activeIdSet.Count);
-                decision.Initialized = true;
                 decision.StateChanged = true;
-                CheckExpiring(state, activeItems, activeIdSet, enabled, nowUnix, decision);
-                if (decision.Reason.Length == 0) decision.Reason = "baseline";
-                SaveIfConfigured();
-                return decision;
             }
-
-            decision.Initialized = true;
-            if (info.hasDetails)
+            else if (info.hasDetails)
             {
-                int newCount = 0;
-                double newExpiry = 0.0;
+                int unidentified = state.UnidentifiedCount;
+                int announcedCount = unidentified - state.UnannouncedCount;
                 foreach (ResetCreditItem item in activeItems)
                 {
-                    if (state.KnownIds.Contains(item.id)) continue;
-                    newCount++;
-                    if (item.expiresAt > 0.0 && (newExpiry == 0.0 || item.expiresAt < newExpiry))
-                        newExpiry = item.expiresAt;
+                    if (state.KnownIds.Contains(item.id) || MatchesLegacyId(state.LegacyKnownIds, item.id)) continue;
+                    if (unidentified > 0) unidentified--;
+                    if (announcedCount > 0)
+                    {
+                        announcedCount--;
+                        alreadyAccounted++;
+                        continue;
+                    }
+                    if (state.UnannouncedCount > 0) state.UnannouncedCount--;
+                    if (enabled && state.UnannouncedIds.Add(item.id)) decision.StateChanged = true;
                 }
-                int alreadyAccounted = Math.Min(newCount, state.UnidentifiedCount);
-                int unidentified = Math.Min(state.UnidentifiedCount - alreadyAccounted,
-                    Math.Max(0, info.availableCount - activeIdSet.Count));
-                if (!state.KnownIds.SetEquals(activeIdSet) || state.LastKnownCount != info.availableCount ||
-                    state.UnidentifiedCount != unidentified)
-                {
-                    state.KnownIds.Clear();
-                    foreach (string id in activeIdSet) state.KnownIds.Add(id);
-                    state.LastKnownCount = info.availableCount;
-                    state.UnidentifiedCount = unidentified;
-                    decision.StateChanged = true;
-                }
-                if (newCount > alreadyAccounted && enabled)
-                {
-                    decision.NewCreditTriggered = true;
-                    decision.NewCreditCount = newCount - alreadyAccounted;
-                    // Count-only reports cannot identify which of several newly visible IDs already had a notice.
-                    decision.NewCreditExpiresAt = alreadyAccounted == 0 ? newExpiry : 0.0;
-                    decision.Reason = "new_credit";
-                }
-                CheckExpiring(state, activeItems, activeIdSet, enabled, nowUnix, decision);
+                SetUnidentified(state, unidentified, decision);
+            }
+            else if (allowCountOnly && info.availableCount > state.LastKnownCount)
+            {
+                int diff = info.availableCount - state.LastKnownCount;
+                if (enabled) state.UnannouncedCount += diff;
+                SetUnidentified(state, state.UnidentifiedCount + diff, decision);
+            }
+            SetUnidentified(state, Math.Min(state.UnidentifiedCount, Math.Max(0, info.availableCount - activeIdSet.Count)), decision);
+            if (baseline || complete || info.hasDetails || allowCountOnly || info.availableCount < state.LastKnownCount)
+            {
+                if (state.LastKnownCount != info.availableCount) decision.StateChanged = true;
+                state.LastKnownCount = info.availableCount;
+            }
+            decision.Initialized = true;
+            UpdateKnownIds(state, activeIdSet, retiredIds, complete, decision);
+
+            if (enabled)
+            {
+                CheckNew(key, state, activeItems, nowUtc, allowCountOnly && !info.hasDetails, alreadyAccounted > 0,
+                    deferConfirmation, decision);
+                CheckExpiring(key, state, activeItems, nowUtc, deferConfirmation, decision);
             }
             else
             {
-                if (info.availableCount == 0 && (state.LastKnownCount != 0 || state.KnownIds.Count > 0 || state.ExpiringNotifiedIds.Count > 0))
-                {
-                    state.LastKnownCount = 0;
-                    state.UnidentifiedCount = 0;
-                    state.KnownIds.Clear();
-                    state.ExpiringNotifiedIds.Clear();
-                    decision.StateChanged = true;
-                }
-                else if (allowCountOnly && info.availableCount > state.LastKnownCount)
-                {
-                    int diff = info.availableCount - state.LastKnownCount;
-                    state.LastKnownCount = info.availableCount;
-                    state.UnidentifiedCount += diff;
-                    decision.StateChanged = true;
-                    if (enabled)
-                    {
-                        decision.NewCreditTriggered = true;
-                        decision.NewCreditCount = diff;
-                        decision.Reason = "new_credit_count";
-                    }
-                }
-                else if (info.availableCount < state.LastKnownCount)
-                {
-                    state.LastKnownCount = info.availableCount;
-                    state.UnidentifiedCount = Math.Min(state.UnidentifiedCount, info.availableCount);
-                    decision.StateChanged = true;
-                }
+                CancelOffer(ref state.NewOffer);
+                CancelOffer(ref state.ExpiringOffer);
+                if (state.UnannouncedIds.Count > 0 || state.UnannouncedCount > 0) decision.StateChanged = true;
+                state.UnannouncedIds.Clear();
+                state.UnannouncedCount = 0;
             }
-
-            if (decision.Reason.Length == 0) decision.Reason = enabled ? "unchanged" : "disabled";
+            if (decision.Reason.Length == 0) decision.Reason = baseline ? "baseline" : enabled ? "unchanged" : "disabled";
             if (decision.StateChanged) SaveIfConfigured();
             return decision;
         }
 
-        private static void CheckExpiring(ResetCreditSlotState state, List<ResetCreditItem> activeItems, HashSet<string> activeIdSet,
-            bool enabled, double nowUnix, ResetCreditDecision decision)
+        private static bool IsRetiredItem(ResetCreditItem item, double nowUnix)
         {
-            var stale = new List<string>();
-            foreach (string oldId in state.ExpiringNotifiedIds)
-                if (!activeIdSet.Contains(oldId)) stale.Add(oldId);
-            if (stale.Count > 0)
+            if (item == null || string.IsNullOrEmpty(item.id)) return false;
+            if (item.expiresAt > 0 && item.expiresAt <= nowUnix) return true;
+            switch (item.status)
             {
-                foreach (string id in stale) state.ExpiringNotifiedIds.Remove(id);
+                case "used": case "redeemed": case "expired": case "revoked": case "consumed": return true;
+                default: return false;
+            }
+        }
+
+        private static void SetUnidentified(ResetCreditSlotState state, int count, ResetCreditDecision decision)
+        {
+            int pending = Math.Min(state.UnannouncedCount, count);
+            if (state.UnidentifiedCount != count || state.UnannouncedCount != pending) decision.StateChanged = true;
+            state.UnidentifiedCount = count;
+            state.UnannouncedCount = pending;
+        }
+
+        private static void UpdateKnownIds(ResetCreditSlotState state, HashSet<string> active, HashSet<string> retired,
+            bool complete, ResetCreditDecision decision)
+        {
+            if (state.LegacyKnownIds.Count > 0 || state.LegacyNotifiedIds.Count > 0)
+            {
+                // Transfer old lossy spellings only when a matching real ID has been observed.
+                foreach (string id in active)
+                    if (MatchesLegacyId(state.LegacyNotifiedIds, id) && state.ExpiringNotifiedIds.Add(id)) decision.StateChanged = true;
+                if (complete)
+                {
+                    state.LegacyKnownIds.Clear();
+                    state.LegacyNotifiedIds.Clear();
+                    decision.StateChanged = true;
+                }
+            }
+            int removed = state.KnownIds.RemoveWhere(id => retired.Contains(id) || (complete && !active.Contains(id)));
+            removed += state.ExpiringNotifiedIds.RemoveWhere(id => retired.Contains(id) || (complete && !active.Contains(id)));
+            removed += state.UnannouncedIds.RemoveWhere(id => retired.Contains(id) || (complete && !active.Contains(id)));
+            if (removed > 0) decision.StateChanged = true;
+            foreach (string id in active)
+                if (state.KnownIds.Add(id)) decision.StateChanged = true;
+        }
+
+        private void CheckNew(string slot, ResetCreditSlotState state, List<ResetCreditItem> activeItems, DateTimeOffset nowUtc,
+            bool allowCountOnly, bool uncertainExpiry, bool deferConfirmation, ResetCreditDecision decision)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            double soonest = 0;
+            foreach (ResetCreditItem item in activeItems)
+            {
+                if (!state.UnannouncedIds.Contains(item.id)) continue;
+                ids.Add(item.id);
+                soonest = EarlierExpiry(soonest, item.expiresAt);
+            }
+            int countOnly = allowCountOnly ? state.UnannouncedCount : 0;
+            if (deferConfirmation)
+            {
+                decision.PendingNewNotice = Reserve(slot, state, ref state.NewOffer, ids, countOnly, soonest, nowUtc,
+                    delegate
+                    {
+                        state.UnannouncedIds.ExceptWith(ids);
+                        state.UnannouncedCount -= countOnly;
+                        SaveIfConfigured();
+                    });
+                if (decision.PendingNewNotice == null) return;
+            }
+            else
+            {
+                CancelOffer(ref state.NewOffer);
+                if (ids.Count + countOnly == 0) return;
+                state.UnannouncedIds.ExceptWith(ids);
+                state.UnannouncedCount -= countOnly;
                 decision.StateChanged = true;
             }
-            if (!enabled) return;
+            decision.NewCreditTriggered = true;
+            decision.NewCreditCount = ids.Count + countOnly;
+            decision.NewCreditExpiresAt = uncertainExpiry ? 0 : soonest;
+            decision.Reason = countOnly > 0 ? "new_credit_count" : "new_credit";
+        }
 
-            double expSoonest = 0.0;
+        private void CheckExpiring(string slot, ResetCreditSlotState state, List<ResetCreditItem> activeItems,
+            DateTimeOffset nowUtc, bool deferConfirmation, ResetCreditDecision decision)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            double nowUnix = nowUtc.ToUnixTimeSeconds(), expSoonest = 0;
             foreach (ResetCreditItem item in activeItems)
             {
                 double left = item.expiresAt - nowUnix;
-                if (item.expiresAt <= 0.0 || left <= 0.0 || left > ExpiringSoonSeconds) continue;
-                if (!state.ExpiringNotifiedIds.Contains(item.id))
-                {
-                    decision.ExpiringIds.Add(item.id);
-                    if (expSoonest <= 0.0 || item.expiresAt < expSoonest) expSoonest = item.expiresAt;
-                }
+                if (!(left > 0 && left <= ExpiringSoonSeconds) || state.ExpiringNotifiedIds.Contains(item.id)) continue;
+                ids.Add(item.id);
+                expSoonest = EarlierExpiry(expSoonest, item.expiresAt);
             }
-            if (decision.ExpiringIds.Count > 0)
+            if (deferConfirmation)
             {
-                decision.ExpiringTriggered = true;
-                decision.ExpiringCount = decision.ExpiringIds.Count;
-                decision.ExpiringSoonestAt = expSoonest;
-                if (decision.Reason.Length == 0) decision.Reason = "expiring_soon";
+                decision.PendingExpiringNotice = Reserve(slot, state, ref state.ExpiringOffer, ids, 0, expSoonest, nowUtc,
+                    delegate { state.ExpiringNotifiedIds.UnionWith(ids); SaveIfConfigured(); });
+                if (decision.PendingExpiringNotice == null) return;
             }
+            else CancelOffer(ref state.ExpiringOffer);
+            if (ids.Count == 0) return;
+            decision.ExpiringIds.AddRange(ids);
+            decision.ExpiringTriggered = true;
+            decision.ExpiringCount = ids.Count;
+            decision.ExpiringSoonestAt = expSoonest;
+            if (decision.Reason.Length == 0) decision.Reason = "expiring_soon";
+        }
+
+        private PendingQuotaNotice Reserve(string slot, ResetCreditSlotState state, ref ResetCreditOffer offer,
+            HashSet<string> ids, int countOnly, double expiresAt, DateTimeOffset nowUtc, Action confirm)
+        {
+            if (offer != null && offer.ExpiresAt == expiresAt && offer.CountOnly == countOnly &&
+                offer.Ids.SetEquals(ids) && offer.Notice.CanShow(nowUtc)) return null;
+            CancelOffer(ref offer);
+            if (ids.Count + countOnly == 0) return null;
+            var notice = new PendingQuotaNotice(at =>
+            {
+                ResetCreditSlotState current;
+                double now = at.ToUnixTimeSeconds();
+                return now >= state.LastObservedAt && (expiresAt <= 0 || now < expiresAt) &&
+                    states.TryGetValue(slot, out current) && current == state;
+            }, confirm);
+            offer = new ResetCreditOffer { Ids = ids, CountOnly = countOnly, ExpiresAt = expiresAt, Notice = notice };
+            return notice;
+        }
+
+        private static void CancelOffer(ref ResetCreditOffer offer)
+        {
+            if (offer == null) return;
+            offer.Notice.Cancel();
+            offer = null;
+        }
+
+        private static double EarlierExpiry(double current, double candidate)
+        {
+            return candidate > 0 && (current <= 0 || candidate < current) ? candidate : current;
         }
 
         internal void ConfirmExpiring(string slot, ResetCreditDecision decision)
         {
             ResetCreditSlotState state;
-            if (!decision.ExpiringTriggered || !states.TryGetValue(SafeSlot(slot), out state)) return;
-            state.ExpiringNotifiedIds.UnionWith(decision.ExpiringIds);
-            SaveIfConfigured();
+            if (decision == null || !decision.ExpiringTriggered || decision.PendingExpiringNotice != null ||
+                !states.TryGetValue(SafeSlot(slot), out state)) return;
+            bool changed = false;
+            foreach (string id in decision.ExpiringIds)
+                if (state.KnownIds.Contains(id) && state.ExpiringNotifiedIds.Add(id)) changed = true;
+            if (changed) SaveIfConfigured();
         }
 
         internal static ResetCreditTracker Load(string root)
@@ -1363,12 +1658,27 @@ namespace QuotaTrayApp
                         Initialized = parts[1] == "1",
                         LastKnownCount = Math.Max(0, count)
                     };
-                    AddIds(state.KnownIds, parts[3]);
-                    AddIds(state.ExpiringNotifiedIds, parts[4]);
+                    bool version2 = parts.Length >= 12 && parts[6] == "v2";
+                    AddIds(version2 ? state.KnownIds : state.LegacyKnownIds, parts[3], version2);
+                    AddIds(version2 ? state.ExpiringNotifiedIds : state.LegacyNotifiedIds, parts[4], version2);
                     int unidentified;
                     if (parts.Length > 5 && int.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out unidentified))
-                        state.UnidentifiedCount = Math.Max(0, Math.Min(count, unidentified));
-                    else state.UnidentifiedCount = Math.Max(0, count - state.KnownIds.Count);
+                        state.UnidentifiedCount = Math.Max(0, Math.Min(state.LastKnownCount, unidentified));
+                    else state.UnidentifiedCount = Math.Max(0, state.LastKnownCount - state.KnownIds.Count - state.LegacyKnownIds.Count);
+                    if (version2)
+                    {
+                        AddIds(state.UnannouncedIds, parts[7], true);
+                        state.UnannouncedIds.IntersectWith(state.KnownIds);
+                        int unannounced;
+                        if (int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out unannounced))
+                            state.UnannouncedCount = Math.Max(0, Math.Min(state.UnidentifiedCount, unannounced));
+                        double observedAt;
+                        if (double.TryParse(parts[9], NumberStyles.Float, CultureInfo.InvariantCulture, out observedAt) &&
+                            observedAt > 0 && observedAt <= 253402300799)
+                            state.LastObservedAt = observedAt;
+                        AddIds(state.LegacyKnownIds, parts[10], true);
+                        AddIds(state.LegacyNotifiedIds, parts[11], true);
+                    }
                     tracker.states[SafeSlot(parts[0])] = state;
                 }
             }
@@ -1394,7 +1704,12 @@ namespace QuotaTrayApp
                       .Append(s.LastKnownCount.ToString(CultureInfo.InvariantCulture)).Append('|')
                       .Append(JoinIds(s.KnownIds)).Append('|')
                       .Append(JoinIds(s.ExpiringNotifiedIds)).Append('|')
-                      .Append(s.UnidentifiedCount.ToString(CultureInfo.InvariantCulture)).AppendLine();
+                      .Append(s.UnidentifiedCount.ToString(CultureInfo.InvariantCulture)).Append("|v2|")
+                      .Append(JoinIds(s.UnannouncedIds)).Append('|')
+                      .Append(s.UnannouncedCount.ToString(CultureInfo.InvariantCulture)).Append('|')
+                      .Append(s.LastObservedAt.ToString("R", CultureInfo.InvariantCulture)).Append('|')
+                      .Append(JoinIds(s.LegacyKnownIds)).Append('|')
+                      .Append(JoinIds(s.LegacyNotifiedIds)).AppendLine();
                 }
                 string target = Path.Combine(root, "reset-credits-state.txt");
                 temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -1416,19 +1731,45 @@ namespace QuotaTrayApp
         }
 
         private static string SafeSlot(string slot) { return string.IsNullOrEmpty(slot) ? "single" : slot; }
-        private static string SanitizeId(string id) { return string.IsNullOrEmpty(id) ? "" : id.Replace("|", "_").Replace(",", "_").Replace("\r", "").Replace("\n", ""); }
+        private static bool MatchesLegacyId(HashSet<string> ids, string id)
+        {
+            return ids.Count > 0 && (ids.Contains(id) || ids.Contains(id.Replace("|", "_").Replace(",", "_")
+                .Replace("\r", "").Replace("\n", "").Trim()));
+        }
+
         private static string JoinIds(HashSet<string> ids)
         {
-            if (ids == null || ids.Count == 0) return "";
             var list = new List<string>();
-            foreach (string id in ids) { string s = SanitizeId(id); if (s.Length > 0) list.Add(s); }
+            foreach (string id in ids)
+            {
+                // Preserve UTF-16 code units, including an ID truncated in the middle of a surrogate pair.
+                var chars = id.ToCharArray();
+                var bytes = new byte[chars.Length * sizeof(char)];
+                Buffer.BlockCopy(chars, 0, bytes, 0, bytes.Length);
+                list.Add(Convert.ToBase64String(bytes));
+            }
             list.Sort(StringComparer.Ordinal);
             return string.Join(",", list.ToArray());
         }
-        private static void AddIds(HashSet<string> dest, string csv)
+        private static void AddIds(HashSet<string> dest, string csv, bool encoded)
         {
             if (string.IsNullOrEmpty(csv)) return;
-            foreach (string raw in csv.Split(',')) { string id = raw.Trim(); if (id.Length > 0) dest.Add(id); }
+            foreach (string raw in csv.Split(','))
+            {
+                string id = raw.Trim();
+                if (id.Length == 0) continue;
+                if (encoded)
+                {
+                    byte[] bytes;
+                    try { bytes = Convert.FromBase64String(id); }
+                    catch (FormatException) { continue; }
+                    if (bytes.Length == 0 || bytes.Length % sizeof(char) != 0) continue;
+                    var chars = new char[bytes.Length / sizeof(char)];
+                    Buffer.BlockCopy(bytes, 0, chars, 0, bytes.Length);
+                    id = new string(chars);
+                }
+                dest.Add(id);
+            }
         }
     }
 }

@@ -2,10 +2,10 @@
 //  Codex 额度显示器（Windows 通知区域 / 托盘）
 //
 //  显示四样东西：5 小时额度、7 天额度，以及两者各自什么时候恢复。
-//  悬停图标看数字；右键菜单：刷新 / 额度详情 / 额度提醒 / 开机自启动 / 建快捷方式 / 退出。
+//  悬停图标看数字；右键菜单：刷新 / 设置 / 退出。
 //  注意：网关模式不随正式版发布（见项目书 2.0），切模式用桌面上的独立脚本。
 //
-//  数据来源：quota.js -> codex app-server -> account/rateLimits/read
+//  数据来源：已确认绑定的 accounts.js -> codex app-server -> account/rateLimits/read
 //  编译：csc /target:winexe（见 rebuild.ps1）
 // ============================================================
 using System;
@@ -15,6 +15,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -33,7 +34,59 @@ namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.74.0";
+        internal const string ProductVersion = "1.9.75.0";
+
+        // A launch shortcut has its own cached ICO. If Explorer groups our windows
+        // under that shortcut it can keep the launch image despite later WM_SETICONs.
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+        internal const string LiveTaskbarId = "Hatakuwatsuki.CodexQuotaTray.LiveGauge";
+
+        internal static bool UseLiveTaskbarIcon(string appId = LiveTaskbarId)
+        {
+            try { return SetCurrentProcessExplicitAppUserModelID(appId) >= 0; }
+            catch (EntryPointNotFoundException) { return false; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo
+        {
+            internal uint Size;
+            internal IntPtr Reserved, Desktop, Title;
+            internal uint X, Y, Width, Height, Columns, Rows, Fill, Flags;
+            internal ushort ShowWindow, ReservedSize;
+            internal IntPtr ReservedData, Input, Output, Error;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "GetStartupInfoW", ExactSpelling = true)]
+        private static extern void GetStartupInfo(out StartupInfo info);
+
+        // Explorer can retain a shortcut's launch frame even after WM_SETICON and an explicit
+        // AppID. On cold shortcut launch only, start the real window without that link metadata.
+        // --settings skips this branch; the normal mutex still owns all account and tray work.
+        internal static bool StartUnlinkedSettings(string mutexName)
+        {
+            const uint StartTitleIsLinkName = 0x800;
+            StartupInfo info;
+            GetStartupInfo(out info);
+            if ((info.Flags & StartTitleIsLinkName) == 0) return false;
+            try
+            {
+                Mutex running;
+                if (Mutex.TryOpenExisting(mutexName, out running))
+                {
+                    running.Dispose();
+                    return false;
+                }
+                using (Process child = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--settings")
+                    { UseShellExecute = false }))
+                    return child != null;
+            }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
 
         internal static string SettingsRequestName(string[] args)
         {
@@ -88,6 +141,26 @@ namespace QuotaTrayApp
             catch { }
         }
 
+        // Use the tray menu's own actions and layout, with no effect on the running tray.
+        internal static void ShowMenuPreview(int timeoutMilliseconds)
+        {
+            using (var menu = (UiTrayMenu)TrayContext.CreateTrayMenu(delegate { }, delegate { }, delegate { }))
+            using (var timeout = new System.Windows.Forms.Timer())
+            {
+                var popup = menu.OpenPopup(delegate {
+                    Point at = Cursor.Position;
+                    return new Rectangle(at.X - 24, at.Y - 24, 48, 48);
+                });
+                if (timeoutMilliseconds > 0)
+                {
+                    timeout.Interval = timeoutMilliseconds;
+                    timeout.Tick += delegate { popup.Close(); };
+                    timeout.Start();
+                }
+                Application.Run(popup);
+            }
+        }
+
         [STAThread]
         private static void Main(string[] args)
         {
@@ -101,6 +174,27 @@ namespace QuotaTrayApp
                 return;
             }
 
+            if (args != null && args.Length > 0 && args[0] == "--preview-detail")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                UiTheme.RefreshSystem();
+                L.AutoDetect();
+                var now = DateTimeOffset.Now;
+                var row = new SettingsAccount {
+                    Slot = "a", DisplayNumber = 1, Visible = true, Plan = "Plus", LastSuccess = now.LocalDateTime,
+                    IdentityKey = "preview", EmailMask = "a***@example.org",
+                    Primary = new WindowInfo { windowMins = 300, used = 3, resetsAt = now.AddHours(2).ToUnixTimeSeconds() },
+                    Secondary = new WindowInfo { windowMins = 10080, used = 82, resetsAt = now.AddDays(3).ToUnixTimeSeconds() }
+                };
+                var actions = new SettingsActions {
+                    Read = () => new SettingsSnapshot { Accounts = new List<SettingsAccount> { row }, DesktopSlot = "auto" },
+                    Insights = new QuotaInsights(), Exit = Application.ExitThread
+                };
+                using (var preview = new QuotaSettingsForm(actions, "accounts")) Application.Run(preview);
+                return;
+            }
+
             // 命令行模式：给构建脚本用，不启动托盘
             if (args != null && args.Length >= 1 && args[0] == "--test-menu")
             {
@@ -108,14 +202,7 @@ namespace QuotaTrayApp
                 Application.SetCompatibleTextRenderingDefault(false);
                 UiTheme.RefreshSystem();
                 L.AutoDetect();
-                var popup = new UiPopup(new[] { L.T("刷新"), L.T("设置"), L.T("退出") }, 0, true,
-                    UiTheme.UiFont(10.5f), delegate { }, 2, L.F("账号 {0}  |  {1}", 1, "Plus"));
-                popup.Open(null, delegate { Point at = Cursor.Position; return new Rectangle(at.X - 24, at.Y - 24, 48, 48); }, 196, true);
-                var preview = new System.Windows.Forms.Timer();
-                preview.Interval = 6000;
-                preview.Tick += delegate { preview.Stop(); popup.Close(); Application.ExitThread(); };
-                preview.Start();
-                Application.Run(popup);
+                ShowMenuPreview(6000);
                 return;
             }
             if (args != null && args.Length >= 1 && args[0] == "--test-quota-tip")
@@ -220,14 +307,19 @@ namespace QuotaTrayApp
             }
             if (args != null && args.Length > 0 && args[0] == "--update-silent")
             {
-                if (args.Length == 6)
-                    ReleaseUpdates.RunSilent(Application.ExecutablePath, args[1], args[2], args[3], args[4], args[5]);
+                if (args.Length == 7)
+                    ReleaseUpdates.RunSilent(Application.ExecutablePath, args[1], args[2], args[3], args[4], args[5], args[6]);
                 return;
             }
-            if ((args == null || args.Length == 0) && PortableUpgrade.TryRun(Application.ExecutablePath)) return;
+            const string instanceName = "CodexQuotaTrayAppMutex";
+            if (args == null || args.Length == 0)
+            {
+                if (PortableUpgrade.TryRun(Application.ExecutablePath)) return;
+                if (StartUnlinkedSettings(instanceName)) return;
+            }
 
             bool createdNew;
-            using (var mutex = new Mutex(true, "CodexQuotaTrayAppMutex", out createdNew))
+            using (var mutex = new Mutex(true, instanceName, out createdNew))
             {
                 if (!createdNew)
                 {
@@ -243,282 +335,34 @@ namespace QuotaTrayApp
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Environment.SetEnvironmentVariable("QUOTA_PATH_CHECKER", Application.ExecutablePath);
-                using (var context = new TrayContext()) Application.Run(context);
+                using (var context = new TrayContext())
+                using (var ready = PortableUpgrade.SignalStartupReady())
+                    Application.Run(context);
             }
         }
     }
 
-    internal static class PortableUpgrade
+    internal static class QuotaWindowText
     {
-        private static readonly string[] StableNames = { "额度显示器.exe", "CodexQuotaTray.exe" };
-
-        internal static bool TryRun(string source)
+        internal static string Text(string zh, string ja, string en)
         {
-            Version incoming = Assembly.GetExecutingAssembly().GetName().Version;
-            if (!IsReleaseName(Path.GetFileName(source), incoming)) return false;
-
-            using (var guard = new Mutex(false, "CodexQuotaTrayPortableUpgrade"))
-            {
-                try { if (!guard.WaitOne(0)) return true; }
-                catch (AbandonedMutexException) { }
-
-                try
-                {
-                    using (Process active = FindRunning(null))
-                    {
-                        string activePath = active == null ? null : active.MainModule.FileName;
-                        string target = ResolveTarget(source, activePath, ReadDesktopTargets());
-                        if (target == null) return false;
-                        if (activePath != null && !SamePath(activePath, target))
-                            throw new IOException("Another copy of Codex Quota Tray is running from " + activePath);
-
-                        Version previous = ReadVersion(target);
-                        if (previous == null) throw new IOException("The target executable changed during update.");
-                        if (incoming <= previous)
-                        {
-                            StartTarget(target, "--settings");
-                            return true;
-                        }
-
-                        using (Process running = FindRunning(target))
-                            Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }));
-                        return true;
-                    }
-                }
-                catch (Exception error)
-                {
-                    string language = L.Guess("auto");
-                    string explanation = language == "zh" ? "更新未完成。请确认打开的是要升级的额度显示器。"
-                        : language == "ja" ? "更新できませんでした。更新対象のアプリを確認してください。"
-                        : "The update could not finish. Check which copy of Codex Quota Tray you want to update.";
-                    MessageBox.Show(explanation + "\n\n" + error.Message, "Codex Quota Tray",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return true;
-                }
-                finally { guard.ReleaseMutex(); }
-            }
+            return L.Lang == "ja" ? ja : L.Lang == "en" ? en : zh;
         }
 
-        internal static bool IsReleaseName(string name, Version version)
+        internal static TimeSpan Until(double unixSeconds, DateTimeOffset now)
         {
-            string prefix = "CodexQuotaTray-" + version;
-            return Regex.IsMatch(name, "^" + Regex.Escape(prefix) + @"(?: ?\([1-9]\d*\))?\.exe$",
-                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            return DateTimeOffset.FromUnixTimeSeconds((long)unixSeconds) - now;
         }
 
-        internal static string ResolveTarget(string source, string active, IEnumerable<string> desktopTargets)
+        internal static string Title(WindowInfo window)
         {
-            string directory = Path.GetDirectoryName(source);
-            if (!IsCandidate(active, source)) active = null;
-            if (active != null && SamePath(Path.GetDirectoryName(active), directory)) return active;
-
-            var linked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var linkedHere = new List<string>();
-            foreach (string path in desktopTargets)
-            {
-                if (!IsCandidate(path, source) || !linked.Add(path)) continue;
-                if (SamePath(Path.GetDirectoryName(path), directory)) linkedHere.Add(path);
-            }
-            if (linkedHere.Count > 0) return OnlyCandidate(linkedHere);
-
-            var local = new List<string>();
-            foreach (string name in StableNames)
-            {
-                string path = Path.Combine(directory, name);
-                if (IsCandidate(path, source)) local.Add(path);
-            }
-            if (local.Count > 0) return OnlyCandidate(local);
-
-            if (active != null) linked.Add(active);
-            if (linked.Count > 0) return OnlyCandidate(linked);
-            if (!File.Exists(Path.Combine(directory, "settings.txt")) &&
-                !File.Exists(Path.Combine(directory, "multi-account-status.json"))) return null;
-
-            foreach (string path in Directory.EnumerateFiles(directory, "CodexQuotaTray-*.exe"))
-            {
-                if (Regex.IsMatch(Path.GetFileName(path), @"^CodexQuotaTray-\d+(?:\.\d+){3}(?: ?\([1-9]\d*\))?\.exe$",
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) && IsCandidate(path, source))
-                    local.Add(path);
-            }
-            return OnlyCandidate(local);
-        }
-
-        private static string OnlyCandidate(IEnumerable<string> paths)
-        {
-            string selected = null;
-            foreach (string path in paths)
-            {
-                if (selected != null)
-                    throw new IOException("More than one copy was found. Open the copy you want to update, then run the download from its folder.");
-                selected = path;
-            }
-            return selected;
-        }
-
-        private static IEnumerable<string> ReadDesktopTargets()
-        {
-            foreach (var shortcut in TrayContext.ReadDesktopShortcuts(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)))
-                yield return shortcut.Value;
-        }
-
-        private static bool SamePath(string left, string right) { return String.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
-
-        private static bool IsCandidate(string path, string source)
-        {
-            return !SamePath(path, source) && ReadVersion(path) != null;
-        }
-
-        internal static Version ReadVersion(string path)
-        {
-            if (!File.Exists(path)) return null;
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
-            FileVersionInfo info = FileVersionInfo.GetVersionInfo(path);
-            Version version;
-            return info.ProductName == "Codex Quota Tray" && Version.TryParse(info.FileVersion, out version)
-                && version.Major >= 1 ? version : null;
-        }
-
-        private static Process FindRunning(string target)
-        {
-            int session, id;
-            using (Process current = Process.GetCurrentProcess()) { session = current.SessionId; id = current.Id; }
-            Process match = null;
-            Process[] processes = target == null ? Process.GetProcesses() : Process.GetProcessesByName(Path.GetFileNameWithoutExtension(target));
-            foreach (Process process in processes)
-            {
-                try
-                {
-                    if (match != null || process.Id == id || process.SessionId != session) continue;
-                    if (target == null)
-                    {
-                        string name = process.ProcessName;
-                        if (!SamePath(name, "额度显示器") && !SamePath(name, "CodexQuotaTray") &&
-                            !Regex.IsMatch(name, @"^CodexQuotaTray-[0-9]", RegexOptions.IgnoreCase)) continue;
-                    }
-                    string path = process.MainModule.FileName;
-                    if (target == null ? ReadVersion(path) != null : SamePath(path, target)) match = process;
-                }
-                catch (System.ComponentModel.Win32Exception) { }
-                catch (InvalidOperationException) { }
-                catch (IOException) { }
-                finally { if (process != match) process.Dispose(); }
-            }
-            return match;
-        }
-
-        private static void StopTarget(Process process, Version previous, string exitSignal)
-        {
-            if (process == null || process.HasExited) return;
-            EventWaitHandle exit;
-            if (previous >= new Version(1, 8, 1, 0))
-            {
-                if (!EventWaitHandle.TryOpenExisting(exitSignal, out exit))
-                {
-                    if (process.HasExited) return;
-                    throw new IOException("The running version is not ready to accept an exit request.");
-                }
-                using (exit) exit.Set();
-                if (!process.WaitForExit(30000))
-                    throw new IOException("The running version did not respond to the exit request.");
-                return;
-            }
-
-            process.CloseMainWindow();
-            if (process.WaitForExit(2200)) return;
-            process.Kill();
-            if (!process.WaitForExit(6000)) throw new IOException("The old process did not exit.");
-        }
-
-        private static void StartTarget(string target, string argument)
-        {
-            using (Process process = Process.Start(new ProcessStartInfo(target, argument) {
-                WorkingDirectory = Path.GetDirectoryName(target), UseShellExecute = false }))
-            {
-                if (process == null || (argument == "--startup" && process.WaitForExit(1200)))
-                    throw new IOException("Could not restart the updated executable.");
-            }
-        }
-
-        internal static void ApplyVerified(string source, string target, Version previous, ReleaseAsset expected,
-            Action beforeRestart, Action onRollback = null)
-        {
-            if (expected == null) throw new ArgumentNullException("expected");
-            using (var guard = new Mutex(false, "CodexQuotaTrayPortableUpgrade"))
-            {
-                try
-                {
-                    if (!guard.WaitOne(0)) throw new IOException("Another update is in progress.");
-                }
-                catch (AbandonedMutexException) { }
-                try
-                {
-                    using (Process running = FindRunning(target))
-                        Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }),
-                            beforeRestart, expected, onRollback);
-                }
-                finally { guard.ReleaseMutex(); }
-            }
-        }
-
-        internal static void Replace(Process process, string source, string target, Version previous, string exitSignal,
-            Action beforeRestart = null, ReleaseAsset expected = null, Action onRollback = null)
-        {
-            string pending = target + "." + Guid.NewGuid().ToString("N") + ".update";
-            string backup = pending + ".backup";
-            bool requestedExit = false;
-            try
-            {
-                File.Copy(source, pending);
-                using (var candidate = new FileStream(pending, FileMode.Open, FileAccess.Read, FileShare.Read))
-                {
-                    if (expected != null)
-                    {
-                        ReleaseUpdates.VerifyAsset(candidate, expected);
-                        if (ReadVersion(pending) != expected.Version)
-                            throw new InvalidDataException("The staged EXE version does not match the release.");
-                    }
-                    requestedExit = true;
-                    StopTarget(process, previous, exitSignal);
-                    if (ReadVersion(target) != previous)
-                        throw new IOException("The target executable changed during update.");
-                }
-                File.Replace(pending, target, backup);
-                using (var installed = expected == null ? null : new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read))
-                {
-                    if (installed != null) ReleaseUpdates.VerifyAsset(installed, expected);
-                    if (beforeRestart != null) beforeRestart();
-                    StartTarget(target, "--startup");
-                }
-            }
-            catch (Exception error)
-            {
-                try
-                {
-                    try { if (onRollback != null) onRollback(); }
-                    finally
-                    {
-                        if (File.Exists(backup))
-                        {
-                            if (File.Exists(target)) File.Replace(backup, target, null);
-                            else File.Move(backup, target);
-                        }
-                        if (requestedExit && process != null && process.HasExited && File.Exists(target))
-                            StartTarget(target, "--startup");
-                    }
-                }
-                catch (Exception restoreError)
-                {
-                    throw new IOException(error.Message + "\n" + restoreError.Message +
-                        (File.Exists(backup) ? "\nBackup: " + backup : ""), error);
-                }
-                throw;
-            }
-            finally
-            {
-                try { File.Delete(pending); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
+            double minutes = window == null ? 0 : window.windowMins;
+            if (minutes == QuotaWindow.FiveHourMinutes) return L.T("5 小时");
+            if (minutes == 1440 && L.Lang == "en") return "1 day";
+            if (minutes > 0 && minutes % 1440 == 0) return L.F("{0} 天", minutes / 1440);
+            if (minutes > 0 && minutes % 60 == 0)
+                return String.Format(Text("{0} 小时", "{0} 時間", "{0} h"), minutes / 60);
+            return String.Format(Text("{0} 分钟", "{0} 分", "{0} min"), minutes);
         }
     }
 
@@ -533,6 +377,7 @@ namespace QuotaTrayApp
     {
         public string id;
         public double grantedAt;
+        public double usedAt;
         public double expiresAt;
         public string status;
     }
@@ -544,17 +389,6 @@ namespace QuotaTrayApp
         public ResetCreditItem[] credits;
     }
 
-    internal class QuotaResult
-    {
-        public bool ok;
-        public string error;
-        public string plan;
-        public WindowInfo primary;
-        public WindowInfo secondary;
-    }
-
-    // 中日英三语。用法：界面文字一律走 L.T / L.F，表里没有的条目原样返回中文，
-    // 所以漏翻不会崩、只会显示中文。语言代码：zh / ja / en。
     internal static class L
     {
         public static string Lang = "zh";
@@ -893,7 +727,7 @@ namespace QuotaTrayApp
             En["已创建"] = "Created";
             En["桌面快捷方式已就位，图标会跟着额度变化。"] = "Desktop shortcut is ready. Its icon follows your quota.";
             En["额度显示器已就绪"] = "Quota Tray is ready";
-            En["桌面图标会跟着额度一起变。右键托盘图标可查看详情。"] = "The desktop icon follows your quota. Right-click the tray icon for details.";
+            En["悬停查看额度，双击刷新，右键打开菜单。"] = "Hover for quota, double-click to refresh, right-click for the menu.";
             En["已关闭，不再弹通知。"] = "Alerts turned off.";
             En["已设为{0}。"] = "Set to {0}.";
 
@@ -906,7 +740,7 @@ namespace QuotaTrayApp
             Ja["已创建"] = "作成しました";
             Ja["桌面快捷方式已就位，图标会跟着额度变化。"] = "デスクトップにショートカットを作成しました。アイコンは残量に合わせて変わります。";
             Ja["额度显示器已就绪"] = "クォータトレイの準備ができました";
-            Ja["桌面图标会跟着额度一起变。右键托盘图标可查看详情。"] = "デスクトップのアイコンも残量に合わせて変わります。トレイアイコンを右クリックすると詳細を表示できます。";
+            Ja["悬停查看额度，双击刷新，右键打开菜单。"] = "マウスを合わせて残量を表示、ダブルクリックで更新、右クリックでメニューを開きます。";
             Ja["已关闭，不再弹通知。"] = "アラートをオフにしました。";
             Ja["已设为{0}。"] = "{0} に設定しました。";
 
@@ -1468,6 +1302,11 @@ namespace QuotaTrayApp
         // 返回本次触发的阈值；0 表示没触发
         public int Fire(double used, double resetsAt, bool confirmedNewWindow = false)
         {
+            return FireAt(used, resetsAt, confirmedNewWindow, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
+
+        internal int FireAt(double used, double resetsAt, bool confirmedNewWindow, double now)
+        {
             Exhausted = false;
             Recovered = false;
             if (used < 0)
@@ -1478,6 +1317,11 @@ namespace QuotaTrayApp
 
             bool hasResetTimes = lastReset > 0 && resetsAt > 0;
             bool largeDrop = WindowMinutes != QuotaWindow.WeeklyMinutes && lastUsed >= 0 && used + 30 < lastUsed;
+            // A short window can already be exhausted on its first post-rollover sample.
+            // A deadline correction or an already-full cold start is not such a transition.
+            bool exhaustedAfterReset = WindowMinutes == QuotaWindow.FiveHourMinutes && lastUsed >= 0 &&
+                hasResetTimes && lastReset <= now && resetsAt > now && resetsAt - lastReset > ResetToleranceSeconds &&
+                resetsAt <= now + 60 * WindowMinutes + ResetToleranceSeconds && QuotaWindow.IsExhausted(used);
             bool reset = confirmedNewWindow || (hasResetTimes && Math.Abs(resetsAt - lastReset) > ResetToleranceSeconds) || largeDrop;
             if (reset)
             {
@@ -1486,9 +1330,10 @@ namespace QuotaTrayApp
                 emptyFired = false;
                 usedInWindow = used >= MinUsedForRecovery;
                 // A verified new window starts at zero, including when its first read already has usage.
-                lastUsed = confirmedNewWindow ? 0 : used;
+                lastUsed = confirmedNewWindow || exhaustedAfterReset ? 0 : used;
                 lastReset = resetsAt;
-                if (!confirmedNewWindow) return 0;
+                if (exhaustedAfterReset) Recovered = false;
+                if (!confirmedNewWindow && !exhaustedAfterReset) return 0;
             }
 
             if (used >= MinUsedForRecovery) usedInWindow = true;
@@ -2224,7 +2069,7 @@ namespace QuotaTrayApp
         private readonly Func<string> findCodex;
         private readonly Func<string, string> findNode;
         private string configuredCodex, configuredNode;
-        private Paths current;
+        private volatile Paths current;
         // The UI reads the last completed probe while the worker resolves paths under gate.
         private volatile bool hasKnownHelper;
 
@@ -2247,6 +2092,15 @@ namespace QuotaTrayApp
             }
         }
 
+        internal string EffectiveCodex
+        {
+            get
+            {
+                Paths seen = current;
+                if (seen != null && IsExecutable(seen.Codex)) return seen.Codex;
+                return IsExecutable(configuredCodex) ? configuredCodex : null;
+            }
+        }
         internal bool HasKnownHelper
         {
             get { return hasKnownHelper; }
@@ -2293,7 +2147,7 @@ namespace QuotaTrayApp
         private readonly Color fg;
         private readonly Color sub;
 
-        public CodexLocateForm(string current)
+        public CodexLocateForm(string current, bool previousInvalid = false)
         {
             bg = SystemColors.Control;
             fg = SystemColors.ControlText;
@@ -2333,7 +2187,7 @@ namespace QuotaTrayApp
 
             Label hint = new UiLabel();
             hint.Name = "page-caption";
-            hint.Text = L.T("选择 Codex 的安装文件夹或 Codex.exe 以连接程序。");
+            hint.Text = previousInvalid ? QuotaWindowText.Text("旧路径已失效，下方是当前使用的程序。", "以前のパスは無効です。現在のパスを表示しています。", "The saved path is unavailable. Showing the active program.") : L.T("选择 Codex 的安装文件夹或 Codex.exe 以连接程序。");
             hint.Location = new Point(inset, S(42));
             hint.Size = new Size(contentWidth, S(22));
             hint.BackColor = bg;
@@ -2488,38 +2342,482 @@ namespace QuotaTrayApp
         }
     }
 
+    internal static class TaskbarIdentity
+    {
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PropertyKey { public Guid format; public uint id; }
+        [StructLayout(LayoutKind.Explicit)]
+        private struct PropVariant
+        {
+            [FieldOffset(0)] public ushort type;
+            [FieldOffset(8)] public IntPtr value;
+            [FieldOffset(16)] public IntPtr reserved;
+        }
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out PropertyKey key);
+            void GetValue(ref PropertyKey key, out PropVariant value);
+            void SetValue(ref PropertyKey key, ref PropVariant value);
+            void Commit();
+        }
+        [DllImport("shell32.dll", ExactSpelling = true, PreserveSig = false)]
+        private static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid iid, out IPropertyStore store);
+        private static readonly Guid appModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        private static void Set(IPropertyStore store, uint id, string text)
+        {
+            PropertyKey key = new PropertyKey { format = appModel, id = id };
+            PropVariant v = new PropVariant();
+            if (text != null) { v.type = 31; v.value = Marshal.StringToCoTaskMemUni(text); }
+            try { store.SetValue(ref key, ref v); }
+            finally { Marshal.FreeCoTaskMem(v.value); }
+        }
+        internal static void Apply(IntPtr hwnd, string icon, string exe)
+        {
+            Guid iid = typeof(IPropertyStore).GUID;
+            IPropertyStore store;
+            SHGetPropertyStoreForWindow(hwnd, ref iid, out store);
+            try
+            {
+                Set(store, 2, icon == null ? null : "\"" + exe + "\"");
+                Set(store, 4, icon == null ? null : "Codex Quota Tray");
+                Set(store, 3, icon == null ? null : icon + ",0");
+                // Set the ID last: this is what asks Explorer to read the other properties.
+                Set(store, 5, icon == null ? null : Program.LiveTaskbarId);
+            }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+    }
+
+    // Owned popups follow the shell's stacking order synchronously. Keep their
+    // message pump away from settings, network, file I/O and UI Automation.
+    internal sealed class PinnedGaugeHost : IDisposable
+    {
+        private readonly object gate = new object();
+        private bool running, stopped;
+        private string key;
+        private Func<int, Bitmap> render;
+        private SynchronizationContext context;
+
+        internal void Show(string frame, Func<int, Bitmap> draw)
+        {
+            lock (gate)
+            {
+                if (stopped || key == frame) return;
+                key = frame;
+                render = draw;
+                if (!running)
+                {
+                    running = true;
+                    var thread = new Thread(Run) { Name = "Quota taskbar surface", IsBackground = true };
+                    thread.SetApartmentState(ApartmentState.STA);
+                    thread.Start();
+                }
+                else if (context != null) context.Post(Apply, null);
+            }
+        }
+
+        private PinnedGauge gauge;
+        private void Run()
+        {
+            using (gauge = new PinnedGauge())
+            using (var pump = new WindowsFormsSynchronizationContext())
+            {
+                lock (gate)
+                {
+                    if (stopped) return;
+                    context = pump;
+                }
+                pump.Post(Apply, null);
+                Application.Run();
+            }
+        }
+
+        private void Apply(object unused)
+        {
+            string frame;
+            Func<int, Bitmap> draw;
+            lock (gate)
+            {
+                if (stopped) { Application.ExitThread(); return; }
+                frame = key;
+                draw = render;
+            }
+            if (frame == null) gauge.Hide(); else gauge.Show(frame, draw);
+        }
+
+        internal void Hide() { Show(null, null); }
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (stopped) return;
+                stopped = true;
+                if (context != null) context.Post(Apply, null);
+            }
+        }
+    }
+
+    // Explorer can cache a pin for the lifetime of the taskbar, even after the
+    // shortcut and shell image list have changed. Paint only our identified
+    // button's glyph. The native button retains hover, focus and all input.
+    internal sealed class PinnedGauge : IDisposable
+    {
+        internal const string ButtonId = "Appid: " + Program.LiveTaskbarId;
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 180 };
+        private readonly Dictionary<IntPtr, Glyph> glyphs = new Dictionary<IntPtr, Glyph>();
+        private readonly Dictionary<IntPtr, object> buttons = new Dictionary<IntPtr, object>();
+        private readonly Dictionary<IntPtr, int> missed = new Dictionary<IntPtr, int>();
+        private int generation;
+        private SynchronizationContext ui;
+        private volatile bool locating;
+        private bool disposed;
+        private string key;
+        private Func<int, Bitmap> draw;
+
+        private sealed class Sample
+        {
+            internal readonly Dictionary<IntPtr, Rectangle> Targets = new Dictionary<IntPtr, Rectangle>();
+            internal readonly HashSet<IntPtr> Unavailable = new HashSet<IntPtr>();
+            internal readonly int Started = Environment.TickCount;
+        }
+
+        internal PinnedGauge() { timer.Tick += Tick; }
+
+        internal void Show(string frame, Func<int, Bitmap> render)
+        {
+            if (disposed || (timer.Enabled && key == frame)) return;
+            key = frame;
+            draw = render;
+            ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            if (!timer.Enabled) timer.Start();
+            Tick(null, EventArgs.Empty);
+        }
+
+        internal void Hide()
+        {
+            if (disposed || !timer.Enabled) return;
+            timer.Stop();
+            foreach (Glyph glyph in glyphs.Values) glyph.Close();
+            glyphs.Clear();
+            generation++;
+        }
+
+        public void Dispose() { Hide(); disposed = true; timer.Dispose(); }
+
+        private int lastProbe;
+        private void Tick(object sender, EventArgs args)
+        {
+            // Only track a drag started on this button. Keep the heavier UIA
+            // query at its usual cadence even while the pointer is nearby.
+            bool near = false, released = false;
+            Point pointer = Cursor.Position;
+            foreach (Glyph glyph in glyphs.Values)
+                near |= glyph.TrackDrag(pointer, ref released);
+            int interval = near ? 15 : glyphs.Count == 0 ? 180 : 60;
+            if (timer.Interval != interval) timer.Interval = interval;
+            if (sender != null && !released && (uint)(Environment.TickCount - lastProbe) < 170) return;
+            lastProbe = Environment.TickCount;
+            foreach (var entry in glyphs)
+                entry.Value.CheckVisibility(entry.Key);
+            if (locating) return;
+            locating = true;
+            ThreadPool.QueueUserWorkItem(Locate, generation);
+        }
+
+        private void Present(Sample snapshot)
+        {
+            // Ignore an overdue query. Tick retires the last frame if tracking stalls.
+            if ((uint)(Environment.TickCount - snapshot.Started) >= 350) return;
+            foreach (IntPtr bar in glyphs.Keys.ToArray())
+                if (!snapshot.Targets.ContainsKey(bar) && !snapshot.Unavailable.Contains(bar))
+                {
+                    glyphs[bar].Close();
+                    glyphs.Remove(bar);
+                }
+            foreach (var item in snapshot.Targets)
+            {
+                Glyph glyph;
+                if (!glyphs.TryGetValue(item.Key, out glyph)) glyphs[item.Key] = glyph = new Glyph();
+                Rectangle box = item.Value;
+                IntPtr hit = WindowFromPoint(new Point(box.X + box.Width / 2, box.Y + box.Height / 2));
+                // Never cover a foreground window on top of the bar.
+                if (hit == IntPtr.Zero || GetAncestor(hit, 2) != item.Key)
+                {
+                    glyph.Close();
+                    continue;
+                }
+                if (glyph.SkipMovingFrame(snapshot.Started)) continue;
+                glyph.Confirmed = snapshot.Started;
+                try { glyph.Paint(item.Key, box, key, draw); }
+                catch (System.ComponentModel.Win32Exception) { glyph.Close(); }
+            }
+        }
+
+        // Only the MTA worker touches UI Automation. Do not scan by translated
+        // text, window title, process name, foreground app or a saved position.
+        private Type element;
+        private object filter, scope;
+        private MethodInfo read;
+        private object idProperty, boundsProperty;
+        private void Locate(object epoch)
+        {
+            Sample next = new Sample();
+            try
+            {
+                if (filter == null)
+                {
+                    Assembly a = Assembly.Load("UIAutomationClient, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
+                    element = a.GetType("System.Windows.Automation.AutomationElement", true);
+                    idProperty = element.GetField("AutomationIdProperty").GetValue(null);
+                    boundsProperty = element.GetField("BoundingRectangleProperty").GetValue(null);
+                    read = element.GetMethod("GetCurrentPropertyValue", new[] { idProperty.GetType() });
+                    scope = Enum.Parse(element.GetMethod("FindFirst").GetParameters()[0].ParameterType, "Descendants");
+                    filter = Activator.CreateInstance(a.GetType("System.Windows.Automation.PropertyCondition", true), idProperty, ButtonId);
+                }
+                foreach (string name in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
+                {
+                    IntPtr bar = IntPtr.Zero;
+                    while ((bar = FindWindowEx(IntPtr.Zero, bar, name, null)) != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            object button;
+                            if (!buttons.TryGetValue(bar, out button))
+                            {
+                                int tried;
+                                if (missed.TryGetValue(bar, out tried) && (uint)(next.Started - tried) < 3000) continue;
+                                missed[bar] = next.Started;
+                                object root = element.GetMethod("FromHandle").Invoke(null, new object[] { bar });
+                                button = element.GetMethod("FindFirst").Invoke(root, new object[] { scope, filter });
+                            }
+                            if (button == null || !ButtonId.Equals(read.Invoke(button, new[] { idProperty }))) continue;
+                            object r = read.Invoke(button, new[] { boundsProperty });
+                            Type rect = r.GetType();
+                            Rectangle bounds = new Rectangle(
+                                (int)(double)rect.GetProperty("X").GetValue(r, null), (int)(double)rect.GetProperty("Y").GetValue(r, null),
+                                (int)(double)rect.GetProperty("Width").GetValue(r, null), (int)(double)rect.GetProperty("Height").GetValue(r, null));
+                            Rectangle box = ButtonGlyph(bounds, GetDpiForWindow(bar));
+                            if (!box.IsEmpty) next.Targets.Add(bar, box);
+                            buttons[bar] = button;
+                            missed.Remove(bar);
+                        }
+                        catch (Exception)
+                        {
+                            // Explorer can replace one monitor's button while the
+                            // other monitor is still valid. Reacquire on the next tick.
+                            buttons.Remove(bar);
+                            missed.Remove(bar);
+                            next.Unavailable.Add(bar);
+                        }
+                    }
+                }
+                foreach (IntPtr bar in buttons.Keys.ToArray()) if (!next.Targets.ContainsKey(bar)) buttons.Remove(bar);
+            }
+            catch (Exception) { buttons.Clear(); }
+            finally
+            {
+                try
+                {
+                    ui.Post(delegate
+                    {
+                        if (!disposed && (int)epoch == generation) Present(next);
+                    }, null);
+                }
+                catch (System.ComponentModel.InvalidAsynchronousStateException) { }
+                catch (InvalidOperationException) { }
+                locating = false;
+            }
+        }
+
+        internal static bool WithinDragThreshold(Point origin, Point pointer, Size threshold)
+        {
+            return Math.Abs(pointer.X - origin.X) < threshold.Width &&
+                Math.Abs(pointer.Y - origin.Y) < threshold.Height;
+        }
+
+        internal static Rectangle ButtonGlyph(Rectangle b, uint dpi)
+        {
+            if (dpi < 96 || dpi > 480 || b.Width < 24 || b.Height < 24) return Rectangle.Empty;
+            double scale = dpi / 96.0;
+            if (b.Width > 52 * scale || b.Height > 60 * scale) return Rectangle.Empty;
+            int size = (int)Math.Round((b.Width <= 34 * scale || b.Height <= 38 * scale ? 16 : 24) * scale);
+            if (b.Width < size || b.Height < size) return Rectangle.Empty;
+            return new Rectangle(b.Left + (b.Width - size) / 2, b.Top + (b.Height - size) / 2, size, size);
+        }
+
+        // The shell scales its cached icon on press. Cover the entire footprint
+        // (including the hollow center), and blend the original thin rim once.
+        internal static void CompositeGauge(Bitmap image, Color background)
+        {
+            double center = image.Width / 2.0;
+            double limit = (center + 1) * (center + 1);
+            for (int y = 0; y < image.Height; y++)
+                for (int x = 0; x < image.Width; x++)
+                {
+                    double dx = x + 0.5 - center, dy = y + 0.5 - center;
+                    if (dx * dx + dy * dy > limit) continue;
+                    Color c = image.GetPixel(x, y);
+                    if (c.A == 255) continue;
+                    int a = c.A, b = 255 - a;
+                    image.SetPixel(x, y, Color.FromArgb((c.R*a + background.R*b + 127)/255,
+                        (c.G*a + background.G*b + 127)/255, (c.B*a + background.B*b + 127)/255));
+                }
+        }
+
+        private sealed class Glyph : NativeWindow
+        {
+            private string lastKey;
+            private Rectangle lastBox;
+            internal void Close() { if (Handle != IntPtr.Zero) DestroyHandle(); lastKey = null; }
+            internal int Confirmed;
+            [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+            private Point? press;
+            private bool dragging;
+            private int? dropped;
+            internal bool TrackDrag(Point pointer, ref bool released)
+            {
+                if (!press.HasValue && (Handle == IntPtr.Zero ||
+                    !Rectangle.Inflate(lastBox, lastBox.Width / 2, lastBox.Width / 2).Contains(pointer))) return false;
+                if (GetAsyncKeyState(1) < 0)
+                {
+                    if (!press.HasValue) press = pointer;
+                    // Explorer animates the dragged item independently of its
+                    // reported bounds. Leave that animation to the native pin.
+                    if (!dragging && !WithinDragThreshold(press.Value, pointer, SystemInformation.DragSize))
+                    {
+                        dragging = true;
+                        Close();
+                    }
+                }
+                else
+                {
+                    press = null;
+                    if (dragging)
+                    {
+                        dragging = false;
+                        dropped = Environment.TickCount;
+                        released = true;
+                    }
+                }
+                return true;
+            }
+
+            internal bool SkipMovingFrame(int started)
+            {
+                if (dragging) return true;
+                if (dropped.HasValue && unchecked(started - dropped.Value) < 100) return true;
+                dropped = null;
+                return false;
+            }
+            internal void CheckVisibility(IntPtr bar)
+            {
+                if (Handle == IntPtr.Zero) return;
+                // A short UIA stall can keep the last verified button in place,
+                // but never keep painting over an application covering the bar.
+                if ((uint)(Environment.TickCount - Confirmed) >= 720 ||
+                    GetAncestor(WindowFromPoint(new Point(lastBox.X + lastBox.Width / 2, lastBox.Y + lastBox.Height / 2)), 2) != bar)
+                    Close();
+            }
+
+            private Color background;
+            private int sampledAt;
+            private bool hovered;
+            internal void Paint(IntPtr bar, Rectangle box, string frame, Func<int, Bitmap> draw)
+            {
+                bool same = lastKey == frame && lastBox == box && Handle != IntPtr.Zero;
+                // Explorer can raise its own topmost window when the button is
+                // pressed or re-pinned. A matching bitmap does not imply visibility.
+                if (same && (!IsWindowVisible(Handle) || BehindTaskbar(Handle, bar)))
+                    SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x53);
+
+                bool over = Rectangle.Inflate(box, box.Width / 3, box.Width / 3).Contains(Cursor.Position);
+                if (same && over == hovered && (uint)(Environment.TickCount - sampledAt) < (over ? 160u : 2000u)) return;
+                Color next = ReadBackground(box);
+                sampledAt = Environment.TickCount;
+                hovered = over;
+                if (same && (next.IsEmpty || next == background)) return;
+                if (next.IsEmpty)
+                {
+                    if (lastBox != box || background.IsEmpty) { Close(); return; }
+                    next = background;
+                }
+                if (Handle == IntPtr.Zero)
+                    CreateHandle(new CreateParams { Parent = bar, Style = unchecked((int)0x80000000), ExStyle = 0x080800A0 }); // popup, layered, transparent, tool, no-activate
+                using (Bitmap image = draw(box.Width))
+                {
+                    CompositeGauge(image, next);
+                    IntPtr bits = image.GetHbitmap(Color.FromArgb(0));
+                    IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+                    if (dc == IntPtr.Zero) { DeleteObject(bits); Close(); return; }
+                    IntPtr old = SelectObject(dc, bits);
+                    try
+                    {
+                        Point at = box.Location, origin = Point.Empty;
+                        Size size = box.Size;
+                        if (!UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, dc, ref origin, 0, ref blend, 2) ||
+                            !SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x53)) { Close(); return; }
+                        lastKey = frame; lastBox = box; background = next;
+                    }
+                    finally { SelectObject(dc, old); DeleteObject(bits); DeleteDC(dc); }
+                }
+            }
+            private static bool BehindTaskbar(IntPtr glyph, IntPtr bar)
+            {
+                // Walk only windows above this glyph. Bound the walk in case
+                // another process is reordering its windows concurrently.
+                for (int i = 0; i < 128; i++)
+                {
+                    glyph = GetWindow(glyph, 3); // GW_HWNDPREV
+                    if (glyph == IntPtr.Zero) return false;
+                    if (glyph == bar) return true;
+                }
+                return false;
+            }
+
+            // Corners are outside both the native icon and our circular surface.
+            private static Color ReadBackground(Rectangle box)
+            {
+                IntPtr screen = GetDC(IntPtr.Zero);
+                if (screen == IntPtr.Zero) return Color.Empty;
+                try
+                {
+                    uint a = GetPixel(screen, box.Left, box.Top);
+                    uint b = GetPixel(screen, box.Right - 1, box.Bottom - 1);
+                    if (a == UInt32.MaxValue || b == UInt32.MaxValue) return Color.Empty;
+                    return ColorTranslator.FromWin32((int)((a & b) + (((a ^ b) & 0xfefefe) >> 1)));
+                }
+                finally { ReleaseDC(IntPtr.Zero, screen); }
+            }
+
+            [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+            [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+            [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+            [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+            private uint blend = 0x01FF0000; // AC_SRC_OVER, 255, AC_SRC_ALPHA
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, int which);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr z, int x, int y, int w, int height, int flags);
+        [DllImport("user32.dll")] private static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref Point at, ref Size size, IntPtr src, ref Point origin, uint color, ref uint blend, uint flags);
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr bits);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+    }
+
     internal class TrayContext : ApplicationContext
-    {        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
-
-
-        private const int PrimaryEverySec = 5;     // 5 小时额度：每 5 秒
-        private const int SecondaryEverySec = 60;  // 7 天额度：每 1 分钟
-
-        // 详情窗配色（每次打开时读系统主题，浅色/深色自动跟随）
-        private bool detailDark;
-        private Color detailBg;
-        private Color detailFg;
 
         [DllImport("user32.dll")]
         private static extern uint GetDpiForWindow(IntPtr hwnd);
-
-        [DllImport("dwmapi.dll")]
-        internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-
-        internal static void SetDarkTitleBar(IntPtr hwnd)
-        {
-            try
-            {
-                int one = 1;
-                // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE（Win10 1903+），19 是更早的编号
-                if (DwmSetWindowAttribute(hwnd, 20, ref one, sizeof(int)) != 0)
-                {
-                    DwmSetWindowAttribute(hwnd, 19, ref one, sizeof(int));
-                }
-            }
-            catch { }
-        }
 
         internal static bool IsDarkMode()
         {
@@ -2595,120 +2893,48 @@ namespace QuotaTrayApp
             }
         }
 
-        private static void UpdateAutoStartItem(ToolStripMenuItem item)
-        {
-            item.Text = IsAutoStartEnabled() ? L.T("关闭开机自启动") : L.T("开启开机自启动");
-        }
-
-        // 右键菜单的深色配色（浅色模式不用它，走系统默认）
-        private sealed class DarkMenuColors : ProfessionalColorTable
-        {
-            public override Color ToolStripDropDownBackground { get { return Color.FromArgb(32, 32, 32); } }
-            public override Color MenuItemSelected { get { return Color.FromArgb(58, 58, 64); } }
-            public override Color MenuItemSelectedGradientBegin { get { return Color.FromArgb(58, 58, 64); } }
-            public override Color MenuItemSelectedGradientEnd { get { return Color.FromArgb(58, 58, 64); } }
-            public override Color MenuItemBorder { get { return Color.FromArgb(72, 72, 80); } }
-            public override Color MenuBorder { get { return Color.FromArgb(64, 64, 70); } }
-            public override Color SeparatorDark { get { return Color.FromArgb(58, 58, 64); } }
-            public override Color SeparatorLight { get { return Color.FromArgb(44, 44, 48); } }
-            public override Color ImageMarginGradientBegin { get { return Color.FromArgb(32, 32, 32); } }
-            public override Color ImageMarginGradientMiddle { get { return Color.FromArgb(32, 32, 32); } }
-            public override Color ImageMarginGradientEnd { get { return Color.FromArgb(32, 32, 32); } }
-            // 勾选块：默认是浅色底 + 深色勾，深色菜单下等于看不见，这里换成深蓝底
-            public override Color CheckBackground { get { return Color.FromArgb(52, 96, 156); } }
-            public override Color CheckSelectedBackground { get { return Color.FromArgb(64, 116, 186); } }
-            public override Color CheckPressedBackground { get { return Color.FromArgb(64, 116, 186); } }
-        }
-
         internal static ContextMenuStrip CreateNativeContextMenu()
         {
             ContextMenuStrip menu = new UiTrayMenu { ShowImageMargin = false, ShowItemToolTips = true, Font = UiTheme.UiFont(9.5f) };
             return menu;
         }
 
-        private static void ApplyMenuTheme(ContextMenuStrip menu)
+        internal static ContextMenuStrip CreateTrayMenu(Action refresh, Action display, Action exit)
         {
-            if (IsDarkMode())
-            {
-                menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors());
-                menu.BackColor = Color.FromArgb(32, 32, 32);
-                menu.ForeColor = Color.FromArgb(232, 232, 232);
-            }
-            else
-            {
-                menu.Renderer = new ToolStripProfessionalRenderer();
-                menu.BackColor = SystemColors.Control;
-                menu.ForeColor = SystemColors.ControlText;
-            }
-
-            ThemeMenuItems(menu.Items, IsDarkMode(), menu.ForeColor);
+            ContextMenuStrip menu = CreateNativeContextMenu();
+            menu.Items.Add(new ToolStripMenuItem { Name = "tray-refresh" });
+            menu.Items.Add(new ToolStripMenuItem { Name = "tray-settings" });
+            menu.Items.Add(new ToolStripMenuItem { Name = "tray-exit" });
+            menu.Items["tray-refresh"].Click += delegate { refresh(); };
+            menu.Items["tray-settings"].Click += delegate { display(); };
+            menu.Items["tray-exit"].Click += delegate { exit(); };
+            LocalizeTrayMenu(menu);
+            return menu;
         }
 
-        // 递归给子菜单上色。
-        // 之前只给顶层上色，"额度提醒"那个子菜单仍沿用系统浅色，
-        // 深色主题下就成了深底深字，几乎看不见。
-        private static void ThemeMenuItems(ToolStripItemCollection items, bool dark, Color fg)
+        internal static void LocalizeTrayMenu(ContextMenuStrip menu)
         {
-            foreach (ToolStripItem item in items)
-            {
-                item.BackColor = Color.Transparent;
-                item.ForeColor = fg;
-                ToolStripMenuItem mi = item as ToolStripMenuItem;
-                if (mi == null || mi.DropDownItems.Count == 0) continue;
-
-                mi.DropDown.BackColor = dark ? Color.FromArgb(32, 32, 32) : SystemColors.Control;
-                mi.DropDown.ForeColor = fg;
-                mi.DropDown.Renderer = dark
-                    ? (ToolStripRenderer)new ToolStripProfessionalRenderer(new DarkMenuColors())
-                    : (ToolStripRenderer)new ToolStripProfessionalRenderer();
-                ThemeMenuItems(mi.DropDownItems, dark, fg);
-            }
+            menu.Items["tray-refresh"].Text = L.T("刷新");
+            menu.Items["tray-settings"].Text = L.T("设置");
+            menu.Items["tray-exit"].Text = L.T("退出");
         }
 
         private readonly string root;
         private readonly string logPath;
-        private readonly string quotaJs;
         private string nodeExe;
         private readonly AccountQueryRuntime queryRuntime;
 
         private readonly NotifyIcon tray;
         private readonly System.Windows.Forms.Timer uiTimer;
-        private readonly ManualResetEvent refreshNow = new ManualResetEvent(false);
-        private readonly ManualResetEvent stopWorker = new ManualResetEvent(false);
-        private readonly object gate = new object();
-        private readonly Thread worker;
-
-        private QuotaResult pending;      // 后台线程放结果，UI 线程取
-        private bool hasPending;
-
-        private bool hasData;
-        private string plan = "";
-        private double primaryUsed = -1;
-        private double primaryReset;
-        private double secondaryUsed = -1;
-        private double secondaryReset;
-        private int secondaryDays = 7;
-        private DateTime secondaryShownAt = DateTime.MinValue;
-        private DateTime lastOkAt = DateTime.MinValue;
-        private string lastError = "";
-        private string lastLogged = "";
-        private string lastWindows = "";
-
         private Icon currentIcon;
 
         // 额度提醒
         private AppSettings settings = new AppSettings();
-        private NotifyWindow notifyTiered;
-        private NotifyWindow notifyFixed;
-        private DailyPaceTracker dailyPace;
-        private Font menuFontBold;
 
-        // 菜单项留引用：切语言时要就地改标题，不能重建整个菜单
-        private ToolStripMenuItem menuRefresh, menuDetail, menuNotify;
-        private ToolStripMenuItem menuAutoStart, menuShortcut, menuExit, menuLang, menuAccounts, menuDisplay, menuAccountHeader;
         private AccountConnectionForm accountForm;
         private QuotaSettingsForm quotaSettingsForm;
         private readonly ReleaseUpdates releaseUpdates;
+        internal readonly QuotaInsights Insights;
         private MultiAccountController multiAccounts;
         private volatile bool multiMode;
         private bool accountDiscoveryPending;
@@ -2716,18 +2942,12 @@ namespace QuotaTrayApp
         private bool contextDisposed;
         private string multiDiscoveryError;
         private readonly AccountToastQueue accountToasts = new AccountToastQueue();
-        private string viewAccountLabel = "";
-        private string viewAccountSlot;
         private readonly EventWaitHandle accountsRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "CodexQuotaTrayAccountsRequest");
         private readonly EventWaitHandle settingsRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "CodexQuotaTraySettingsRequest");
         private readonly EventWaitHandle displayRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "CodexQuotaTrayDisplayRequest");
         private readonly EventWaitHandle detailsRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "CodexQuotaTrayDetailsRequest");
         private readonly EventWaitHandle exitRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "CodexQuotaTrayExitRequest");
         private readonly EventWaitHandle groupTestRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "CodexQuotaTrayGroupTestRequest");
-        private ToolStripMenuItem[] menuLevels = new ToolStripMenuItem[4];
-        private ToolStripMenuItem[] menuLangItems = new ToolStripMenuItem[4];
-        private static readonly int[] LevelValues = new int[] { -1, 0, 1, 2 };
-        private static readonly string[] LangValues = new string[] { "auto", "zh", "ja", "en" };
 
         // 自绘提醒窗与提示音
         private ToastForm toast;
@@ -2736,16 +2956,17 @@ namespace QuotaTrayApp
 
         // 调试预览模式：绝不碰桌面快捷方式和桌面图标
         private bool noDesktopTouch;
-        private bool needLocate;
-        private bool locateShown;
 
         // 桌面图标同步
-        private string desktopIconKey = "";
+        private volatile string desktopIconKey = "";
         private string desktopIconLink;
         private string windowIconKey;
         private Icon windowQuotaIcon;
-        private int desktopIconSeq = 0;
-        private readonly string desktopIconRunTag = DateTime.Now.ToString("MMddHHmmss");
+        private DateTime desktopLinkStampUtc;
+        private string currentDesktopIco;
+        private DesktopIconStorage desktopIconStorage;
+        private readonly DesktopUpdateQueue desktopUpdates = new DesktopUpdateQueue();
+        private readonly object logGate = new object();
 
         public TrayContext()
         {
@@ -2755,13 +2976,14 @@ namespace QuotaTrayApp
             releaseUpdates = new ReleaseUpdates(Application.ExecutablePath, root, Log);
             try { Directory.CreateDirectory(root); } catch { }
             logPath = Path.Combine(root, "tray.log");
+            // Set a stable process identity before creating any tray or settings window.
+            if (!Program.UseLiveTaskbarIcon()) Log("无法设置任务栏标识，Windows 可能沿用快捷方式图标。");
             settings = AppSettings.Load(root);
+            Insights = new QuotaInsights(root, Log);
             UiTheme.Set(settings.theme);
             if (IsAutoStartEnabled()) SetAutoStart(true);
             ApplyLanguageSetting();
             PrepareCodexPath();
-            quotaJs = Path.Combine(root, "quota.js");
-            EnsureQuotaJs();       // 单文件 exe：js 内嵌在程序里，缺了就解出来
             if (settings.HasCodex || AccountConnectionForm.HasBindingStore()) nodeExe = FindNode(settings.codexPath);
             queryRuntime = new AccountQueryRuntime(settings.codexPath, nodeExe,
                 delegate { return CodexFinder.FindPackagedCli() ?? CodexFinder.Find(); }, FindNode);
@@ -2772,102 +2994,14 @@ namespace QuotaTrayApp
             currentIcon = tray.Icon;
             tray.Text = ClampTray(L.T("未绑定任何账号"));
 
-            var menu = CreateNativeContextMenu();
-            menuFontBold = new Font(SystemFonts.MenuFont, FontStyle.Bold);
-
-            menuRefresh = new ToolStripMenuItem();
-            menuRefresh.Click += delegate { if (multiAccounts != null) multiAccounts.ReloadAndRefresh(); else RestartMultiAccounts(); };
-
-            menuDetail = new ToolStripMenuItem();
-            menuDetail.Click += delegate { if (multiMode) multiAccounts.ShowAllDetails(); else ShowDetail(); };
-
-            // 额度提醒：档位直接决定 5 小时额度（Pro 则是 7 天额度）在哪些节点响。
-            menuNotify = new ToolStripMenuItem();
-            for (int i = 0; i < LevelValues.Length; i++)
-            {
-                ToolStripMenuItem mi = new ToolStripMenuItem();
-                mi.Click += delegate { ShowSettingsPage("notifications"); };
-                menuLevels[i] = mi;
-                menuNotify.DropDownItems.Add(mi);
-            }
-
-            menuAutoStart = new ToolStripMenuItem();
-            menuAutoStart.Click += delegate
-            {
-                bool target = !IsAutoStartEnabled();
-                if (!SetAutoStart(target))
-                {
-                    ShowBalloon(L.T("设置失败"), L.T("写注册表没成功，可能是权限问题。"));
-                    UpdateAutoStartItem(menuAutoStart);
-                    return;
-                }
-                UpdateAutoStartItem(menuAutoStart);
-                ShowBalloon(L.T(target ? "已开启开机自启动" : "已关闭开机自启动"),
-                    L.T(target ? "下次登录 Windows 就会自动启动。" : "下次登录不会再自动启动。"));
-                Log("开机自启动 -> " + (target ? "开" : "关"));
-            };
-
-            menuAccountHeader = new ToolStripMenuItem();
-            menuAccountHeader.Enabled = false;
-            menuAccountHeader.Visible = false;
-            menuDisplay = new ToolStripMenuItem();
-            menuDisplay.Click += delegate { ShowSettingsPage(); };
-            menuAccounts = new ToolStripMenuItem();
-            menuAccounts.Click += delegate { ShowSettingsPage("accounts"); };
-
-
-            menuShortcut = new ToolStripMenuItem();
-            menuShortcut.Click += delegate
-            {
-                if (multiMode) { multiAccounts.CreateDesktopShortcut(); return; }
-                if (EnsureDesktopShortcut(true))
-                    ShowBalloon(L.T("已创建"), L.T("桌面快捷方式已就位，图标会跟着额度变化。"));
-            };
-
-            menuExit = new ToolStripMenuItem();
-            menuExit.Name = "tray-exit";
-            menuExit.Click += delegate { Shutdown(); };
-
-            // 语言：自动 = 跟随系统，其余两种手动锁死
-            menuLang = new ToolStripMenuItem();
-            for (int i = 0; i < LangValues.Length; i++)
-            {
-                string v = LangValues[i];
-                ToolStripMenuItem mi = new ToolStripMenuItem();
-                mi.Click += delegate { SetLanguage(v); };
-                menuLangItems[i] = mi;
-                menuLang.DropDownItems.Add(mi);
-            }
-
-            menu.Items.Add(menuRefresh);
-            menu.Items.Add(menuDisplay);
-            menu.Items.Add(menuExit);
-
-            ApplyLanguage();
-            UpdateAutoStartItem(menuAutoStart);
-
-            menu.Opening += delegate {
-                HideQuotaTip();
-                ((UiTrayMenu)menu).StatusText = multiMode ? null : L.T(AccountStatusKey());
-                UpdateAutoStartItem(menuAutoStart);
-                // 子菜单是另一个 ToolStrip，得单独开，否则档位那几条不出悬停提示
-                menuNotify.DropDown.ShowItemToolTips = true;
-                for (int i = 0; i < menuLevels.Length; i++)
-                {
-                    bool on = (LevelValues[i] == settings.notifyLevel);
-                    menuLevels[i].Checked = on;
-                    // 加粗 + 勾选双保险：深色菜单里那个勾不一定看得清
-                    menuLevels[i].Font = on ? menuFontBold : SystemFonts.MenuFont;
-                }
-                for (int i = 0; i < menuLangItems.Length; i++)
-                {
-                    bool on = (LangValues[i] == settings.language);
-                    menuLangItems[i].Checked = on;
-                    menuLangItems[i].Font = on ? menuFontBold : SystemFonts.MenuFont;
-                }
-            };
-            tray.ContextMenuStrip = menu;
+            var menu = CreateTrayMenu(
+                delegate { if (multiAccounts != null) multiAccounts.ReloadAndRefresh(); else RestartMultiAccounts(); },
+                delegate { ShowSettingsPage(); }, Shutdown);
             trayMenu = (UiTrayMenu)menu;
+            ApplyLanguage();
+
+            menu.Opening += delegate { HideQuotaTip(); };
+            tray.ContextMenuStrip = menu;
             ((UiTrayMenu)menu).Track(tray);
 
             // 调试用：--preview-menu <png> 把右键菜单展开并截图，检查深色下的对比度
@@ -2889,8 +3023,6 @@ namespace QuotaTrayApp
                         try
                         {
                             Rectangle r = menu.Bounds;
-                            if (menuNotify.DropDown.Visible)
-                                r = Rectangle.Union(r, menuNotify.DropDown.Bounds);
                             r.Inflate(12, 12);
                             int x = Math.Max(0, r.Left), y = Math.Max(0, r.Top);
                             int w = Math.Min(r.Width, 1600), h = Math.Min(r.Height, 1200);
@@ -2914,35 +3046,22 @@ namespace QuotaTrayApp
 
             Log("启动（pid=" + Process.GetCurrentProcess().Id + "，node=" + nodeExe + "）");
 
-            // 调试用：加 --preview-detail 直接弹详情窗（假数据），方便检查样式
             string[] argv = Environment.GetCommandLineArgs();
-            if (argv.Length > 1 && argv[1] == "--preview-detail")
-            {
-                plan = "plus";
-                primaryUsed = 3;
-                primaryReset = ToUnix(DateTime.UtcNow.AddHours(2));
-                secondaryUsed = 82;
-                secondaryReset = ToUnix(DateTime.UtcNow.AddDays(3));
-                secondaryDays = 7;
-                hasData = true;
-                ShowDetailPreview();
-                ExitThread();
-                return;
-            }
 
             // 第一次运行时自动建桌面快捷方式（绿色版的"开箱即用"）：
-            // 只在首次做一次，之后用户自己删掉了就不再自动重建（可在右键菜单手动建）。
+            // 仅成功后标记首次运行，删除后可从通用设置重新创建。
             string firstRunMark = Path.Combine(root, ".first-run-done");
             // 预览模式跑在临时目录里，绝不能让桌面快捷方式指过去
             noDesktopTouch = argv.Length > 1 && argv[1] == "--preview-menu";
             if (!noDesktopTouch && !File.Exists(firstRunMark))
             {
-                if (EnsureDesktopShortcut(true))
+                if (EnsureDesktopShortcut(false))
                 {
-                    ShowBalloon(L.T("额度显示器已就绪"),
-                        L.T("桌面图标会跟着额度一起变。右键托盘图标可查看详情。"));
+                    ShowBalloon(L.T("额度显示器已就绪"), L.T("悬停查看额度，双击刷新，右键打开菜单。"));
+                    try { File.WriteAllText(firstRunMark, DateTime.Now.ToString("s")); }
+                    catch (IOException e) { Log("首次运行标记未写入：" + e.Message); }
+                    catch (UnauthorizedAccessException e) { Log("首次运行标记未写入：" + e.Message); }
                 }
-                try { File.WriteAllText(firstRunMark, DateTime.Now.ToString("s")); } catch { }
             }
 
             // 开机/重启时先看上次的桌面图标还能不能直接用：
@@ -2964,11 +3083,15 @@ namespace QuotaTrayApp
                 if (pendingDetails && !accountDiscoveryPending)
                 {
                     pendingDetails = false;
-                    if (multiMode) multiAccounts.ShowAllDetails(); else ShowDetail();
+                    if (multiMode) multiAccounts.ShowAllDetails(); else ShowSettingsPage("accounts");
                 }
-                PumpResults();
                 PumpAccountToasts();
-                if (!noDesktopTouch) PumpReleaseUpdates();
+                if (!noDesktopTouch)
+                {
+                    if (releaseUpdates.AcceptSilentExitIfIdle(!settings.autoUpdate || IsUiBusyForUpdate())) { Shutdown(); return; }
+                    PumpPins();
+                    PumpReleaseUpdates();
+                }
             };
             uiTimer.Start();
             if (!noDesktopTouch)
@@ -2977,9 +3100,6 @@ namespace QuotaTrayApp
                 releaseUpdates.Check(false);
             }
 
-            worker = new Thread(WorkerLoop);
-            worker.IsBackground = true;
-            worker.Start();
             if (argv.Length > 1 && argv[1] == "--connect-accounts") accountsRequest.Set();
             if (argv.Length == 1 || (argv.Length > 1 && argv[1] == "--settings")) settingsRequest.Set();
             if (argv.Length > 1 && argv[1] == "--display-settings") displayRequest.Set();
@@ -3011,7 +3131,9 @@ namespace QuotaTrayApp
         {
             releaseUpdates.Check(false);
             releaseUpdates.StartAutoDownload(settings.autoUpdate);
-            if (releaseUpdates.TryAutoInstall(settings.autoUpdate, IsUiBusyForUpdate())) return;
+            bool uiBusy = IsUiBusyForUpdate();
+            releaseUpdates.RecheckBeforeAutoInstall(settings.autoUpdate, uiBusy);
+            if (releaseUpdates.TryAutoInstall(settings.autoUpdate, uiBusy)) return;
             if (!settings.autoUpdate)
             {
                 Version found = releaseUpdates.TakeNotification();
@@ -3023,8 +3145,14 @@ namespace QuotaTrayApp
         internal void RefreshSettingsAccounts()
         {
             if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.RefreshAccounts();
-            if (accountForm != null && !accountForm.IsDisposed && multiAccounts != null)
-                accountForm.SyncQuotaRefresh(multiAccounts.RefreshStatus, multiAccounts.SettingsAccounts());
+            RefreshConnectionForm();
+        }
+
+        private void RefreshConnectionForm()
+        {
+            if (accountForm == null || accountForm.IsDisposed || multiAccounts == null) return;
+            accountForm.SyncBindings(multiAccounts.BindingSnapshot, multiDiscoveryError);
+            accountForm.SyncQuotaRefresh(multiAccounts.RefreshStatus, multiAccounts.SettingsAccounts());
         }
         internal void ShowSettingsPage(string page = null)
         {
@@ -3035,7 +3163,12 @@ namespace QuotaTrayApp
                 UiTheme.Present(quotaSettingsForm);
                 return;
             }
-            var actions = new SettingsActions();
+            var actions = new SettingsActions { Insights = Insights };
+            actions.PreferencesChanged = delegate
+            {
+                HideQuotaTip();
+                if (multiAccounts != null) multiAccounts.ApplyLanguage();
+            };
             AccountRefreshStatus refreshWithoutController = AccountRefreshStatus.Idle;
             actions.Read = delegate {
                 return new SettingsSnapshot { Accounts = multiAccounts == null ? new System.Collections.Generic.List<SettingsAccount>() : multiAccounts.SettingsAccounts(),
@@ -3104,8 +3237,23 @@ namespace QuotaTrayApp
                 return true;
             };
             actions.TestNotifyVolume = delegate(int volume) { PlayNotifySample(root, volume, Log); };
-            actions.SetLanguage = delegate(string language) { SetLanguage(language); if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.Reload(); };
-            actions.SetTheme = delegate(string theme) { settings.theme = UiTheme.Normalize(theme); settings.Save(root); UiTheme.Set(settings.theme); };
+            actions.TrySetLanguage = delegate(string language)
+            {
+                if (!SetLanguage(language)) return false;
+                QuotaSettingsForm target = quotaSettingsForm;
+                if (target != null && !target.IsDisposed && target.IsHandleCreated)
+                    target.BeginInvoke((Action)delegate { if (!target.IsDisposed) target.Reload(); });
+                return true;
+            };
+            actions.TrySetTheme = delegate(string theme)
+            {
+                string old = settings.theme;
+                settings.theme = UiTheme.Normalize(theme);
+                if (!settings.Save(root)) { settings.theme = old; return false; }
+                UiTheme.Set(settings.theme);
+                return true;
+            };
+            actions.RetryFailedAccounts = delegate { return multiAccounts != null && multiAccounts.RetryFailedAccounts(); };
             actions.SetAutoStart = delegate(bool enabled) { return SetAutoStart(enabled); };
             actions.SetAutoUpdate = delegate(bool enabled) { return settings.SetAutoUpdate(root, enabled); };
             actions.ReadUpdate = delegate { return releaseUpdates.State; };
@@ -3113,6 +3261,7 @@ namespace QuotaTrayApp
             actions.ApplyUpdate = releaseUpdates.Install;
             quotaSettingsForm = new QuotaSettingsForm(actions, settings.ResolveSettingsPage(page));
             if (windowQuotaIcon != null) quotaSettingsForm.Icon = windowQuotaIcon;
+            BindTaskbarIcon(quotaSettingsForm);
             quotaSettingsForm.FormClosed += delegate(object sender, FormClosedEventArgs e)
             {
                 settings.RememberSettingsPage(root, ((QuotaSettingsForm)sender).CurrentPage);
@@ -3132,18 +3281,32 @@ namespace QuotaTrayApp
             {
                 if (nodeExe == null) nodeExe = FindNode(settings.codexPath);
                 accountForm = new AccountConnectionForm(nodeExe, settings.codexPath, root,
-                    multiAccounts == null ? null : multiAccounts.SettingsAccounts(), queryRuntime,
-                    delegate(string slot) { return multiAccounts != null && multiAccounts.RefreshAccount(slot); });
+                    null, queryRuntime,
+                    delegate(string slot) { return multiAccounts != null && multiAccounts.RequestAccountCheck(slot); });
                 if (windowQuotaIcon != null) accountForm.Icon = windowQuotaIcon;
+                BindTaskbarIcon(accountForm);
                 if (quotaSettingsForm != null && quotaSettingsForm.Visible) accountForm.Owner = quotaSettingsForm;
                 accountForm.InitialSetup = !settings.bindingSetupDone;
+                RefreshConnectionForm();
+                accountForm.BindingInvalidated += delegate(string slot)
+                {
+                    HideQuotaTip();
+                    if (multiAccounts != null) multiAccounts.InvalidateBinding(slot, false);
+                };
                 accountForm.BindingChanged += delegate { if (multiAccounts != null) multiAccounts.ReloadBindings(); else RestartMultiAccounts(); };
-                accountForm.LocateRequested += delegate { locateShown = true; ShowLocateDialog(true); };
+                accountForm.CandidatesChanged += delegate
+                {
+                    if (multiAccounts != null) multiAccounts.ReloadCandidates();
+                    else RestartMultiAccounts();
+                };
+                accountForm.LocateRequested += delegate { ShowLocateDialog(true); };
                 accountForm.FormClosed += delegate
                 {
+                    bool reconcile = accountForm.BindingListDirty;
                     accountForm = null;
-                    // Pick up any binding written while the window was open, without restarting.
-                    if (multiAccounts != null) multiAccounts.ReloadBindings();
+                    if (contextDisposed || !reconcile) return;
+                    if (multiAccounts != null) multiAccounts.ReloadCandidates();
+                    else if (AccountConnectionForm.HasBindingStore()) RestartMultiAccounts();
                 };
                 UiTheme.Present(accountForm);
             }
@@ -3153,6 +3316,7 @@ namespace QuotaTrayApp
             }
         }
 
+        private QuotaLedger quotaHistory;
         private void RestartMultiAccounts()
         {
             multiDiscoveryError = null;
@@ -3171,7 +3335,10 @@ namespace QuotaTrayApp
             if (nodeExe == null) nodeExe = FindNode(settings.codexPath);
             try
             {
-                multiAccounts = new MultiAccountController(this, root, nodeExe, settings.codexPath, settings, tray.ContextMenuStrip, queryRuntime);
+                if (quotaHistory == null) quotaHistory = new QuotaLedger(root);
+                multiAccounts = new MultiAccountController(this, root, nodeExe, settings.codexPath, settings, tray.ContextMenuStrip, queryRuntime, quotaHistory);
+                multiAccounts.AccountAliasFor = Insights.Alias;
+                multiAccounts.HideAddressFor = id => Insights.Preferences(id).HideAddress;
             }
             catch
             {
@@ -3212,40 +3379,74 @@ namespace QuotaTrayApp
             AccountToastEntry next = accountToasts.Take(toast != null && !toast.IsDisposed);
             if (next == null) return;
             string title = next.Slot == null && !next.UpdateNotice ? next.Label + " · " + L.T("额度提醒") : next.Label;
+            if (next.Pending != null && !next.Pending.CanShow(DateTimeOffset.UtcNow))
+            {
+                next.Pending.Cancel();
+                return;
+            }
+            if (Insights != null) Insights.PreparePopup(next.IdentityKey, ref title, ref next.EmailMask);
             Action enteredWorkArea = null;
             if (DisplayPolicy.ValidSlot(next.Slot))
                 enteredWorkArea = delegate
                 {
+                    if (next.Pending != null) next.Pending.Confirm(DateTimeOffset.UtcNow);
                     Log("quota-toast-shown " + next.Slot + " " + next.Kind + " " +
                         (next.LongWindow.HasValue ? (next.LongWindow.Value ? "long" : "short") : "account"));
                 };
             ShowToast(title, next.Body, next.Sound, next.Slot, next.EmailMask, next.DailyPaceRemaining, next.UpdateNotice,
-                next.Activity, enteredWorkArea);
+                next.Activity, enteredWorkArea, next.Pending);
         }
 
         internal void SetMultiMode(bool enabled, bool preservePendingToasts = false)
         {
             multiMode = enabled;
             if (enabled) MultiDiscoveryComplete();
-            menuAccountHeader.Visible = enabled;
             if (!enabled)
             {
                 SetMultiTrayAvailable(false);
                 if (!preservePendingToasts) accountToasts.Clear();
-                viewAccountLabel = "";
-                viewAccountSlot = null;
-                notifyTiered = null;
-                notifyFixed = null;
-                refreshNow.Set();
             }
         }
 
         internal void SetMultiTrayAvailable(bool available) { tray.Visible = !available; }
 
-        internal void PrepareMultiMenu(string slot, string label)
+        // Decode the two windows independently. A missing cutoff is not a missing balance.
+        internal static ConnectionReply ReadAccountReply(string json)
         {
-            menuAccountHeader.Text = label;
-            menuAccountHeader.Visible = true;
+            var serializer = new JavaScriptSerializer();
+            var fields = serializer.DeserializeObject(json) as IDictionary<string, object>;
+            if (fields == null) return null;
+            WindowInfo primary = ReadWindow(fields, "primary");
+            WindowInfo secondary = ReadWindow(fields, "secondary");
+            fields.Remove("additional");
+            var reply = serializer.ConvertToType<ConnectionReply>(fields);
+            reply.primary = primary;
+            reply.secondary = secondary;
+            return reply;
+        }
+
+        private static WindowInfo ReadWindow(IDictionary<string, object> fields, string name)
+        {
+            object data;
+            if (!fields.TryGetValue(name, out data)) return null;
+            fields.Remove(name);
+            var window = data as IDictionary<string, object>;
+            if (window == null) return null;
+            object deadline;
+            var parsed = new WindowInfo();
+            if (!ReadNumber(window, "used", out parsed.used) || !ReadNumber(window, "windowMins", out parsed.windowMins) ||
+                (window.TryGetValue("resetsAt", out deadline) && deadline != null && !ReadNumber(window, "resetsAt", out parsed.resetsAt)))
+                return null;
+            return ValidMultiWindow(parsed) ? parsed : null;
+        }
+
+        private static bool ReadNumber(IDictionary<string, object> fields, string key, out double number)
+        {
+            number = 0;
+            object value;
+            if (!fields.TryGetValue(key, out value) || value == null || value is bool) return false;
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            return Double.TryParse(Convert.ToString(value, culture), System.Globalization.NumberStyles.Float, culture, out number);
         }
 
         private static bool ValidMultiWindow(WindowInfo value)
@@ -3260,28 +3461,42 @@ namespace QuotaTrayApp
             shortWindow = null;
             longWindow = null;
             if (reply == null || !reply.ok) return;
-            foreach (WindowInfo value in new WindowInfo[] { reply.primary, reply.secondary })
+            foreach (WindowInfo value in new WindowInfo[] { reply.primary, reply.secondary, reply.additional })
             {
                 if (!ValidMultiWindow(value)) continue;
                 if (QuotaWindow.IsLong(value.windowMins))
                 {
-                    if (longWindow == null || value.windowMins > longWindow.windowMins) longWindow = value;
+                    if (PreferWindow(value, longWindow, true)) longWindow = value;
                 }
-                else if (shortWindow == null || value.windowMins < shortWindow.windowMins) shortWindow = value;
+                else if (PreferWindow(value, shortWindow, false)) shortWindow = value;
             }
+        }
+
+        private static bool PreferWindow(WindowInfo next, WindowInfo previous, bool longer)
+        {
+            if (previous == null) return true;
+            if (next.used != previous.used) return next.used > previous.used;
+            return longer ? next.windowMins > previous.windowMins : next.windowMins < previous.windowMins;
         }
 
         internal static ConnectionReply NormalizeMultiReply(ConnectionReply reply)
         {
             WindowInfo shortWindow, longWindow;
             MultiWindows(reply, out shortWindow, out longWindow);
+            WindowInfo extra = null;
+            if (reply != null && reply.ok)
+                foreach (WindowInfo candidate in new[] { reply.primary, reply.secondary, reply.additional })
+                    if (ValidMultiWindow(candidate) && candidate != shortWindow && candidate != longWindow &&
+                        (shortWindow == null || longWindow == null)) { extra = candidate; break; }
             return new ConnectionReply
             {
                 @event = "result", ok = shortWindow != null || longWindow != null,
                 slot = reply == null ? null : reply.slot,
                 identity = reply == null ? null : reply.identity,
+                planFromBinding = reply != null && reply.planFromBinding,
+                genericPro = reply != null && reply.genericPro,
                 at = reply == null ? 0 : reply.at,
-                primary = shortWindow, secondary = longWindow,
+                primary = shortWindow, secondary = longWindow, additional = extra,
                 resetCredits = reply == null ? null : reply.resetCredits,
                 code = shortWindow == null && longWindow == null ? "no_quota_data" : null
             };
@@ -3328,6 +3543,7 @@ namespace QuotaTrayApp
         internal static string MultiCountdown(double reset)
         {
             if (double.IsNaN(reset) || double.IsInfinity(reset) || reset <= 0 || reset > 253402300799) return "?";
+            if (reset <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return QuotaWindowText.Text("核对中", "確認中", "checking");
             string text = CountdownTray(reset);
             return L.Lang == "zh" ? text.Replace("后恢复", "后").Replace(" ", "") : text;
         }
@@ -3335,6 +3551,8 @@ namespace QuotaTrayApp
         internal static string MultiTooltipCountdown(double reset)
         {
             if (double.IsNaN(reset) || double.IsInfinity(reset) || reset <= 0 || reset > 253402300799) return L.Lang == "zh" ? L.T("恢复时间未知") : CountdownTray(0);
+            if (reset <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                return QuotaWindowText.Text("已到恢复时间，正在核对", "リセットを確認中", "Checking reset");
             return L.Lang == "zh" ? Countdown(reset) : CountdownTray(reset);
         }
 
@@ -3361,7 +3579,14 @@ namespace QuotaTrayApp
 
         internal static bool KeepCachedQuotaDetails(string error)
         {
-            return error == "server_error" || error == "timeout" || error == "rate_limited" || error == "codex_transport_closed";
+            return error == "server_error" || error == "timeout" || error == "rate_limited" || error == "codex_transport_closed" ||
+                error == "network_unavailable" || error == "awaiting_reconnect" || error == "refresh_delayed" || error == "window_unavailable";
+        }
+
+        internal static bool CanShowCachedCountdown(WindowInfo window, string error)
+        {
+            return window != null && KeepCachedQuotaDetails(error) &&
+                window.resetsAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds() && window.resetsAt <= 253402300799d;
         }
 
         internal static bool SuggestCheckingNetwork(string error)
@@ -3385,29 +3610,6 @@ namespace QuotaTrayApp
                 QuotaReadStatus(error));
             if (reason != L.T("更新失败")) text += " · " + reason;
             return text + (SuggestCheckingNetwork(error) ? " · " + L.T("请检查网络") : "") + " · " + QuotaLastSuccess(lastSuccess);
-        }
-
-        private void LoadMultiView(ConnectionReply reply, string label, string error, DateTime success)
-        {
-            WindowInfo shortWindow, longWindow;
-            MultiWindows(reply, out shortWindow, out longWindow);
-            hasData = shortWindow != null || longWindow != null;
-            primaryUsed = shortWindow == null ? -1 : shortWindow.used;
-            primaryReset = shortWindow == null ? 0 : shortWindow.resetsAt;
-            secondaryUsed = longWindow == null ? -1 : longWindow.used;
-            secondaryReset = longWindow == null ? 0 : longWindow.resetsAt;
-            secondaryDays = longWindow == null ? 7 : Math.Max(1, (int)Math.Round(longWindow.windowMins / 1440));
-            plan = reply == null || reply.identity == null ? "" : reply.identity.plan;
-            viewAccountLabel = label ?? "";
-            viewAccountSlot = reply == null ? null : reply.slot;
-            lastError = error ?? "";
-            lastOkAt = success;
-        }
-
-        internal void ShowMultiDetail(ConnectionReply reply, string label, string error, DateTime lastSuccess)
-        {
-            LoadMultiView(reply, label, error, lastSuccess);
-            ShowDetail();
         }
 
         internal void SyncMultiDesktop(ConnectionReply reply)
@@ -3446,7 +3648,6 @@ namespace QuotaTrayApp
             bool failed = error != null && error != "not_checked";
             if (reply != null)
             {
-                bool keepDetails = KeepCachedQuotaDetails(error);
                 bool longExhausted = false;
                 foreach (WindowInfo w in new WindowInfo[] { reply.primary, reply.secondary })
                     if (w != null && QuotaWindow.IsLong(w.windowMins) && QuotaWindow.IsExhausted(w.used) &&
@@ -3457,12 +3658,12 @@ namespace QuotaTrayApp
                     if (w == null) continue;
                     bool isLong = QuotaWindow.IsLong(w.windowMins);
                     string windowError = freshness == null ? null : freshness.ErrorFor(isLong);
-                    bool historical = !failed && windowError != null;
-                    bool showDetails = !historical && (!failed || (keepDetails &&
-                        !MultiAccountController.WindowExpired(w, DateTime.UtcNow)));
+                    bool keepDetails = CanShowCachedCountdown(w, failed ? error : windowError);
+                    bool historical = !failed && windowError != null && !keepDetails;
+                    bool showDetails = keepDetails || (!failed && !historical);
                     rows.Add(new QuotaTipLine
                     {
-                        Label = isLong ? L.F("{0} 天", QuotaWindow.Days(w.windowMins)) : L.T("5 小时"),
+                        Label = QuotaWindowText.Title(w),
                         Remaining = QuotaWindow.Remaining(w.used),
                         RoundedZero = QuotaWindow.RoundsToZeroRemaining(w.used),
                         Detail = showDetails ? MultiTooltipCountdown(w.resetsAt) :
@@ -3472,6 +3673,11 @@ namespace QuotaTrayApp
                         Activity = showDetails && activities != null ? activities.For(isLong) : null
                     });
                 }
+            }
+            if (failed && rows.Count > 0 && failureCount > 0 && failureCount < MultiAccountController.RefreshFailureNoticeThreshold)
+            {
+                foreach (var row in rows)
+                    if (row.Detail == null) row.Detail = QuotaLastSuccess(lastSuccess);
             }
             if (failed && failureCount >= MultiAccountController.RefreshFailureNoticeThreshold)
             {
@@ -3543,19 +3749,28 @@ namespace QuotaTrayApp
                 ShowBalloon(L.T("账号连接"), L.T("请先关闭账号连接窗口。"));
                 return;
             }
-            using (CodexLocateForm f = new CodexLocateForm(settings.codexPath))
+            string effectivePath = queryRuntime.EffectiveCodex;
+            using (CodexLocateForm f = new CodexLocateForm(effectivePath ?? settings.codexPath, effectivePath != null &&
+                !String.IsNullOrEmpty(settings.codexPath) && !File.Exists(settings.codexPath)))
             {
                 if (f.ShowDialog(fromConnections ? accountForm : null) != DialogResult.OK) return;
+                string oldPath = settings.codexPath;
+                bool oldLookup = settings.codexLookupAttempted;
                 settings.codexPath = f.SelectedPath;
                 settings.codexLookupAttempted = true;
-                settings.Save(root);
+                if (!settings.Save(root))
+                {
+                    settings.codexPath = oldPath;
+                    settings.codexLookupAttempted = oldLookup;
+                    ShowBalloon(L.T("设置失败"), L.T("保存失败，请重试。"));
+                    return;
+                }
                 nodeExe = FindNode(settings.codexPath);
                 if (fromConnections && accountForm != null) accountForm.SetCodexPath(settings.codexPath, nodeExe);
                 else queryRuntime.Configure(settings.codexPath, nodeExe);
                 Log("手动识别 Codex：" + settings.codexPath);
                 if (multiAccounts == null) RestartMultiAccounts();
                 else multiAccounts.ReloadBindings(true);
-                refreshNow.Set();
             }
         }
 
@@ -3565,10 +3780,11 @@ namespace QuotaTrayApp
             L.Lang = L.Guess(settings.language);
         }
 
-        private void SetLanguage(string v)
+        private bool SetLanguage(string v)
         {
+            string old = settings.language;
             settings.language = v;
-            settings.Save(root);
+            if (!settings.Save(root)) { settings.language = old; return false; }
             ApplyLanguageSetting();
             if (trayMenu != null)
             {
@@ -3578,37 +3794,16 @@ namespace QuotaTrayApp
             }
             ApplyLanguage();
             Log("语言 -> " + v);
+            return true;
         }
 
         // 就地换掉所有菜单文字，不重建菜单
         private void ApplyLanguage()
         {
-            if (menuRefresh == null) return;
-            menuRefresh.Text = L.T("刷新");
-            menuDetail.Text = L.T("额度详情");
-            menuNotify.Text = L.T("额度提醒");
-            menuLevels[0].Text = L.T("关闭提醒");
-            menuLevels[1].Text = L.T("低档");
-            menuLevels[2].Text = L.T("中档");
-            menuLevels[3].Text = L.T("高档");
-            // 悬停在某一档上才说明它什么时候弹，菜单本身保持干净
-            menuLevels[0].ToolTipText = L.T("不弹任何提醒");
-            menuLevels[1].ToolTipText = L.T("剩 25% 和 10% 时各提醒一次") + "\r\n" + L.T("7 天额度固定剩 25%、10%");
-            menuLevels[2].ToolTipText = L.T("剩 75%、25%、10% 时各提醒一次") + "\r\n" + L.T("7 天额度固定剩 25%、10%");
-            menuLevels[3].ToolTipText = L.T("剩 75%、50%、25%、10% 时各提醒一次") + "\r\n" + L.T("7 天额度固定剩 25%、10%");
-            menuAutoStart.Text = L.T("开机自启动");
-            menuShortcut.Text = L.T("创建桌面快捷方式");
-            menuExit.Text = L.T("退出");
-            menuLang.Text = L.T("语言");
-            menuAccounts.Text = L.T("账号");
-            menuDisplay.Text = L.T("设置");
-            menuLangItems[0].Text = L.T("自动");
-            menuLangItems[1].Text = "中文";
-            menuLangItems[2].Text = "日本語";
-            menuLangItems[3].Text = "English";
-            UpdateAutoStartItem(menuAutoStart);
+            if (trayMenu == null) return;
+            LocalizeTrayMenu(trayMenu);
             if (multiMode && multiAccounts != null) multiAccounts.ApplyLanguage();
-            else UpdateUi();
+            else PublishAccountStatus();
         }
 
         // ---------- 额度提醒 ----------
@@ -3618,116 +3813,16 @@ namespace QuotaTrayApp
             accountToasts.RemoveQuotaTiers(null);
             if (multiAccounts != null)
                 foreach (string slot in new[] { "a", "b", "c", "d", "e" }) multiAccounts.ResetReminder(slot);
-            notifyTiered = null;
-            notifyFixed = null;
             Log("全局额度提醒档位 -> " + settings.Key());
             return true;
-        }
-
-        private void EnsureNotifiers(bool singleWindow)
-        {
-            int[] tier = singleWindow ? NotifyRules.LongTier(settings.notifyLevel) : NotifyRules.Tier(settings.notifyLevel);
-            string tag = singleWindow ? "long" : "short";
-            if (notifyTiered == null || notifyTiered.name != tag || !SameThresholds(notifyTiered.thresholds, tier))
-            {
-                notifyTiered = new NotifyWindow();
-                notifyTiered.name = tag;
-                notifyTiered.thresholds = tier;
-            }
-            int[] longTier = NotifyRules.LongTier(settings.notifyLevel);
-            if (notifyFixed == null || !SameThresholds(notifyFixed.thresholds, longTier))
-            {
-                notifyFixed = new NotifyWindow();
-                notifyFixed.name = "long";
-                notifyFixed.thresholds = longTier;
-            }
-        }
-
-        private static bool SameThresholds(int[] a, int[] b)
-        {
-            if (a == null || b == null || a.Length != b.Length) return false;
-            for (int i = 0; i < a.Length; i++)
-            {
-                if (a[i] != b[i]) return false;
-            }
-            return true;
-        }
-
-        // 一次采样后统一判定。档位只管"阶梯窗口"：
-        //   Plus —— 5 小时额度按档位；7 天额度固定两刀（剩余 25%、剩余 10%）
-        //   Pro  —— 只有 7 天额度，按档位
-        private void EvaluateNotify()
-        {
-            if (!hasData) return;
-            if (secondaryUsed >= 0 && secondaryDays >= 1)
-            {
-                if (dailyPace == null) dailyPace = DailyPaceTracker.Load(root);
-                DailyPaceDecision pace = dailyPace.Evaluate(null, settings.dailyPaceDefault,
-                    secondaryUsed, secondaryReset, DateTimeOffset.UtcNow);
-                if (pace.Triggered)
-                    accountToasts.Enqueue(L.T("额度显示器"), NotifyRules.DailyPaceBody(), DailyPaceSound);
-            }
-            if (settings.notifyLevel < 0) return;
-            bool singleWindow = primaryUsed < 0;
-            EnsureNotifiers(singleWindow);
-
-            if (singleWindow)
-            {
-                if (secondaryUsed < 0) return;
-                int t = notifyTiered.Fire(secondaryUsed, secondaryReset);
-                if (notifyTiered.Recovered) NotifyRecovered(secondaryDays);
-                else if (notifyTiered.Exhausted) NotifyExhausted(L.F("{0} 天", secondaryDays), "notify-7d-empty.wav");
-                else if (t > 0) NotifyQuota(L.F("{0} 天", secondaryDays), secondaryUsed, secondaryReset, t);
-                return;
-            }
-
-            if (primaryUsed >= 0)
-            {
-                int t = notifyTiered.Fire(primaryUsed, primaryReset);
-                if (notifyTiered.Recovered) NotifyRecovered(0);
-                else if (notifyTiered.Exhausted) NotifyExhausted(L.T("5 小时"), "notify-5h-empty.wav");
-                else if (t > 0) NotifyQuota(L.T("5 小时"), primaryUsed, primaryReset, t);
-            }
-            if (secondaryUsed >= 0)
-            {
-                int t = notifyFixed.Fire(secondaryUsed, secondaryReset);
-                if (notifyFixed.Recovered) NotifyRecovered(secondaryDays);
-                else if (notifyFixed.Exhausted) NotifyExhausted(L.F("{0} 天", secondaryDays), "notify-7d-empty.wav");
-                else if (t > 0) NotifyQuota(L.F("{0} 天", secondaryDays), secondaryUsed, secondaryReset, t);
-            }
-        }
-
-        private void NotifyQuota(string windowName, double used, double reset, int threshold)
-        {
-            int remain = 100 - (int)Math.Round(used);
-            if (remain < 0) remain = 0;
-            if (remain > 100) remain = 100;
-            bool lastCall = threshold >= 90;
-            string body = L.F(lastCall ? "{0}额度只剩 {1}%｜{2}" : "{0}额度还剩 {1}%｜{2}",
-                windowName, remain, Countdown(reset));
-            ShowToast(L.T("额度提醒"), body, "notify.wav");
-            Log("额度提醒 -> " + body);
-        }
-
-        // 用光了：文案和提示音都单独一套
-        private void NotifyExhausted(string windowName, string soundFile)
-        {
-            string body = L.F("{0}额度已耗尽", windowName);
-            ShowToast(L.T("额度提醒"), body, soundFile);
-            Log("额度耗尽 -> " + body);
-        }
-
-        private void NotifyRecovered(int days)
-        {
-            if (!NotifyRules.CanShowRecovery(plan, days)) return;
-            accountToasts.Enqueue(L.T("额度显示器"), NotifyRules.RecoveryBody(days), RecoverySound);
         }
 
         internal const string NoSound = "";
 
         // 自绘弹窗，按设置决定是否在滑入时播放提示音
         private void ShowToast(string title, string body, string soundFile, string slot = null, string emailMask = null,
-            int? dailyPaceRemaining = null, bool updateNotice = false, QuotaActivity activity = null, Action enteredWorkArea = null)
+            int? dailyPaceRemaining = null, bool updateNotice = false, QuotaActivity activity = null, Action enteredWorkArea = null,
+            PendingQuotaNotice pending = null)
         {
             try
             {
@@ -3738,11 +3833,14 @@ namespace QuotaTrayApp
                 }
                 toast = new ToastForm(title, body, slot, emailMask, dailyPaceRemaining, updateNotice, activity: activity);
                 toast.EnteredWorkArea = enteredWorkArea;
+                if (pending != null) toast.Disposed += delegate { pending.Cancel(); };
                 if (soundFile != NoSound) AttachToastSound(toast, root, soundFile, Log, settings.notifySound, settings.notifyVolume);
                 toast.Show();
             }
             catch (Exception ex)
             {
+                if (pending != null) pending.Cancel();
+                if (toast != null) { try { toast.Dispose(); } catch { } toast = null; }
                 Log("弹窗失败：" + ex.Message);
             }
         }
@@ -3849,9 +3947,9 @@ namespace QuotaTrayApp
                 string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
                 if (!string.IsNullOrEmpty(exeDir) && Directory.Exists(exeDir))
                 {
-                    string probe = Path.Combine(exeDir, ".write-test");
-                    File.WriteAllText(probe, "1");
-                    File.Delete(probe);
+                    string probe = Path.Combine(exeDir, ".quota-write-" + Guid.NewGuid().ToString("N"));
+                    using (var test = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+                        test.WriteByte(1);
                     return exeDir;
                 }
             }
@@ -3861,29 +3959,6 @@ namespace QuotaTrayApp
                 "CodexQuotaTray");
             try { Directory.CreateDirectory(appData); } catch { }
             return appData;
-        }
-
-        // quota.js 编译时用 /resource 打进 exe 里了。文件不在就解出来，
-        // 这样别人只需要一个 exe，不用再带一个 .js。
-        private void EnsureQuotaJs()
-        {
-            try
-            {
-                if (File.Exists(quotaJs)) return;
-                var asm = System.Reflection.Assembly.GetExecutingAssembly();
-                using (var s = asm.GetManifestResourceStream("quota.js"))
-                {
-                    if (s == null) return;
-                    using (var fs = File.Create(quotaJs))
-                    {
-                        s.CopyTo(fs);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                try { Log("释放内嵌 quota.js 失败：" + ex.Message); } catch { }
-            }
         }
 
         // 找 node：便携目录 → 系统装的 → Codex 自带的运行时（装了 Codex 就一定有）
@@ -3930,223 +4005,288 @@ namespace QuotaTrayApp
             return "node.exe";
         }
 
-        // ---------- 后台线程：定期查询 ----------
-        private void WorkerLoop()
+        // Publish completed ICO files only. Never tell the shell to use an
+        // incomplete image, the generic executable icon or another account.
+        private volatile string taskbarIconPath;
+        private event Action<string> publishTaskbarIcon;
+        private string publishedIcon;
+
+        private void BindTaskbarIcon(Form window)
         {
-            // 所有真实读取统一经过已确认绑定的账号控制器。
-            // 未绑定或用户取消时，不能退回隐式读取Codex当前登录。
-            stopWorker.WaitOne();
+            string current = null;
+            Action<string> apply = delegate(string icon)
+            {
+                if (window.IsDisposed || !window.IsHandleCreated || icon == current) return;
+                try
+                {
+                    TaskbarIdentity.Apply(window.Handle, icon, Application.ExecutablePath);
+                    current = icon;
+                }
+                catch (COMException e) { Log("任务栏窗口属性更新失败：" + e.ErrorCode); }
+                catch (EntryPointNotFoundException) { }
+            };
+            publishTaskbarIcon += apply;
+            window.HandleCreated += delegate { current = null; apply(taskbarIconPath); };
+            window.FormClosed += delegate { publishTaskbarIcon -= apply; apply(null); };
+            apply(taskbarIconPath);
         }
 
-        private QuotaResult Query()
+        private readonly PinnedGaugeHost pinnedGauge = new PinnedGaugeHost();
+        private readonly string taskbarFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        private Action checkPins;
+        private int pinTick;
+        private volatile bool hasPin;
+        private DateTime pinDirectoryStamp, implicitDirectoryStamp;
+        private readonly string implicitFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            @"Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts");
+        private string pinPath, pinKey;
+        private DateTime pinStamp;
+        private DesktopIconStorage pinStorage;
+
+        // A pin may be added or removed without a quota change. Never enqueue
+        // an old gauge in place of a pending desktop update.
+        private void PumpPins()
         {
-            var r = new QuotaResult();
+            if (checkPins == null) return;
+            string icon = taskbarIconPath;
+            if (icon != null && publishedIcon != icon)
+            {
+                if (publishTaskbarIcon != null) publishTaskbarIcon(icon);
+                publishedIcon = icon;
+            }
+            if (pinTick++ % 3 == 0) desktopUpdates.Submit(checkPins, true);
+            if (hasPin) pinnedGauge.Show(windowIconKey, pinRenderer);
+            else pinnedGauge.Hide();
+        }
+
+        private Func<int, Bitmap> pinRenderer;
+
+        private void CheckPinnedShortcut(double p, double s, string plan, string key)
+        {
             try
             {
-                if (!File.Exists(quotaJs))
-                {
-                    r.error = L.T("找不到 quota.js");
-                    return r;
-                }
-                var psi = new ProcessStartInfo(nodeExe, "\"" + quotaJs + "\"");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
-                // 认到的 codex.exe 直接告诉 quota.js，省得它自己再猜一次
-                if (!string.IsNullOrEmpty(settings.codexPath) && File.Exists(settings.codexPath))
-                {
-                    psi.EnvironmentVariables["CODEX_CLI_PATH"] = settings.codexPath;
-                }
+                if (desktopUpdates.IsStopped) return;
+                DateTime stamp = Directory.GetLastWriteTimeUtc(taskbarFolder);
+                DateTime implicitStamp = Directory.GetLastWriteTimeUtc(implicitFolder);
+                if (pinDirectoryStamp == stamp && implicitDirectoryStamp == implicitStamp && pinKey == key &&
+                    (pinPath == null || (hasPin && File.Exists(pinPath) && File.GetLastWriteTimeUtc(pinPath) == pinStamp))) return;
 
-                using (var p = Process.Start(psi))
+                string executable = Application.ExecutablePath;
+                string path = FindPinnedShortcut(taskbarFolder, executable, HasLiveAppId)
+                    ?? FindImplicitShortcut(implicitFolder, executable, HasLiveAppId);
+                hasPin = path != null;
+                if (path == null && (desktopIconKey != key || taskbarIconPath == null))
                 {
-                    string outp = p.StandardOutput.ReadToEnd();
-                    p.StandardError.ReadToEnd();
-                    if (!p.WaitForExit(20000))
-                    {
-                        try { p.Kill(); } catch { }
-                        r.error = L.T("查询超时");
-                        return r;
-                    }
-                    string line = outp.Trim();
-                    if (line.Length == 0)
-                    {
-                        r.error = L.T("查询无输出");
-                        return r;
-                    }
-                    var ser = new JavaScriptSerializer();
-                    var parsed = ser.Deserialize<QuotaResult>(line);
-                    if (parsed == null)
-                    {
-                        r.error = L.T("返回格式异常");
-                        return r;
-                    }
-                    return parsed;
+                    // Pinning must also work when the user removed the desktop link.
+                    if (pinStorage == null) pinStorage = new DesktopIconStorage(root);
+                    string icon = pinStorage.Select(p, s, plan, key, delegate { return !desktopUpdates.IsStopped; });
+                    if (icon == null) return;
+                    taskbarIconPath = icon;
                 }
+                if (path != null)
+                {
+                    DateTime modified = File.GetLastWriteTimeUtc(path);
+                    string linked = AccessDesktopShortcutIcon(path, executable, modified, null, null, HasLiveAppId);
+                    if (linked == null) { hasPin = false; return; }
+                    if (pinStorage == null) pinStorage = new DesktopIconStorage(root);
+                    string icon = desktopIconKey == key && pinStorage.Restore(currentDesktopIco) == key ? currentDesktopIco : null;
+                    if (icon == null && pinStorage.Restore(linked) != key)
+                    {
+                        icon = pinStorage.Select(p, s, plan, key, delegate { return !desktopUpdates.IsStopped &&
+                            File.Exists(path) && File.GetLastWriteTimeUtc(path) == modified; });
+                        if (icon == null) return;
+                    }
+                    if (icon != null && !String.Equals(icon, linked, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (AccessDesktopShortcutIcon(path, executable, modified, icon, desktopUpdates, HasLiveAppId) == null) return;
+                        SHChangeNotify(0x2000, 0x0005, path, IntPtr.Zero);
+                    }
+                    taskbarIconPath = icon ?? linked;
+                    pinStamp = File.GetLastWriteTimeUtc(path);
+                }
+                implicitDirectoryStamp = implicitStamp;
+                pinDirectoryStamp = stamp;
+                pinPath = path;
+                pinKey = key;
             }
             catch (Exception ex)
             {
-                r.error = ex.Message;
-                return r;
+                hasPin = false;
+                Log("固定图标同步失败：" + ex.Message);
             }
         }
 
-        // ---------- UI 线程：取结果并刷新显示 ----------
-        private void PumpResults()
+        internal static bool HasLiveAppId(string path)
         {
-            if (multiMode)
+            Type type = Type.GetTypeFromProgID("Shell.Application");
+            if (type == null) return false;
+            object shell = Activator.CreateInstance(type), folder = null, item = null;
+            try
             {
-                lock (gate) { pending = null; hasPending = false; }
-                return;
+                folder = type.InvokeMember("NameSpace", BindingFlags.InvokeMethod, null, shell, new object[] { Path.GetDirectoryName(path) });
+                if (folder == null) return false;
+                item = folder.GetType().InvokeMember("ParseName", BindingFlags.InvokeMethod, null, folder, new object[] { Path.GetFileName(path) });
+                return item != null && Program.LiveTaskbarId.Equals(item.GetType().InvokeMember("ExtendedProperty",
+                    BindingFlags.InvokeMethod, null, item, new object[] { "System.AppUserModel.ID" }));
             }
-            QuotaResult r = null;
-            lock (gate)
+            finally
             {
-                if (hasPending)
-                {
-                    r = pending;
-                    pending = null;
-                    hasPending = false;
-                }
+                if (item != null) Marshal.ReleaseComObject(item);
+                if (folder != null) Marshal.ReleaseComObject(folder);
+                Marshal.ReleaseComObject(shell);
             }
-            if (r == null) return;
-
-            if (!r.ok)
-            {
-                lastError = string.IsNullOrEmpty(r.error) ? L.T("查询失败，稍后重试") : TranslateQuotaError(r.error);
-                // 掉线了（换机器、重装 Codex、路径变了）就再给一次识别机会
-                if (!locateShown && lastError.IndexOf("codex.exe", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    needLocate = true;
-                }
-                Log("查询失败：" + lastError);
-                if (!hasData) UpdateUi();
-                return;
-            }
-
-            lastError = "";
-            hasData = true;
-            plan = r.plan == null ? "" : r.plan;
-
-            if (r.primary != null && r.primary.used >= 0)
-            {
-                // 只有"确实是个短窗口"才当 5 小时额度用。
-                // PRO 100/200/500 官方说明没有 5 小时限额；万一它的 primary 其实是周额度
-                // （窗口长度超过 1 天），这里要能识别出来，否则上下两段会显示同一个数字。
-                if (QuotaWindow.IsLong(r.primary.windowMins))
-                {
-                    primaryUsed = -1;
-                }
-                else
-                {
-                    primaryUsed = r.primary.used;
-                    primaryReset = r.primary.resetsAt;
-                }
-            }
-
-            // 7 天额度变化慢，每 5 分钟才更新一次显示
-            bool needSecondary = secondaryShownAt == DateTime.MinValue ||
-                (DateTime.UtcNow - secondaryShownAt).TotalSeconds >= SecondaryEverySec;
-            if (needSecondary && r.secondary != null && r.secondary.used >= 0)
-            {
-                secondaryUsed = r.secondary.used;
-                secondaryReset = r.secondary.resetsAt;
-                if (r.secondary.windowMins > 0)
-                    secondaryDays = (int)Math.Round(r.secondary.windowMins / 1440.0);
-                secondaryShownAt = DateTime.UtcNow;
-            }
-
-            // 兜底：有些返回结构会把唯一的周额度放在 primary、secondary 留空。
-            // 不补这一手，Pro 会显示成"不限制 + 暂无数据"，等于什么都看不见。
-            if (secondaryUsed < 0 && r.primary != null && r.primary.used >= 0 && QuotaWindow.IsLong(r.primary.windowMins))
-            {
-                secondaryUsed = r.primary.used;
-                secondaryReset = r.primary.resetsAt;
-                secondaryDays = (int)Math.Round(r.primary.windowMins / 1440.0);
-                secondaryShownAt = DateTime.UtcNow;
-            }
-
-            lastOkAt = DateTime.Now;
-
-            // 记下两个窗口的实际长度：PRO 系列本来就没有 5 小时档，
-            // 万一哪天返回结构变了，翻日志能直接看出来。
-            string winKey = "plan=" + plan
-                + " primary=" + (r.primary == null ? "null" : r.primary.windowMins + "min")
-                + " secondary=" + (r.secondary == null ? "null" : r.secondary.windowMins + "min");
-            if (winKey != lastWindows)
-            {
-                lastWindows = winKey;
-                Log("额度窗口：" + winKey);
-            }
-
-            string key = ((int)primaryUsed) + "/" + ((int)secondaryUsed);
-            if (key != lastLogged)
-            {
-                Log("额度更新：5小时=" + ((int)primaryUsed) + "% 7天=" + ((int)secondaryUsed) + "%");
-                lastLogged = key;
-            }
-
-            UpdateUi();
-            UpdateDesktopIcon(primaryUsed, secondaryUsed, plan);
-            EvaluateNotify();
         }
 
-        // ---------- 让桌面快捷方式的图标跟着托盘一起动 ----------
-        // 原理：把当前百分比渲染成新的 .ico，改写快捷方式的 IconLocation 指过去，
-        // 再让 Shell 刷新那一个图标。两个要点：
-        //   ① 每次用新文件名（Explorer 按路径缓存图标，同路径覆盖内容它经常不认）；
-        //      文件名里带本次运行时刻，避免重启后撞上旧缓存；
-        //   ② 只有百分比真的变了才写，避免白折腾和桌面闪。
+        // A window with explicit relaunch properties gets its shell-managed
+        // shortcut in an app-specific folder, even while unpinned.
+        internal static string FindImplicitShortcut(string folder, string executable, Func<string, bool> matchesId)
+        {
+            if (!Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return null;
+            foreach (string directory in Directory.EnumerateDirectories(folder))
+            {
+                if (!File.Exists(Path.Combine(directory, "Codex Quota Tray.lnk"))) continue;
+                string path = FindPinnedShortcut(directory, executable, matchesId);
+                if (path != null) return path;
+            }
+            return null;
+        }
+
+        internal static string FindPinnedShortcut(string folder, string executable, Func<string, bool> matchesId)
+        {
+            if (!Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return null;
+            foreach (string path in Directory.EnumerateFiles(folder, "*.lnk"))
+            {
+                if (!String.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    if (AccessDesktopShortcutIcon(path, executable, File.GetLastWriteTimeUtc(path), null, null, matchesId) != null) return path;
+                }
+                catch (TargetInvocationException) { }
+                catch (COMException) { }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return null;
+        }
+
+        private void StopDesktopUpdates()
+        {
+            desktopUpdates.Stop();
+            pinnedGauge.Dispose();
+        }
+
+        // 窗口图标属于 UI 线程。桌面文件和快捷方式由独立 STA 串行处理。
         private void UpdateDesktopIcon(double pUsed, double sUsed, string gaugePlan)
         {
             if (noDesktopTouch || accountDiscoveryPending) return;
             try { UpdateWindowGauge(pUsed, sUsed, gaugePlan); }
             catch (Exception ex) { Log("任务栏图标同步失败：" + ex.Message); }
+            Action pins = checkPins;
+            desktopUpdates.Submit(delegate
+            {
+                ApplyDesktopIcon(pUsed, sUsed, gaugePlan);
+                if (pins != null) pins();
+            });
+        }
+
+        private void ApplyDesktopIcon(double pUsed, double sUsed, string gaugePlan)
+        {
             try
             {
-                // 关闭开关：程序目录里放一个 disable-desktop-icon.txt 就不动桌面图标
-                if (File.Exists(Path.Combine(root, "disable-desktop-icon.txt"))) return;
-                string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Application.ExecutablePath);
+                if (desktopUpdates.IsStopped || File.Exists(Path.Combine(root, "disable-desktop-icon.txt"))) return;
+                bool single = (pUsed >= 0) != (sUsed >= 0);
+                string key = DesktopGaugeKey(pUsed, sUsed, single, single && IsProGaugePlan(gaugePlan));
+                if (key == desktopIconKey && File.Exists(desktopIconLink) &&
+                    File.GetLastWriteTimeUtc(desktopIconLink) == desktopLinkStampUtc &&
+                    desktopIconStorage.Restore(currentDesktopIco) == key) return;
+
+                string executable = Application.ExecutablePath;
+                string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), executable);
                 if (lnkPath == null) return;
-                string cachedKey = string.Equals(lnkPath, desktopIconLink, StringComparison.OrdinalIgnoreCase) ? desktopIconKey : null;
-                string icoPath = Path.Combine(root,
-                    "desktop-icon-" + desktopIconRunTag + "-" + (desktopIconSeq + 1) + ".ico");
-                string key = WriteDesktopGaugeIfChanged(icoPath, pUsed, sUsed, gaugePlan, cachedKey);
-                if (key == null) return;
-                desktopIconSeq++;
-
-                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                if (shellType == null) return;
-
-                object sh = Activator.CreateInstance(shellType);
-                try
+                DateTime stamp = File.GetLastWriteTimeUtc(lnkPath);
+                string linkedIco = AccessDesktopShortcutIcon(lnkPath, executable, stamp, null, null);
+                string linkedKey = desktopIconStorage.Restore(linkedIco);
+                string icoPath = linkedIco;
+                if (linkedKey != key)
                 {
-                    object lnk = shellType.InvokeMember("CreateShortcut",
-                        BindingFlags.InvokeMethod, null, sh, new object[] { lnkPath });
-                    Type lt = lnk.GetType();
-                    lt.InvokeMember("IconLocation", BindingFlags.SetProperty,
-                        null, lnk, new object[] { icoPath + ",0" });
-                    lt.InvokeMember("Save", BindingFlags.InvokeMethod, null, lnk, null);
-                    Marshal.ReleaseComObject(lnk);
+                    if (desktopUpdates.IsStopped) return;
+                    icoPath = desktopIconStorage.Select(pUsed, sUsed, gaugePlan, key, delegate
+                    {
+                        return !desktopUpdates.IsStopped && File.Exists(lnkPath) && File.GetLastWriteTimeUtc(lnkPath) == stamp;
+                    });
+                    if (icoPath == null) return;
+                    if (AccessDesktopShortcutIcon(lnkPath, executable, stamp, icoPath, desktopUpdates) == null) return;
+                    if (desktopUpdates.IsStopped) return;
+                    stamp = File.GetLastWriteTimeUtc(lnkPath);
+                    if (!String.Equals(AccessDesktopShortcutIcon(lnkPath, executable, stamp, null, null),
+                        icoPath, StringComparison.OrdinalIgnoreCase) || desktopUpdates.IsStopped) return;
+                    SHChangeNotify(0x2000, 0x0005, icoPath, IntPtr.Zero);
+                    SHChangeNotify(0x2000, 0x0005, lnkPath, IntPtr.Zero);
+                    Log("桌面图标已同步：" + key + "（" + Path.GetFileName(icoPath) + "）");
                 }
-                finally
-                {
-                    Marshal.ReleaseComObject(sh);
-                }
-
                 desktopIconKey = key;
                 desktopIconLink = lnkPath;
-                SHChangeNotify(0x2000, 0x0005, lnkPath, IntPtr.Zero);
-                Log("桌面图标已同步：" + key + "（" + Path.GetFileName(icoPath) + "）");
-                SaveDesktopIconState(key, icoPath);
-                CleanupOldDesktopIcons();
+                currentDesktopIco = icoPath;
+                taskbarIconPath = icoPath;
+                desktopLinkStampUtc = stamp;
             }
             catch (Exception ex)
             {
                 Log("桌面图标同步失败：" + ex.Message);
+            }
+        }
+
+        internal sealed class DesktopUpdateQueue
+        {
+            private readonly object gate = new object();
+            private volatile bool stopped;
+            private Thread thread;
+            private Action pending;
+
+            internal bool IsStopped { get { return stopped; } }
+
+            internal void Submit(Action work, bool onlyIfIdle = false)
+            {
+                lock (gate)
+                {
+                    if (stopped || (onlyIfIdle && pending != null)) return;
+                    pending = work;
+                    if (thread == null)
+                    {
+                        var worker = new Thread(Run) { IsBackground = true, Name = "Desktop icon updates" };
+                        worker.SetApartmentState(ApartmentState.STA);
+                        worker.Start();
+                        thread = worker;
+                    }
+                    Monitor.Pulse(gate);
+                }
+            }
+
+            internal void Stop()
+            {
+                lock (gate)
+                {
+                    stopped = true;
+                    pending = null;
+                    Monitor.Pulse(gate);
+                }
+            }
+
+            private void Run()
+            {
+                while (true)
+                {
+                    Action work;
+                    lock (gate)
+                    {
+                        while (!stopped && pending == null) Monitor.Wait(gate);
+                        if (stopped) return;
+                        work = pending;
+                        pending = null;
+                    }
+                    if (!stopped) work();
+                }
             }
         }
 
@@ -4185,14 +4325,16 @@ namespace QuotaTrayApp
             string key = DesktopGaugeKey(pUsed, sUsed, single, mirror);
             if (key == windowIconKey) return;
             Icon next;
-            using (Bitmap frame = RenderShortcutGauge(32, Math.Max(0, pUsed), Math.Max(0, single && sUsed < 0 ? pUsed : sUsed),
-                single, hasQuota, mirror, true))
-                next = CopyBitmapIcon(frame);
+            Func<int, Bitmap> render = size => RenderShortcutGauge(size, Math.Max(0, pUsed),
+                Math.Max(0, single && sUsed < 0 ? pUsed : sUsed), single, hasQuota, mirror, true);
+            using (Bitmap frame = render(32)) next = CopyBitmapIcon(frame);
             if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.Icon = next;
             if (accountForm != null && !accountForm.IsDisposed) accountForm.Icon = next;
             if (windowQuotaIcon != null) windowQuotaIcon.Dispose();
             windowQuotaIcon = next;
             windowIconKey = key;
+            pinRenderer = render;
+            checkPins = delegate { CheckPinnedShortcut(pUsed, sUsed, plan, key); };
         }
 
         internal static string WriteDesktopGaugeIfChanged(string path, double pUsed, double sUsed, string plan, string cachedKey)
@@ -4203,8 +4345,17 @@ namespace QuotaTrayApp
             // 配色更新后，即使额度未变化也重绘桌面图标。
             string key = DesktopGaugeKey(pUsed, sUsed, single, mirror);
             if (key == cachedKey) return null;
-            WriteIco(path, Math.Max(0, pUsed), Math.Max(0, single && sUsed < 0 ? pUsed : sUsed), single, hasQuota, mirror, true);
+            WriteDesktopGauge(path, pUsed, sUsed, plan, null);
             return key;
+        }
+
+        private static void WriteDesktopGauge(string path, double pUsed, double sUsed, string plan, Stream output)
+        {
+            bool hasQuota = pUsed >= 0 || sUsed >= 0;
+            bool single = hasQuota && (pUsed < 0 || sUsed < 0);
+            bool mirror = single && IsProGaugePlan(plan);
+            WriteIco(path, Math.Max(0, pUsed), Math.Max(0, single && sUsed < 0 ? pUsed : sUsed),
+                single, hasQuota, mirror, true, FileMode.CreateNew, output);
         }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -4245,65 +4396,25 @@ namespace QuotaTrayApp
             finally { Marshal.ReleaseComObject(shell); }
         }
 
-        // 记下这次用的"数值 key + ico 路径"，供下次启动判断要不要重画
-        private void SaveDesktopIconState(string key, string icoPath)
-        {
-            try
-            {
-                File.WriteAllText(Path.Combine(root, "desktop-icon-state.txt"),
-                    key + "\n" + icoPath + "\n");
-            }
-            catch (Exception ex)
-            {
-                Log("保存桌面图标状态失败：" + ex.Message);
-            }
-        }
-
-        // 启动时读回上次状态。三个条件都满足才认定"可以直接用"：
-        //   ① 上次的 ico 文件还在；② 快捷方式确实还指着它；③ 上次的数值 key 有效。
-        // 满足就把 desktopIconKey 预填成上次的值，于是第一次数据回来若没变就直接 return，
-        // 不写文件、不改 lnk、不通知 Shell —— 桌面完全不动。
+        // 启动时按快捷方式实际指向的图标恢复上次状态。
         private void LoadDesktopIconState()
         {
+            desktopIconStorage = new DesktopIconStorage(root);
+            if (noDesktopTouch || !Directory.Exists(Path.Combine(root, "quota-icons"))) return;
             try
             {
-                string statePath = Path.Combine(root, "desktop-icon-state.txt");
-                if (!File.Exists(statePath)) return;
-
-                string[] parts = File.ReadAllText(statePath).Split('\n');
-                if (parts.Length < 2) return;
-                string key = parts[0].Trim();
-                string ico = parts[1].Trim();
-                if (!key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal) ||
-                    key.Length <= DesktopGaugeCachePrefix.Length + 1 || ico.Length == 0) return;
-                if (!File.Exists(ico)) return;
-
-                string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Application.ExecutablePath);
+                string executable = Application.ExecutablePath;
+                string lnkPath = FindDesktopShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), executable);
                 if (lnkPath == null) return;
-
-                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                if (shellType == null) return;
-                object sh = Activator.CreateInstance(shellType);
-                try
-                {
-                    object lnk = shellType.InvokeMember("CreateShortcut",
-                        BindingFlags.InvokeMethod, null, sh, new object[] { lnkPath });
-                    Type lt = lnk.GetType();
-                    string loc = (string)lt.InvokeMember("IconLocation",
-                        BindingFlags.GetProperty, null, lnk, null);
-                    Marshal.ReleaseComObject(lnk);
-
-                    if (loc == null) return;
-                    string locPath = loc.Split(',')[0].Trim().Trim('"');
-                    if (!string.Equals(locPath, ico, StringComparison.OrdinalIgnoreCase)) return;
-                }
-                finally
-                {
-                    Marshal.ReleaseComObject(sh);
-                }
-
+                DateTime stamp = File.GetLastWriteTimeUtc(lnkPath);
+                string ico = AccessDesktopShortcutIcon(lnkPath, executable, stamp, null, null);
+                string key = desktopIconStorage.Restore(ico, true);
+                if (key == null) return;
                 desktopIconKey = key;
                 desktopIconLink = lnkPath;
+                currentDesktopIco = ico;
+                taskbarIconPath = ico;
+                desktopLinkStampUtc = stamp;
                 RestoreWindowGauge(key);
                 Log("桌面图标沿用上次状态：" + key + "（不重绘）");
             }
@@ -4313,14 +4424,462 @@ namespace QuotaTrayApp
             }
         }
 
+        internal static string AccessDesktopShortcutIcon(string path, string executable, DateTime stamp,
+            string replacement, DesktopUpdateQueue updates, Func<string, bool> matchesId = null)
+        {
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return null;
+            object shell = Activator.CreateInstance(shellType);
+            object link = null;
+            try
+            {
+                link = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+                Type type = link.GetType();
+                string target = (string)type.InvokeMember("TargetPath", BindingFlags.GetProperty, null, link, null);
+                if (!String.Equals(target, executable, StringComparison.OrdinalIgnoreCase) ||
+                    File.GetLastWriteTimeUtc(path) != stamp) return null;
+                if (matchesId != null)
+                {
+                    if (!matchesId(path)) return null;
+                    string args = (string)type.InvokeMember("Arguments", BindingFlags.GetProperty, null, link, null);
+                    if (!String.IsNullOrWhiteSpace(args) && args != "--settings") return null;
+                    string icon = (string)type.InvokeMember("IconLocation", BindingFlags.GetProperty, null, link, null);
+                    if (!String.IsNullOrEmpty(icon) && icon != ",0" &&
+                        !String.Equals(icon, executable + ",0", StringComparison.OrdinalIgnoreCase) &&
+                        !icon.StartsWith(Path.Combine(Path.GetDirectoryName(executable), "quota-icons") + @"\", StringComparison.OrdinalIgnoreCase))
+                        return null;
+                }
+                if (replacement != null)
+                {
+                    type.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link, new object[] { replacement + ",0" });
+                    if ((updates != null && updates.IsStopped) || File.GetLastWriteTimeUtc(path) != stamp ||
+                        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+                    type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+                    return replacement;
+                }
+                string location = (string)type.InvokeMember("IconLocation", BindingFlags.GetProperty, null, link, null);
+                if (String.IsNullOrEmpty(location)) return matchesId != null ? String.Empty : null;
+                int comma = location.LastIndexOf(',');
+                if (comma < 0) return location.Trim().Trim('"');
+                return location.Substring(comma + 1).Trim() == "0" ? location.Substring(0, comma).Trim().Trim('"') : null;
+            }
+            finally
+            {
+                if (link != null) Marshal.ReleaseComObject(link);
+                Marshal.ReleaseComObject(shell);
+            }
+        }
+
+        internal sealed class DesktopIconStorage
+        {
+            // The journal keeps the current link and recent rollback proofs, not the whole image cache.
+            private const int SlotCount = 3;
+            private const string Header = "CodexQuotaTray desktop icon publication 2";
+            private const string StateName = "published.state";
+            private readonly string directory;
+            private string pool;
+            private string unpublishedPool;
+            private string currentIcon;
+
+            private sealed class Proof
+            {
+                internal string Identity;
+                internal string Digest;
+
+                internal bool Matches(Proof other)
+                {
+                    return other != null && Identity == other.Identity && Digest == other.Digest;
+                }
+            }
+
+            private sealed class Entry
+            {
+                internal string Name;
+                internal string Key;
+                internal Proof File;
+            }
+
+            private sealed class State
+            {
+                internal Proof File;
+                internal readonly List<Entry> Entries = new List<Entry>();
+            }
+
+            internal DesktopIconStorage(string root)
+            {
+                directory = Path.GetFullPath(Path.Combine(root, "quota-icons"));
+            }
+
+            internal string Restore(string path, bool allowLegacy = false)
+            {
+                currentIcon = path;
+                try
+                {
+                    string candidate = PoolOf(path);
+                    if (candidate == null) return null;
+                    if (pool == null) pool = candidate;
+
+                    State state = LoadState(candidate);
+                    if (state == null) return null;
+                    pool = candidate;
+                    string name = Path.GetFileName(path);
+                    Proof actual = ReadProof(path);
+                    foreach (Entry entry in state.Entries)
+                        if (SamePath(entry.Name, name) && entry.File.Matches(actual) &&
+                            (allowLegacy || IsContentName(entry))) return entry.Key;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (ArgumentException) { }
+                return null;
+            }
+
+            internal string Select(double primary, double secondary, string plan, string key, Func<bool> canPublish = null)
+            {
+                State state = pool == null ? null : LoadState(pool);
+                if (state == null)
+                {
+                    if (pool == null || !SamePath(pool, unpublishedPool) ||
+                        File.Exists(Path.Combine(pool, StateName)) || Directory.Exists(Path.Combine(pool, StateName)))
+                    {
+                        Directory.CreateDirectory(directory);
+                        if (!IsRegularDirectory(directory)) return null;
+                        pool = Path.Combine(directory, Guid.NewGuid().ToString("N"));
+                        if (Directory.Exists(pool) || File.Exists(pool)) return null;
+                        Directory.CreateDirectory(pool);
+                        unpublishedPool = pool;
+                    }
+                    if (!IsRegularDirectory(directory) || !IsRegularDirectory(pool)) return null;
+                }
+
+                // Explorer caches the pixels by ICO path, even after SHCNE_UPDATEITEM.
+                // An ICO path must never identify a different frame, including after restart.
+                var recent = state == null ? new List<Entry>() : state.Entries;
+                foreach (Entry entry in recent)
+                {
+                    if (key != entry.Key || !IsContentName(entry)) continue;
+                    string path = Path.Combine(pool, entry.Name);
+                    Proof cached;
+                    if (TryReadCachedIcon(path, out cached) && entry.File.Matches(cached)) return path;
+                }
+
+                using (var image = new Draft(pool))
+                using (var manifest = new Draft(pool))
+                {
+                    image.Write(delegate(FileStream stream) { WriteDesktopGauge(null, primary, secondary, plan, stream); });
+                    // Keep the existing 32-hex filename format. Check the entire SHA-256 before
+                    // reusing an older image, and never replace a conflicting file.
+                    for (int offset = 0; offset <= 32; offset += 32)
+                    {
+                        string name = ContentName(image.File, offset);
+                        string destination = Path.Combine(pool, name);
+                        Proof existing;
+                        if (!TryReadCachedIcon(destination, out existing)) continue;
+                        if (existing != null && (existing.Digest != image.File.Digest ||
+                            recent.Any(item => SamePath(item.Name, name) && !item.File.Matches(existing)))) continue;
+
+                        var entry = new Entry { Name = name, Key = key, File = existing ?? image.File };
+                        // Keep the active proof even if several publications in a row are canceled.
+                        // Legacy journals may have two proofs for one rotating slot.
+                        var previous = recent.Where(item => !SamePath(item.Name, name) &&
+                            (IsContentName(item) || IsCurrentLegacyIcon(item)))
+                            .OrderByDescending(item => SamePath(Path.Combine(pool, item.Name), currentIcon))
+                            .Take(SlotCount - 1).ToList();
+                        manifest.Write(delegate(FileStream stream)
+                        {
+                            SaveState(stream, manifest.File.Identity, pool, entry, previous);
+                        });
+                        if (!Publish(manifest, Path.Combine(pool, StateName), state == null ? null : state.File, canPublish)) return null;
+                        unpublishedPool = null;
+                        if (existing == null && !Publish(image, destination, null, canPublish)) return null;
+                        return entry.File.Matches(ReadProof(destination)) ? destination : null;
+                    }
+                    throw new IOException("Conflicting desktop icon cache paths.");
+                }
+            }
+
+            private bool IsCurrentLegacyIcon(Entry entry)
+            {
+                Proof actual;
+                return SamePath(Path.Combine(pool, entry.Name), currentIcon) &&
+                    TryReadCachedIcon(currentIcon, out actual) && entry.File.Matches(actual);
+            }
+
+            // A locked or unreadable cache entry is a conflict, never permission to replace it.
+            private static bool TryReadCachedIcon(string path, out Proof file)
+            {
+                file = null;
+                try
+                {
+                    file = ReadProof(path);
+                    return file != null || (!File.Exists(path) && !Directory.Exists(path));
+                }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+            }
+
+            private static string ContentName(Proof file, int offset)
+            {
+                return file.Digest.Substring(offset, 32) + ".ico";
+            }
+
+            private static bool IsContentName(Entry entry)
+            {
+                return SamePath(entry.Name, ContentName(entry.File, 0)) || SamePath(entry.Name, ContentName(entry.File, 32));
+            }
+
+            private static bool Publish(Draft draft, string destination, Proof previous, Func<bool> canPublish)
+            {
+                for (int attempt = 0; ; attempt++)
+                {
+                    if (canPublish != null && !canPublish()) return false;
+                    try
+                    {
+                        if (!IsRegularDirectory(Path.GetDirectoryName(destination)) || !draft.File.Matches(ReadProof(draft.Path)))
+                            throw new IOException("Desktop icon publication changed before commit.");
+                        if (previous == null)
+                        {
+                            File.Move(draft.Path, destination);
+                            return true;
+                        }
+
+                        if (!previous.Matches(ReadProof(destination)) || (File.GetAttributes(destination) & FileAttributes.ReadOnly) != 0)
+                            throw new IOException("Desktop icon destination changed before commit.");
+                        File.Replace(draft.Path, destination, null);
+                        return true;
+                    }
+                    catch (IOException error)
+                    {
+                        // Explorer or a scanner can briefly hold the inactive slot without delete sharing.
+                        int code = error.HResult & 0xffff;
+                        const int sharingViolation = 32, lockViolation = 33, unableToRemoveReplaced = 1175;
+                        if (attempt >= 3 || (code != sharingViolation && code != lockViolation && code != unableToRemoveReplaced)) throw;
+                        Thread.Sleep(20 << attempt);
+                    }
+                }
+            }
+
+            private static void SaveState(Stream stream, string identity, string poolPath, Entry entry, List<Entry> previous)
+            {
+                var state = new StringBuilder().AppendLine(Header).AppendLine(identity);
+                AppendEntry(state, entry);
+                foreach (Entry older in previous) AppendEntry(state, older);
+                byte[] bytes = System.Security.Cryptography.ProtectedData.Protect(Encoding.UTF8.GetBytes(state.ToString()),
+                    Entropy(poolPath), System.Security.Cryptography.DataProtectionScope.CurrentUser);
+                stream.Write(bytes, 0, bytes.Length);
+            }
+
+            private static void AppendEntry(StringBuilder state, Entry entry)
+            {
+                state.Append(entry.Name).Append('\t').Append(entry.Key).Append('\t').Append(entry.File.Identity)
+                    .Append('\t').AppendLine(entry.File.Digest);
+            }
+
+            private State LoadState(string poolPath)
+            {
+                if (!IsRegularDirectory(directory) || !IsRegularDirectory(poolPath)) return null;
+                using (FileStream stream = OpenRegular(Path.Combine(poolPath, StateName)))
+                {
+                    if (stream == null || stream.Length == 0 || stream.Length > 16384) return null;
+                    Proof file = GetProof(stream);
+                    if (file == null) return null;
+                    byte[] bytes = new byte[(int)stream.Length];
+                    stream.Position = 0;
+                    int offset = 0;
+                    while (offset < bytes.Length)
+                    {
+                        int count = stream.Read(bytes, offset, bytes.Length - offset);
+                        if (count == 0) return null;
+                        offset += count;
+                    }
+
+                    try
+                    {
+                        bytes = System.Security.Cryptography.ProtectedData.Unprotect(bytes, Entropy(poolPath),
+                            System.Security.Cryptography.DataProtectionScope.CurrentUser);
+                    }
+                    catch (System.Security.Cryptography.CryptographicException) { return null; }
+
+                    var state = new State { File = file };
+                    using (var reader = new StringReader(Encoding.UTF8.GetString(bytes)))
+                    {
+                        if (reader.ReadLine() != Header || reader.ReadLine() != file.Identity) return null;
+                        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
+                        {
+                            string[] fields = line.Split('\t');
+                            if (state.Entries.Count >= SlotCount + 1 || fields.Length != 4 || !IsIconName(fields[0]) ||
+                                !IsIconKey(fields[1]) || !Regex.IsMatch(fields[2], "\\A[0-9A-F]{24}\\z") ||
+                                !Regex.IsMatch(fields[3], "\\A[0-9A-F]{64}\\z")) return null;
+                            if (!names.Add(fields[0]) && (!SamePath(fields[0], state.Entries[0].Name) ||
+                                state.Entries.Exists(item => SamePath(item.Name, fields[0]) && item.File.Identity == fields[2]))) return null;
+                            state.Entries.Add(new Entry { Name = fields[0], Key = fields[1],
+                                File = new Proof { Identity = fields[2], Digest = fields[3] } });
+                        }
+                        if (names.Count == 0 || names.Count > SlotCount) return null;
+                    }
+                    return state;
+                }
+            }
+
+            private string PoolOf(string path)
+            {
+                if (String.IsNullOrEmpty(path) || !IsIconName(Path.GetFileName(path))) return null;
+                string folder = Path.GetDirectoryName(path);
+                string name = Path.GetFileName(folder);
+                Guid tag;
+                return Guid.TryParseExact(name, "N", out tag) && SamePath(folder, Path.Combine(directory, name)) ? folder : null;
+            }
+
+            private static bool SamePath(string first, string second)
+            {
+                return String.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+            }
+
+            private static bool IsRegularDirectory(string path)
+            {
+                return Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
+            }
+
+            private static byte[] Entropy(string path)
+            {
+                return Encoding.UTF8.GetBytes(Header + "\n" + path.ToUpperInvariant());
+            }
+
+            private static bool IsIconName(string name)
+            {
+                Guid tag;
+                return name.Length == 36 && name.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) &&
+                    Guid.TryParseExact(name.Substring(0, 32), "N", out tag);
+            }
+
+            private static bool IsIconKey(string key)
+            {
+                if (!key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal) ||
+                    key.Length <= DesktopGaugeCachePrefix.Length + 1) return false;
+                char kind = key[DesktopGaugeCachePrefix.Length];
+                string[] values = key.Substring(DesktopGaugeCachePrefix.Length + 1).Split('/');
+                int primary, secondary;
+                if (values.Length != 2 || !Int32.TryParse(values[0], out primary) || !Int32.TryParse(values[1], out secondary) ||
+                    primary < -1 || primary > 100 || secondary < -1 || secondary > 100) return false;
+                bool single = (primary < 0) != (secondary < 0);
+                return (kind != 'M' || single) && key == DesktopGaugeKey(primary, secondary, single, kind == 'M');
+            }
+
+            private static FileStream OpenRegular(string path)
+            {
+                try
+                {
+                    if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return null;
+                    return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+            }
+
+            private static Proof ReadProof(string path)
+            {
+                using (FileStream stream = OpenRegular(path))
+                    return stream == null ? null : GetProof(stream);
+            }
+
+            private static Proof GetProof(FileStream stream)
+            {
+                string identity = FileIdentity(stream);
+                if (identity == null || stream.Length == 0 || stream.Length > 1024 * 1024) return null;
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                {
+                    stream.Position = 0;
+                    string digest = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+                    return new Proof { Identity = identity, Digest = digest };
+                }
+            }
+
+            private sealed class Draft : IDisposable
+            {
+                internal readonly string Path;
+                internal Proof File;
+
+                internal Draft(string poolPath)
+                {
+                    Path = System.IO.Path.Combine(poolPath, Guid.NewGuid().ToString("N") + ".tmp");
+                }
+
+                internal void Write(Action<FileStream> write)
+                {
+                    using (var stream = new FileStream(Path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        string identity = FileIdentity(stream);
+                        if (identity == null) throw new IOException("Cannot identify the desktop icon draft.");
+                        File = new Proof { Identity = identity };
+                        write(stream);
+                        stream.Flush(true);
+                        Proof verified = GetProof(stream);
+                        if (verified == null) throw new IOException("Cannot verify the desktop icon draft.");
+                        File = verified;
+                    }
+                }
+
+                public void Dispose()
+                {
+                    if (File == null) return;
+                    try
+                    {
+                        if (!IsRegularDirectory(System.IO.Path.GetDirectoryName(Path))) return;
+                        bool owned;
+                        using (FileStream stream = OpenRegular(Path))
+                            owned = stream != null && (File.Digest == null ? File.Identity == FileIdentity(stream) : File.Matches(GetProof(stream)));
+                        if (owned) System.IO.File.Delete(Path);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct FileInformation
+            {
+                internal FileAttributes Attributes;
+                internal System.Runtime.InteropServices.ComTypes.FILETIME Created;
+                internal System.Runtime.InteropServices.ComTypes.FILETIME Accessed;
+                internal System.Runtime.InteropServices.ComTypes.FILETIME Written;
+                internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+            }
+
+            [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+            private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileInformation info);
+
+            private static string FileIdentity(FileStream stream)
+            {
+                FileInformation info;
+                if (!GetFileInformationByHandle(stream.SafeFileHandle, out info) || info.Links != 1 ||
+                    (info.IndexHigh == 0 && info.IndexLow == 0) ||
+                    (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return null;
+                return info.Volume.ToString("X8") + info.IndexHigh.ToString("X8") + info.IndexLow.ToString("X8");
+            }
+        }
+
         // 绿色版开箱即用：确保桌面有指向本 exe 的快捷方式。
-        // force=false 时已存在就不动；force=true 用于右键菜单"重建"。
+        internal static string ShortcutDestination(string desktop, string matchingLink, string fileName)
+        {
+            if (!String.IsNullOrEmpty(matchingLink)) return matchingLink;
+            string candidate = Path.Combine(desktop, fileName);
+            return File.Exists(candidate) || Directory.Exists(candidate) ? null : candidate;
+        }
         private bool EnsureDesktopShortcut(bool force)
         {
             try
             {
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                string lnkPath = FindDesktopShortcut(desktop, Application.ExecutablePath) ?? Path.Combine(desktop, L.T("额度显示器.lnk"));
+                string lnkPath = ShortcutDestination(desktop, FindDesktopShortcut(desktop, Application.ExecutablePath), L.T("额度显示器.lnk"));
+                if (lnkPath == null)
+                {
+                    ShowBalloon(L.T("额度显示器"), QuotaWindowText.Text("同名快捷方式指向其他程序。请先重命名原快捷方式。",
+                        "同名のショートカットを先に変更してください。", "A different shortcut uses this name. Rename it first."));
+                    return false;
+                }
                 if (File.Exists(lnkPath) && !force) return true;
 
                 Type shellType = Type.GetTypeFromProgID("WScript.Shell");
@@ -4354,6 +4913,7 @@ namespace QuotaTrayApp
             catch (Exception ex)
             {
                 Log("创建桌面快捷方式失败：" + ex.Message);
+                ShowBalloon(L.T("额度显示器"), QuotaWindowText.Text("无法创建快捷方式，请检查桌面写入权限。", "デスクトップの書き込み権限を確認してください。", "Cannot create the shortcut. Check desktop write access."));
                 return false;
             }
         }
@@ -4368,122 +4928,6 @@ namespace QuotaTrayApp
             catch { }
         }
 
-        // 只保留最近 3 个 .ico（按修改时间）
-        private void CleanupOldDesktopIcons()
-        {
-            try
-            {
-                string currentIco = "desktop-icon-" + desktopIconRunTag + "-" + desktopIconSeq + ".ico";
-                var list = new System.Collections.Generic.List<FileInfo>();
-                foreach (string f in Directory.GetFiles(root, "desktop-icon-*.ico"))
-                {
-                    list.Add(new FileInfo(f));
-                }
-                list.Sort(delegate(FileInfo a, FileInfo b)
-                {
-                    return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
-                });
-                for (int i = 3; i < list.Count; i++)
-                {
-                    if (string.Equals(list[i].Name, currentIco, StringComparison.OrdinalIgnoreCase)) continue;
-                    try { list[i].Delete(); } catch { }
-                }
-            }
-            catch { }
-        }
-
-        private void UpdateUi()
-        {
-            if (hasData)
-            {
-                // 悬停文案报「剩余」而不是「已用」——直接告诉他还剩多少，不用自己拿 100 去减。
-                // 取 100 - round(used)，保证是个整数、且与已用正好互补。
-                //
-                // 注意 used = -1 表示「这一档根本不存在」：PRO 100/200/500 官方明确
-                // 「没有 5 小时使用限额」，只有每周额度。这时上段不应该算出 101%，
-                // 而是标成「不限制」，图标上段画成全绿（= 剩余 100%，用不完）。
-                // Pro 只有周额度：没有短窗口 → 单环、单行悬停
-                if (primaryUsed < 0 && secondaryUsed >= 0)
-                {
-                    tray.Text = ClampTray(L.F("{0} 天 剩余 {1}%｜{2}", secondaryDays,
-                        100 - (int)Math.Round(secondaryUsed), CountdownTray(secondaryReset)));
-                    SetIcon(DrawSingleIcon(Math.Max(0.0, secondaryUsed), true, IsProGaugePlan(plan)));
-                }
-                else
-                {
-                    string line1, line2;
-                    if (primaryUsed < 0)
-                    {
-                        line1 = L.T("5 小时 不限制");
-                    }
-                    else
-                    {
-                        line1 = L.F("5 小时 剩余 {0}%｜{1}",
-                            100 - (int)Math.Round(primaryUsed), CountdownTray(primaryReset));
-                    }
-                    if (secondaryUsed < 0)
-                    {
-                        line2 = L.F("{0} 天 暂无数据", secondaryDays);
-                    }
-                    else
-                    {
-                        line2 = L.F("{0} 天 剩余 {1}%｜{2}", secondaryDays,
-                            100 - (int)Math.Round(secondaryUsed), CountdownTray(secondaryReset));
-                    }
-                    tray.Text = ClampTray(line1 + "\n" + line2);
-
-                    // 传 0（而不是 -1）给绘制函数：那一档不存在时按"剩余 100%"画成整圈绿
-                    SetIcon(DrawIcon(Math.Max(0.0, primaryUsed), Math.Max(0.0, secondaryUsed), true));
-                }
-            }
-            else
-            {
-                tray.Text = ClampTray(L.T("额度显示器") + " | "
-                    + (string.IsNullOrEmpty(lastError) ? L.T("正在读取额度…") : lastError)
-                    + "\n" + L.T("（右键可退出）"));
-                SetIcon(DrawIcon(0, 0, false));
-            }
-
-            if (!multiMode && !hasData)
-                tray.Text = ClampTray(L.T(AccountStatusKey()) + (queryRuntime.HasKnownHelper ? "" : "\n" + L.T("未识别到 Codex")));
-
-            // 状态快照（方便排查）
-            try
-            {
-                var sb = new StringBuilder();
-                sb.Append("{");
-                sb.Append("\"hasData\":").Append(hasData ? "true" : "false").Append(",");
-                sb.Append("\"primaryUsed\":").Append((int)Math.Round(primaryUsed)).Append(",");
-                sb.Append("\"secondaryUsed\":").Append((int)Math.Round(secondaryUsed)).Append(",");
-                sb.Append("\"primaryEvery\":").Append(PrimaryEverySec).Append(",");
-                sb.Append("\"secondaryEvery\":").Append(SecondaryEverySec).Append(",");
-                sb.Append("\"plan\":\"").Append(plan).Append("\",");
-                sb.Append("\"text\":\"").Append(Escape(tray.Text)).Append("\",");
-                sb.Append("\"error\":\"").Append(Escape(lastError)).Append("\"");
-                sb.Append("}");
-                File.WriteAllText(Path.Combine(root, "last.json"), sb.ToString(), new UTF8Encoding(false));
-            }
-            catch { }
-        }
-
-        // quota.js 的报错是中文硬编码，按已知前缀翻译；认不出来的原样返回
-        private static string TranslateQuotaError(string err)
-        {
-            if (string.IsNullOrEmpty(err)) return err;
-            if (err.StartsWith("找不到 codex.exe")) return L.T("找不到 codex.exe（Codex 桌面端没装？）");
-            if (err.StartsWith("查询超时")) return L.T("查询超时（Codex 没响应或网络不通）");
-            if (err.StartsWith("接口没返回额度数据")) return L.T("接口没返回额度数据") + err.Substring("接口没返回额度数据".Length);
-            if (err.StartsWith("启动 codex 失败")) return L.T("启动 codex 失败") + err.Substring("启动 codex 失败".Length);
-            return err;
-        }
-
-        private static string Escape(string s)
-        {
-            if (s == null) return "";
-            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n");
-        }
-
-        // NotifyIcon.Text 最多 63 个字符，超了直接抛异常（英文比中文长，吃过这个亏）
         private static string ClampTray(string s)
         {
             if (s == null) return "";
@@ -4491,17 +4935,6 @@ namespace QuotaTrayApp
             return s.Substring(0, 62) + "…";
         }
 
-        private void SetIcon(Icon icon)
-        {
-            Icon old = currentIcon;
-            tray.Icon = icon;
-            currentIcon = icon;
-            if (old != null) old.Dispose();
-        }
-
-        // ---------- 画图标：原版造型，针对托盘/桌面增强可见性 ----------
-        // 保留两段细圆弧、较宽断口、圆头和中心菱形；用冷灰蓝区分已用额度与柔和的三级剩余色。
-        // 桌面保持现有比例；托盘单独略加厚和放大中心。两者均不旋转。
         private static readonly Color TrackColor = Color.FromArgb(84, 96, 108);    // 冷灰蓝 #54606C
         private static readonly Color GreenColor = Color.FromArgb(120, 198, 171);  // 玉石绿 #78C6AB
         private static readonly Color AmberColor = Color.FromArgb(226, 188, 114);  // 暖琥珀 #E2BC72
@@ -5060,6 +5493,12 @@ namespace QuotaTrayApp
         /// <summary>把同一个图案写成多尺寸 .ico，供 exe 和桌面快捷方式使用。</summary>
         public static void WriteIco(string path, double pUsed, double sUsed, bool single, bool hasQuota = true, bool mirror = false, bool roundUsage = false)
         {
+            WriteIco(path, pUsed, sUsed, single, hasQuota, mirror, roundUsage, FileMode.Create);
+        }
+
+        private static void WriteIco(string path, double pUsed, double sUsed, bool single, bool hasQuota, bool mirror, bool roundUsage,
+            FileMode mode, Stream output = null)
+        {
             int[] sizes = new int[] { 16, 24, 32, 48, 64, 128, 256 };
             var pngs = new System.Collections.Generic.List<byte[]>();
 
@@ -5073,8 +5512,8 @@ namespace QuotaTrayApp
                 }
             }
 
-            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
-            using (var bw = new BinaryWriter(fs))
+            using (var fs = output == null ? new FileStream(path, mode, FileAccess.Write, FileShare.None) : null)
+            using (var bw = new BinaryWriter(output ?? fs, Encoding.UTF8, true))
             {
                 bw.Write((short)0);                 // reserved
                 bw.Write((short)1);                 // type = icon
@@ -5102,182 +5541,13 @@ namespace QuotaTrayApp
             }
         }
 
-        // ---------- 详情窗口 ----------
-        private void ShowDetail() { ShowSettingsPage("accounts"); }
-        private void ShowDetailPreview()
-        {
-            if (accountDiscoveryPending) { pendingDetails = true; return; }
-            string detailAccountSlot = viewAccountSlot;
-            string detailAccountLabel = viewAccountLabel;
-            if (!hasData)
-            {
-                string body = string.IsNullOrEmpty(lastError)
-                    ? L.T("正在读取额度，请稍等一下。")
-                    : L.F("还没拿到额度数据。\r\n\r\n原因：{0}", lastError);
-                MessageBox.Show(body, L.T("Codex 额度"), MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            detailDark = IsDarkMode();
-            detailBg = detailDark ? Color.FromArgb(32, 32, 32) : SystemColors.Window;
-            detailFg = detailDark ? Color.FromArgb(235, 235, 235) : SystemColors.ControlText;
-
-            using (Form f = new Form())
-            {
-                f.Text = string.IsNullOrEmpty(detailAccountLabel) ? L.T("Codex 额度") : detailAccountLabel + " · " + L.T("额度详情");
-                f.FormBorderStyle = FormBorderStyle.FixedDialog;
-                f.StartPosition = FormStartPosition.CenterScreen;
-                f.MaximizeBox = false;
-                f.MinimizeBox = false;
-                f.ShowIcon = false;
-                f.Font = SystemFonts.MessageBoxFont;
-                f.ClientSize = new Size(420, 322);
-                f.BackColor = detailBg;
-                f.ForeColor = detailFg;
-                if (detailDark)
-                {
-                    f.HandleCreated += delegate { SetDarkTitleBar(f.Handle); };
-                }
-
-                Label planLabel = new Label();
-                planLabel.Text = string.IsNullOrEmpty(detailAccountLabel) ? L.F("套餐：{0}", plan) : detailAccountLabel;
-                planLabel.Location = new Point(18, 16);
-                planLabel.AutoSize = true;
-                planLabel.BackColor = detailBg;
-                planLabel.ForeColor = detailFg;
-                f.Controls.Add(planLabel);
-
-                // Pro 只有一个周额度：详情窗就一块，不摆"不限制"的空块
-                bool shortOnly = multiMode && primaryUsed >= 0 && secondaryUsed < 0;
-                bool singleWindow = shortOnly || (primaryUsed < 0 && secondaryUsed >= 0);
-                int btnY = 272;
-                if (singleWindow)
-                {
-                    f.ClientSize = new Size(420, 216);
-                    btnY = 162;
-                    f.Controls.Add(BuildQuotaGroup(shortOnly ? L.T("5 小时额度") : L.F("{0} 天额度", secondaryDays),
-                        shortOnly ? primaryUsed : secondaryUsed, shortOnly ? primaryReset : secondaryReset,
-                        new Point(16, 46), !shortOnly));
-                }
-                else
-                {
-                    f.Controls.Add(BuildQuotaGroup(L.T("5 小时额度"), primaryUsed, primaryReset,
-                        new Point(16, 46), false));
-                    f.Controls.Add(BuildQuotaGroup(L.F("{0} 天额度", secondaryDays), secondaryUsed, secondaryReset,
-                        new Point(16, 156), true));
-                }
-
-                if (!string.IsNullOrEmpty(lastError))
-                {
-                    Label failure = new Label();
-                    failure.Text = L.T("更新失败") + " · " + L.T("最后成功") + " " +
-                        (lastOkAt == DateTime.MinValue ? L.T("暂无") : lastOkAt.ToString("MM-dd HH:mm"));
-                    failure.SetBounds(18, btnY, 384, 36);
-                    failure.ForeColor = detailDark ? Color.FromArgb(255, 180, 120) : Color.DarkRed;
-                    f.Controls.Add(failure);
-                    btnY += 40;
-                    f.ClientSize = new Size(f.ClientSize.Width, f.ClientSize.Height + 40);
-                }
-
-                Button refreshBtn = new Button();
-                refreshBtn.Text = L.T("刷新");
-                refreshBtn.Location = new Point(212, btnY);
-                refreshBtn.Size = new Size(90, 32);
-                refreshBtn.DialogResult = DialogResult.OK;
-                f.Controls.Add(refreshBtn);
-
-                Button closeBtn = new Button();
-                closeBtn.Text = L.T("关闭");
-                closeBtn.Location = new Point(312, btnY);
-                closeBtn.Size = new Size(90, 32);
-                closeBtn.DialogResult = DialogResult.Cancel;
-                f.Controls.Add(closeBtn);
-
-                f.AcceptButton = refreshBtn;
-                f.CancelButton = closeBtn;
-
-                if (detailDark)
-                {
-                    Button[] btns = new Button[] { refreshBtn, closeBtn };
-                    foreach (Button b in btns)
-                    {
-                        b.FlatStyle = FlatStyle.Flat;
-                        b.FlatAppearance.BorderColor = Color.FromArgb(84, 84, 88);
-                        b.BackColor = Color.FromArgb(48, 48, 52);
-                        b.ForeColor = detailFg;
-                    }
-                }
-
-                if (f.ShowDialog() == DialogResult.OK)
-                {
-                    if (multiMode && multiAccounts != null && !string.IsNullOrEmpty(detailAccountSlot)) multiAccounts.RefreshAccount(detailAccountSlot);
-                    else refreshNow.Set();
-                }
-            }
-        }
-
-        // 一块额度区域，全用系统标准控件（GroupBox + Label + ProgressBar）
-        private GroupBox BuildQuotaGroup(string title, double used, double reset, Point at, bool weekly)
-        {
-            GroupBox box = new GroupBox();
-            box.Text = title;
-            box.Location = at;
-            box.Size = new Size(388, 100);
-            box.BackColor = detailBg;
-            box.ForeColor = detailFg;
-
-            if (used < 0)
-            {
-                Label na = new Label();
-                na.Text = weekly ? L.T("暂无数据") : L.T("不限制（当前套餐不含这项限额）");
-                na.Location = new Point(16, 30);
-                na.AutoSize = true;
-                na.BackColor = detailBg;
-                na.ForeColor = detailFg;
-                box.Controls.Add(na);
-                return box;
-            }
-
-            int remain = (int)Math.Round(100 - used);
-            if (remain < 0) remain = 0;
-            if (remain > 100) remain = 100;
-
-            Label pct = new Label();
-            pct.Text = L.F("剩余 {0}%", remain);
-            pct.Location = new Point(16, 24);
-            pct.AutoSize = true;
-            pct.BackColor = detailBg;
-            pct.ForeColor = detailFg;
-            box.Controls.Add(pct);
-
-            ProgressBar bar = new ProgressBar();
-            bar.Minimum = 0;
-            bar.Maximum = 100;
-            bar.Value = remain;
-            bar.Location = new Point(16, 46);
-            bar.Size = new Size(356, 20);
-            box.Controls.Add(bar);
-
-            Label resetLabel = new Label();
-            resetLabel.Text = L.F("恢复：{0}", FormatReset(reset));
-            resetLabel.Location = new Point(16, 72);
-            resetLabel.AutoSize = true;
-            resetLabel.BackColor = detailBg;
-            resetLabel.ForeColor = detailFg;
-            box.Controls.Add(resetLabel);
-
-            return box;
-        }
-
         // 托盘专用：英文去掉 "resets in" 前缀，否则两条加起来超过 63 字符
         private static string CountdownTray(double unixSec)
         {
             if (L.Lang == "zh") return Countdown(unixSec);
             bool ja = L.Lang == "ja";
             if (unixSec <= 0) return ja ? "不明" : "unknown";
-            DateTime dt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
-                .AddSeconds(unixSec).ToLocalTime();
-            TimeSpan left = dt - DateTime.Now;
+            TimeSpan left = QuotaWindowText.Until(unixSec, DateTimeOffset.UtcNow);
             if (left.TotalSeconds <= 0) return ja ? "まもなく" : "now";
             if (left.TotalDays >= 1)
                 return ja
@@ -5296,9 +5566,7 @@ namespace QuotaTrayApp
         private static string Countdown(double unixSec)
         {
             if (unixSec <= 0) return L.T("恢复时间未知");
-            DateTime dt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
-                .AddSeconds(unixSec).ToLocalTime();
-            TimeSpan left = dt - DateTime.Now;
+            TimeSpan left = QuotaWindowText.Until(unixSec, DateTimeOffset.UtcNow);
             if (left.TotalSeconds <= 0) return L.T("即将恢复");
 
             if (left.TotalDays >= 1) return L.F("{0} 天 {1} 小时后恢复", (int)left.TotalDays, left.Hours);
@@ -5306,46 +5574,49 @@ namespace QuotaTrayApp
             return L.F("{0} 分钟后恢复", Math.Max(1, (int)left.TotalMinutes));
         }
 
-        private static double ToUnix(DateTime utc)
-        {
-            return (utc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
-        }
-
-        private static string FormatReset(double unixSec)
-        {
-            if (unixSec <= 0) return L.T("未知");
-            DateTime dt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
-                .AddSeconds(unixSec).ToLocalTime();
-            TimeSpan left = dt - DateTime.Now;
-            if (left.TotalSeconds < 0) return L.F("{0}（已到期）", dt.ToString("MM-dd HH:mm"));
-
-            string remain;
-            if (left.TotalDays >= 1) remain = L.F("{0} 天 {1} 小时", (int)left.TotalDays, left.Hours);
-            else if (left.TotalHours >= 1) remain = L.F("{0} 小时 {1} 分", left.Hours, left.Minutes);
-            else remain = L.F("{0} 分钟", left.Minutes);
-
-            return L.F("{0}（还有 {1}）", dt.ToString("MM-dd HH:mm"), remain);
-        }
-
         private void Log(string msg)
         {
             try
             {
-                File.AppendAllText(logPath,
-                    DateTime.Now.ToString("MM-dd HH:mm:ss") + " " + msg + "\r\n",
-                    new UTF8Encoding(false));
+                lock (logGate)
+                {
+                    // Keep the most recent complete lines, without overwriting a neighbouring backup.
+                    const int limit = 2 * 1024 * 1024;
+                    if (File.Exists(logPath) && new FileInfo(logPath).Length >= limit)
+                    {
+                        using (var file = new FileStream(logPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+                        {
+                            file.Seek(-limit / 2, SeekOrigin.End);
+                            byte[] tail = new byte[limit / 2];
+                            int n = file.Read(tail, 0, tail.Length);
+                            int offset = Array.IndexOf(tail, (byte)10, 0, n) + 1;
+                            file.Position = 0;
+                            file.Write(tail, offset, n - offset);
+                            file.SetLength(n - offset);
+                        }
+                    }
+                    File.AppendAllText(logPath, DateTime.Now.ToString("MM-dd HH:mm:ss") + " " + msg + "\r\n", new UTF8Encoding(false));
+                }
             }
             catch { }
         }
 
-        private void Shutdown() { Dispose(); ExitThread(); }
+        private void Shutdown()
+        {
+            if (contextDisposed) return;
+            if (tray != null) tray.Visible = false;
+            if (quotaSettingsForm != null) quotaSettingsForm.Hide();
+            if (accountForm != null) accountForm.Hide();
+            Dispose();
+            ExitThread();
+        }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing && !contextDisposed)
             {
                 contextDisposed = true;
-                try { stopWorker.Set(); } catch { }
+                StopDesktopUpdates();
                 try { if (accountForm != null && !accountForm.IsDisposed) accountForm.StopForExit(); } catch { }
                 try { if (multiAccounts != null) multiAccounts.Dispose(); } catch { }
                 try { if (quotaTip != null && !quotaTip.IsDisposed) quotaTip.Dispose(); } catch { }

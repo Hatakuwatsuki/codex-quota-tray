@@ -29,7 +29,14 @@ function emailMask(email) {
   const prefix = local.length > 2 && /^[a-zA-Z0-9]{2}/.test(local) ? local.slice(0,2) : local[0];
   return prefix + '***@' + match[2].toLowerCase();
 }
-function plan(s) { return typeof s === 'string' && /^[a-z0-9_]{1,64}$/.test(s) ? s : ''; }
+// Match PlanNames.Normalize aliases without rewriting the stored spelling.
+function specificPro(s) {
+  return /^pro(?:lite|max|100|200|500|_[0-9]+)$/i.test(s.replace(/ /g,''));
+}
+function plan(s) {
+  if (typeof s !== 'string' || s.length > 64) return '';
+  return /^[a-z0-9_]+$/.test(s) || /^pro$/i.test(s) || specificPro(s) ? s : '';
+}
 function validIdentity(x) {
   return x && safeId(x.userId) && safeId(x.accountId) && typeof x.emailMask === 'string' &&
     (x.emailMask === '' || /^[a-zA-Z0-9]{1,2}\*\*\*@[a-zA-Z0-9.-]{1,253}$/.test(x.emailMask)) &&
@@ -315,14 +322,15 @@ async function queryIdentity(rpc, binding) {
   const accountId = active.selectedWorkspaceAccountId;
   if (accountId == null || accountId === '') return identity(rpc);
   if (!safeId(accountId)) fail('identity_unavailable');
-  return {userId:active.userId,accountId,emailMask:emailMask(active.email) || binding.emailMask,plan:binding.plan};
+  // Session lookup verifies identity only. Leave plan absent until both reads finish.
+  return {userId:active.userId,accountId,emailMask:emailMask(active.email) || binding.emailMask};
 }
 function win(w) {
   if (w == null) return null;
   if (!w || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100 ||
       (!Number.isSafeInteger(w.windowDurationMins) || w.windowDurationMins <= 0) ||
       (w.resetsAt != null && (!Number.isSafeInteger(w.resetsAt) || w.resetsAt < 0 || w.resetsAt > 253402300799))) return null;
-  return {used:w.usedPercent,windowMins:w.windowDurationMins,resetsAt:w.resetsAt == null ? null : w.resetsAt};
+  return {used:w.usedPercent,windowMins:w.windowDurationMins,resetsAt:safeUnix(w.resetsAt)};
 }
 function safeUnix(v) {
   return Number.isSafeInteger(v) && v >= 0 && v <= 253402300799 ? v : 0;
@@ -338,6 +346,7 @@ function parseResetCredits(raw) {
       credits.push({
         id: String(c.id).slice(0, 128),
         grantedAt: safeUnix(c.grantedAt),
+        usedAt: safeUnix(c.usedAt) || safeUnix(c.redeemedAt) || safeUnix(c.consumedAt),
         expiresAt: safeUnix(c.expiresAt),
         status: typeof c.status === 'string' ? c.status : 'unknown'
       });
@@ -389,7 +398,11 @@ async function run(command,slot,options = {}) {
     if (command === 'list') {
       emit({event:'result',ok:true,accounts:SLOTS.map(s => {
         const x = state.accounts[s], candidate = candidateOf(x), item = {slot:s,connected:!!(x && x.connected),pending:!!candidate};
-        if (x && x.connected) { item.emailMask = x.identity.emailMask; item.plan = x.identity.plan; }
+        if (x && x.connected) {
+          item.emailMask = x.identity.emailMask;
+          item.plan = x.identity.plan;
+          if (x.confirmedAt > 0) item.confirmedAt = x.confirmedAt;
+        }
         if (x) {
           item.identity = publicIdentity(x.identity);
           item.source = sourceOf(x);
@@ -400,6 +413,14 @@ async function run(command,slot,options = {}) {
         }
         return item;
       })}); return;
+    }
+    // Check the identity displayed by the dialog under the same store lock as the write.
+    const expected = options.expectedBinding || process.env.QUOTA_EXPECTED_BINDING;
+    if (expected && ['confirm','cancel','unbind'].includes(command)) {
+      const target = command === 'unbind' ? entry : candidateOf(entry);
+      const id = target && target.identity;
+      if (!id || crypto.createHash('sha256').update(id.userId + '\n' + id.accountId).digest('base64') !== expected)
+        fail('identity_mismatch');
     }
     if (command === 'cancel') {
       if (entry) {
@@ -482,10 +503,10 @@ async function run(command,slot,options = {}) {
     if (command === 'confirm') {
       if (duplicate(state,slot,before)) fail('duplicate_account');
       if (abort.signal.aborted || cancelled(lock)) fail('cancelled');
-      const confirmed = {connected:true,identity:before,confirmedAt:Date.now()};
+      const confirmed = {connected:true,identity:before,confirmedAt:Math.max(Date.now(), (entry.confirmedAt || 0) + 1)};
       readSource(selected,confirmed,slot);
       state.accounts[slot] = confirmed; saveState(root,state);
-      emit({event:'result',ok:true,slot,identity:publicIdentity(before)}); return;
+      emit({event:'result',ok:true,slot,source:sourceOf(confirmed),identity:publicIdentity(before),confirmedAt:confirmed.confirmedAt}); return;
     }
     phase = 'rate_limits';
     const skipDetails = process.env.CODEX_QUOTA_CREDIT_DETAILS === '0';
@@ -511,8 +532,16 @@ async function run(command,slot,options = {}) {
     checkPlaintext();
     if (!same(before,after) || !same(after,entry.identity)) fail('identity_mismatch');
     const usagePlan = plan(limits.rateLimits.planType);
-    if (usagePlan && !(usagePlan === 'pro' && /^pro_[0-9]+$/.test(after.plan))) after.plan = usagePlan;
-    const out = {event:'result',ok:true,slot,identity:publicIdentity(after),primary,secondary,at:sampledAt};
+    const usageIsPro = usagePlan.toLowerCase() === 'pro';
+    // Either identity check may have read a specific tier. A binding cannot verify it.
+    const liveTier = usageIsPro && [after.plan,before.plan].find(p => p && specificPro(p));
+    const genericPro = usageIsPro && !liveTier;
+    const livePlan = liveTier || (after.plan ?? before.plan);
+    const fallback = livePlan ?? entry.identity.plan;
+    const useUsagePlan = !!usagePlan && !(usageIsPro && specificPro(fallback));
+    after.plan = useUsagePlan ? usagePlan : fallback;
+    const planFromBinding = !useUsagePlan && livePlan === undefined;
+    const out = {event:'result',ok:true,slot,identity:publicIdentity(after),planFromBinding,genericPro,primary,secondary,at:sampledAt};
     if (resetCredits) out.resetCredits = resetCredits;
     emit(out);
   } catch(e) {

@@ -24,6 +24,16 @@ if ($Cli) {
     Write-Host "编译完成：$cliOutput"
     return
 }
+if ($UpdateShortcut) {
+    if ($ToastPreview -or $PSBoundParameters.ContainsKey('OutName')) { throw '部署不能使用预览或自定义输出。' }
+    # The deployment script builds an isolated candidate, checks resources and only
+    # then requests the exact installed process to exit. It retains the live link.
+    $deployment = Join-Path $project 'scripts/update-live-ui.ps1'
+    if (!(Test-Path -LiteralPath $deployment -PathType Leaf)) { throw '此源码包仅支持编译，不包含本机部署脚本。' }
+    & $deployment
+    return
+}
+if ($OutName -ne [IO.Path]::GetFileName($OutName) -and !$ToastPreview) { throw '输出文件必须位于 build 目录。' }
 $out = Join-Path $build $OutName
 $previewFlags = @()
 if ($ToastPreview) {
@@ -36,15 +46,10 @@ if ($ToastPreview) {
     $previewFlags = @('/define:QUOTA_TOAST_PREVIEW')
 }
 if (-not (Test-Path -LiteralPath $csc)) { throw '找不到.NET Framework 4编译器。' }
-$sourceNames = @('Program.cs','Accounts.cs','MultiAccounts.cs','SettingsForm.cs','QuotaPreferences.cs','ToastSound.cs','ReleaseUpdates.cs')
+$sourceNames = @('Program.cs','Accounts.cs','MultiAccounts.cs','SettingsForm.cs','QuotaPreferences.cs','ToastSound.cs','ReleaseUpdates.cs','QuotaInsights.cs','AccountNames.cs')
 $sources = @($sourceNames | ForEach-Object { Join-Path $dir $_ })
 foreach ($file in $sources) { if (-not (Test-Path -LiteralPath $file)) { throw "缺少源码：$file" } }
-if ($UpdateShortcut) {
-    Get-Process -Name 'CodexQuotaTray','额度显示器' -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 500
-}
 $icon = Join-Path $dir 'icon.ico'
-$quota = Join-Path $dir 'quota.js'
 $accounts = Join-Path $dir 'accounts.js'
 $soundDir = Join-Path $project '资源'
 if (-not (Test-Path -LiteralPath $soundDir -PathType Container)) { $soundDir = $project }
@@ -53,16 +58,6 @@ $soundResources = foreach ($name in @('notify.wav','notify-5h-empty.wav','notify
     if (-not (Test-Path -LiteralPath $wav -PathType Leaf)) { throw "缺少提示音：$wav" }
     "/resource:$wav,$name"
 }
-& $csc /nologo /target:winexe "/out:$out" "/win32icon:$icon" "/resource:$quota,quota.js" "/resource:$accounts,accounts.js" @soundResources @previewFlags /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll @sources
+& $csc /nologo /target:winexe "/out:$out" "/win32icon:$icon" "/resource:$accounts,accounts.js" @soundResources @previewFlags /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll @sources
 if ($LASTEXITCODE -ne 0) { throw '编译失败，旧程序未更新。' }
 Write-Host "编译完成：$out"
-if ($UpdateShortcut) {
-    $linkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) '额度显示器.lnk'
-    $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut($linkPath)
-    $link.TargetPath = $out
-    $link.WorkingDirectory = $build
-    $link.IconLocation = "$out,0"
-    $link.Save()
-    Start-Process -FilePath $out
-}

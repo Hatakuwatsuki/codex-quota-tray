@@ -36,13 +36,15 @@ namespace QuotaTrayApp
                 case "取消绑定": return Pick(text, "Unbind", "連携を解除");
                 case "取消绑定这个账号？该位置会空出来，之后可以绑定别的账号。": return Pick(text, "Unbind this account? The slot will be freed for another account.", "このアカウントの連携を解除しますか？この位置は空き、別のアカウントを連携できます。");
                 case "已取消绑定。": return Pick(text, "Account unbound.", "連携を解除しました。");
-                case "浏览器授权完成后请返回本窗口核对。推荐使用「通过浏览器绑定」；手动指定 Codex 时，切换或关闭登录可能导致读取失败。": return Pick(text, "Return to this window after the browser sign-in completes. “Bind in browser” is recommended; a manually selected Codex may fail to read after the login switches or closes.", "ブラウザーでの認証が終わったら、このウィンドウに戻って確認してください。「ブラウザーで連携」を推奨します。手動で指定した Codex は、ログインの切り替えや終了後に読み取れない場合があります。");
+                case "推荐使用「通过浏览器绑定」。授权后回到这里核对账号。": return Pick(text, "“Bind in browser” is recommended. Return here to verify the account after signing in.", "「ブラウザーで連携」を推奨します。認証後にここでアカウントを確認してください。");
+                case "切换或退出 Codex 当前登录，可能导致额度读取失败。": return Pick(text, "Switching or signing out of Codex may interrupt quota checks.", "Codex でアカウントを切り替えたりログアウトしたりすると、利用枠を取得できない場合があります。");
                 case "浏览器授权": return Pick(text, "Browser sign-in", "ブラウザー認証");
                 case "检查额度": return Pick(text, "Check quota", "利用枠を確認");
                 case "确认绑定": return Pick(text, "Confirm binding", "連携を確定");
                 case "取消": return Pick(text, "Cancel", "キャンセル");
                 case "Codex 查询程序…": return Pick(text, "Codex program…", "Codex プログラム…");
                 case "刷新当前账号": return Pick(text, "Refresh current account", "現在のアカウントを更新");
+                case "识别当前登录": return Pick(text, "Detect current sign-in", "現在のログインを確認");
                 case "取消操作": return Pick(text, "Cancel action", "操作を中止");
                 case "Codex 当前登录": return Pick(text, "Current Codex login", "Codex の現在のログイン");
                 case "当前读取：已绑定账号": return Pick(text, "Reading: bound accounts", "読み取り元：連携済みアカウント");
@@ -59,6 +61,8 @@ namespace QuotaTrayApp
                 case "绑定这个账号？请核对身份后确认，或取消。": return Pick(text, "Bind this account? Check the identity, then confirm or cancel.", "このアカウントを連携しますか？本人情報を確認し、確定またはキャンセルしてください。");
                 case "账号已连接，正在检查额度…": return Pick(text, "Account bound. Checking quota…", "連携しました。利用枠を確認中…");
                 case "已核对账号并读到额度。": return Pick(text, "Account verified and quota received.", "アカウントを確認し、利用枠を取得しました。");
+                case "已使用 {0} 的额度读数。": return Pick(text, "Used the quota reading from {0}.", "{0} の利用枠データを使用しました。");
+                case "等待读数…": return Pick(text, "Waiting for quota…", "利用枠の取得待ち…");
                 case "选择当前登录，或通过浏览器授权。已有绑定可在这里更换。": return Pick(text, "Use the current login or browser sign-in. You can change existing bindings here.", "現在のログインまたはブラウザー認証を選択してください。既存の連携もここで変更できます。");
                 case "待确认": return Pick(text, "Awaiting confirmation", "確認待ち");
                 case "已绑定": return Pick(text, "Bound", "連携済み");
@@ -166,11 +170,16 @@ namespace QuotaTrayApp
         public ConnectedIdentity candidateIdentity;
         public string candidateSource;
         public string source;
+        public long confirmedAt;
+
+        // The binding dialog edits candidate fields locally, never the controller's slots.
+        internal ConnectedSlot Copy() { return (ConnectedSlot)MemberwiseClone(); }
     }
 
     internal sealed class ConnectionReply
     {
         public string @event;
+        public bool planFromBinding, genericPro;
         public bool ok;
         public string slot;
         public string code;
@@ -183,8 +192,10 @@ namespace QuotaTrayApp
         public ConnectedSlot[] accounts;
         public WindowInfo primary;
         public WindowInfo secondary;
+        public WindowInfo additional;
         public ResetCreditsInfo resetCredits;
         public double at;
+        public long confirmedAt;
     }
 
     // Only non-secret, masked observations from this window; never serialize raw RPC output.
@@ -214,11 +225,12 @@ namespace QuotaTrayApp
         private string nodeExe;
         private readonly AccountQueryRuntime queryRuntime;
         private readonly Func<string, bool> requestQuota;
-        private readonly DateTime[] knownQuotaTimes = new DateTime[5];
+        private readonly SettingsAccount[] latestQuota = new SettingsAccount[5];
         private readonly string script, reportPath;
         private string codexExe;
         internal event EventHandler LocateRequested;
-        internal event EventHandler BindingChanged;
+        internal event EventHandler BindingChanged, CandidatesChanged;
+        internal event Action<string> BindingInvalidated;
         private readonly Label modeLabel;
         private readonly Button locateButton;
         private readonly Button discoverButton;
@@ -235,7 +247,8 @@ namespace QuotaTrayApp
         private readonly Button[] cancelButtons = new Button[5];
         private readonly ConnectedSlot[] slots = new ConnectedSlot[5];
         private readonly ConnectionObservation[] observations = new ConnectionObservation[5];
-        private readonly bool[] knownBinding = new bool[5], failedBinding = new bool[5];
+        private readonly bool[] failedBinding = new bool[5];
+        private readonly string[] quotaErrors = new string[5];
         private readonly Label status;
         private readonly Label hint;
         private readonly Button cancelWork;
@@ -244,9 +257,12 @@ namespace QuotaTrayApp
         private bool busy, closeWhenIdle;
         private int sharedQuotaIndex = -1;
         private DateTime sharedQuotaBaseline;
-        private bool listingAccounts;
+        private bool listingAccounts, readOnlyOperation, sharedBindings, waitingForBindings;
+        private ConnectedSlot[] displayedBindings;
+        internal bool BindingListDirty { get; private set; }
         private bool arrangingAccounts, layoutQueued;
-        private volatile bool cancellationRequested;
+        private volatile bool cancellationRequested, operationStarted;
+        private string expectedBindingKey, afterListMessage;
         private bool exiting;
 
         internal static bool HasBindingStore()
@@ -269,9 +285,7 @@ namespace QuotaTrayApp
                 {
                     int index = Array.IndexOf(SlotNames, account.Slot);
                     if (index < 0) continue;
-                    knownBinding[index] = true;
-                    failedBinding[index] = account.Failed;
-                    knownQuotaTimes[index] = account.LastSuccess;
+                    latestQuota[index] = account;
                 }
             Text = AccountText.T("账号绑定");
             Font = UiTheme.UiFont(10.5f);
@@ -338,10 +352,10 @@ namespace QuotaTrayApp
             locateButton.Click += delegate { if (!busy && LocateRequested != null) LocateRequested(this, EventArgs.Empty); };
             Controls.Add(locateButton);
             discoverButton = new UiButton();
-            discoverButton.Text = AccountText.T("刷新当前账号");
+            discoverButton.Text = AccountText.T("识别当前登录");
             discoverButton.SetBounds(GuideLeft, 0, 1, ControlHeight);
             discoverButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
-            discoverButton.Click += delegate { if (!busy) Run("discover", -1); };
+            discoverButton.Click += delegate { if (NoBindingOrCandidate()) Run("bind-current", 0); else Run("discover", -1); };
             Controls.Add(discoverButton);
             status = new UiLabel();
             status.SetBounds(GuideLeft, 0, 1, 1);
@@ -350,7 +364,9 @@ namespace QuotaTrayApp
             hint = new UiLabel();
             hint.UseMnemonic = false;
             hint.ForeColor = UiTheme.Muted;
-            hint.Text = AccountText.T("浏览器授权完成后请返回本窗口核对。推荐使用「通过浏览器绑定」；手动指定 Codex 时，切换或关闭登录可能导致读取失败。");
+            hint.UseCompatibleTextRendering = true;
+            hint.Text = AccountText.T("推荐使用「通过浏览器绑定」。授权后回到这里核对账号。") + "\n" +
+                AccountText.T("切换或退出 Codex 当前登录，可能导致额度读取失败。");
             hint.SetBounds(GuideLeft, 0, 1, 1);
             hint.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(hint);
@@ -363,17 +379,24 @@ namespace QuotaTrayApp
             Controls.Add(cancelWork);
             SizeChanged += delegate { if (!adjustingLayout) QueueLayout(); };
             Load += delegate {
-                ActiveControl = locateButton;
+                ActiveControl = NoBindingOrCandidate() ? discoverButton : locateButton;
                 accountList.AutoScrollPosition = Point.Empty;
                 fittedHeight = 0;
                 UpdateButtons();
             };
             Shown += delegate {
-                if (HasBindingStore()) BeginInvoke((MethodInvoker)delegate { Run("list", -1); });
+                if (!sharedBindings && HasBindingStore()) Run("list", -1);
             };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 if (!busy) return;
+                if (readOnlyOperation)
+                {
+                    // No commit to reconcile. Detach immediately even if another query owns the gate.
+                    cancellationRequested = true;
+                    ThreadPool.QueueUserWorkItem(delegate { SignalCancellation(); });
+                    return;
+                }
                 e.Cancel = true;
                 closeWhenIdle = true;
                 RequestCancellation();
@@ -433,7 +456,9 @@ namespace QuotaTrayApp
         }
         private static void SetVisibleIfChanged(Control control, bool visible)
         {
-            if (control.Visible != visible) control.Visible = visible;
+            // Visible also reflects the parent. While opening, false does not tell us
+            // whether the child itself is hidden.
+            if (!visible || control.Visible != visible) control.Visible = visible;
         }
         private void ArrangeAccounts()
         {
@@ -456,7 +481,7 @@ namespace QuotaTrayApp
                 AccountSlotCard card = (AccountSlotCard)connectButtons[i].Parent;
                 card.AccountSlot = slot.connected ? slot.slot : null;
                 card.State = pending ? AccountSlotState.Pending :
-                    failedBinding[i] || (!slot.connected && knownBinding[i]) ? AccountSlotState.Error :
+                    failedBinding[i] ? AccountSlotState.Error :
                     slot.connected ? AccountSlotState.Bound : AccountSlotState.Empty;
 
                 SetVisibleIfChanged(identityLabels[i], hasIdentity);
@@ -501,7 +526,10 @@ namespace QuotaTrayApp
             }
             SetVisibleIfChanged(cancelWork, busy && !listingAccounts);
             cancelWork.Enabled = busy && !listingAccounts && !cancellationRequested;
-            discoverButton.Enabled = locateButton.Enabled = !busy;
+            SetTextIfChanged(discoverButton, AccountText.T(NoBindingOrCandidate() ? "识别当前登录" : "刷新当前账号"));
+            accountList.Enabled = !waitingForBindings;
+            discoverButton.Enabled = !busy && !waitingForBindings;
+            locateButton.Enabled = !busy;
             LayoutFooter(y - LayoutGap);
             // 卡片左右各留 CardInset；出现竖向滚动条时把滚动条宽度扣掉，
             // 否则右侧会被滚动条吞掉一截，看起来左右不等宽。
@@ -547,6 +575,13 @@ namespace QuotaTrayApp
             SetBoundsIfChanged(button, Math.Max(CardInset, card.ClientSize.Width - CardInset - width), top, width, ControlHeight);
         }
 
+        private bool NoBindingOrCandidate()
+        {
+            foreach (ConnectedSlot slot in slots)
+                if (slot.connected || slot.pending) return false;
+            return true;
+        }
+
         private int CurrentAccountTarget()
         {
             if (discoveredIdentity == null || String.IsNullOrEmpty(discoveredIdentity.userId)) return -1;
@@ -570,8 +605,7 @@ namespace QuotaTrayApp
             int statusHeight = String.IsNullOrWhiteSpace(status.Text) ? 0 :
                 TextRenderer.MeasureText(status.Text, status.Font, new Size(rowWidth, Int32.MaxValue),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
-            int hintHeight = TextRenderer.MeasureText(hint.Text, hint.Font, new Size(rowWidth, Int32.MaxValue),
-                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+            int hintHeight = hint.GetPreferredSize(new Size(rowWidth, 0)).Height;
             // 底部留出与左右一致的边距：提示文字不再贴着窗口下沿。
             int footerHeight = ControlHeight + LayoutGap + (statusHeight == 0 ? 0 : LayoutGap + statusHeight) + LayoutGap + hintHeight + GuideLeft;
             if ((!Visible || !busy || cardsHeight != lastCardsHeight) && (fittedHeight == 0 || fittedHeight == ClientSize.Height))
@@ -618,11 +652,36 @@ namespace QuotaTrayApp
             discoveredIdentity = null;
             status.Text = "";
             UpdateReadingMode();
-            if (HasBindingStore()) Run("list", -1); else UpdateButtons();
+            if (!sharedBindings && HasBindingStore()) Run("list", -1); else UpdateButtons();
+        }
+
+        internal void SyncBindings(ConnectedSlot[] snapshot, string discoveryError)
+        {
+            sharedBindings = true;
+            if (busy || BindingListDirty) return;
+            if (snapshot == null)
+            {
+                waitingForBindings = true;
+                modeLabel.Name = "account-binding-mode";
+                modeLabel.ForeColor = UiTheme.TextColor;
+                modeLabel.Text = L.T(discoveryError ?? "正在读取本地绑定…");
+                UpdateButtons();
+                return;
+            }
+            if (!waitingForBindings && ReferenceEquals(snapshot, displayedBindings)) return;
+            displayedBindings = snapshot;
+            waitingForBindings = false;
+            ApplyList(snapshot);
+            UpdateButtons();
         }
 
         private void UpdateReadingMode()
         {
+            if (waitingForBindings || listingAccounts)
+            {
+                modeLabel.Text = L.T("正在读取本地绑定…");
+                return;
+            }
             bool connected = false, usesCurrentLogin = false;
             foreach (ConnectedSlot slot in slots)
             {
@@ -657,6 +716,11 @@ namespace QuotaTrayApp
             cancellationRequested = true;
             status.Text = AccountText.T("正在取消…");
             UpdateButtons();
+            SignalCancellation();
+        }
+
+        private void SignalCancellation()
+        {
             lock (processGate)
             {
                 if (activeProcess != null)
@@ -668,31 +732,42 @@ namespace QuotaTrayApp
 
         internal void StopForExit()
         {
-            lock (processGate) exiting = true;
-            RequestCancellation();
+            Process owned;
             lock (processGate)
             {
-                if (activeProcess == null) return;
+                if (exiting) return;
+                exiting = true;
+                cancellationRequested = true;
+                owned = activeProcess;
+            }
+            if (owned == null) return;
+            // Let the tray close immediately while this one owned operation finishes cancellation.
+            var drain = new Thread((ThreadStart)delegate
+            {
                 try
                 {
-                    if (activeProcess.WaitForExit(3000)) return;
-                    var stop = new ProcessStartInfo("taskkill.exe", "/PID " + activeProcess.Id + " /T /F");
+                    try { owned.StandardInput.WriteLine("{\"action\":\"cancel\"}"); owned.StandardInput.Flush(); } catch { }
+                    if (owned.WaitForExit(3000) || owned.HasExited) return;
+                    var stop = new ProcessStartInfo("taskkill.exe", "/PID " + owned.Id + " /T /F");
                     stop.UseShellExecute = false;
                     stop.CreateNoWindow = true;
-                    using (Process killer = Process.Start(stop)) killer.WaitForExit(5000);
+                    using (Process killer = Process.Start(stop)) killer.WaitForExit(3000);
                 }
-                catch { }
-            }
+                catch (InvalidOperationException) { } // The query worker already released the handle.
+                catch (Exception) { }
+            });
+            drain.Name = "Account shutdown";
+            drain.Start();
         }
 
         private void Run(string command, int index)
         {
-            if (busy) return;
+            if (busy || IsDisposed || waitingForBindings) return;
             if (command == "query" && requestQuota != null)
             {
                 if (index < 0 || index >= slots.Length || !slots[index].connected || slots[index].pending || sharedQuotaIndex >= 0) return;
                 sharedQuotaIndex = index;
-                sharedQuotaBaseline = knownQuotaTimes[index];
+                sharedQuotaBaseline = latestQuota[index] == null ? DateTime.MinValue : latestQuota[index].LastSuccess;
                 status.Text = AccountText.T("正在检查…");
                 UpdateButtons();
                 if (!requestQuota(SlotNames[index]) && sharedQuotaIndex == index)
@@ -712,55 +787,67 @@ namespace QuotaTrayApp
             sharedQuotaIndex = -1;
             busy = true;
             listingAccounts = command == "list";
+            readOnlyOperation = listingAccounts || command == "discover" || command == "query";
+            if (listingAccounts) UpdateReadingMode();
+            operationStarted = false;
             cancellationRequested = false;
             if (command != "list")
                 SetTextIfChanged(status, AccountText.T(command == "login" ? "请在官方网页完成登录，然后回到这里核对账号。" : "正在检查…"));
             UpdateButtons();
             string slot = index < 0 ? "" : SlotNames[index];
             ConnectedIdentity expected = index < 0 ? null :
-                command == "confirm" ? slots[index].candidateIdentity : slots[index].identity;
+                command == "confirm" || command == "cancel" ? slots[index].candidateIdentity : slots[index].identity;
+            bool verifyWrite = command == "confirm" || command == "cancel" || command == "unbind";
+            expectedBindingKey = verifyWrite && HasIdentity(expected) ? QuotaReminderHistory.IdentityKey(expected) : null;
+            long previousConfirmation = command == "confirm" ? slots[index].confirmedAt : 0;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                ConnectionReply result = Execute(command, slot);
+                ConnectionReply result = verifyWrite && expectedBindingKey == null ? Failure("identity_mismatch") : Execute(command, slot);
+                if (command == "confirm" && operationStarted && !result.ok &&
+                    (result.code == "cancelled" || result.code == "timeout" || result.code == "client_error"))
+                    result = RecoverConfirmation(result, slot, expected, previousConfirmation);
                 Post(delegate
                 {
                     busy = false;
                     listingAccounts = false;
+                    if (result.ok && (command == "confirm" || command == "query") && !SameIdentity(expected, result.identity))
+                        result = Failure("identity_mismatch");
+                    if (!readOnlyOperation && operationStarted && (result.ok || result.code == "timeout" ||
+                        result.code == "cancelled" || result.code == "client_error" || result.code == "identity_mismatch"))
+                        BindingListDirty = true;
+                    // A successful confirmation has already committed, even if the user closed the window.
+                    if (result.ok && (command == "confirm" || command == "unbind"))
+                    {
+                        ApplyBindingChange(index, command, result);
+                        if (closeWhenIdle) { Close(); return; }
+                        if (command == "unbind" && !sharedBindings) { Run("list", -1); return; }
+                        UpdateButtons();
+                        return;
+                    }
                     if (closeWhenIdle) { Close(); return; }
                     if (cancellationRequested && command != "list")
                     {
-                        if (index >= 0)
-                        {
-                            quotaLabels[index].Text = "";
-                            observations[index].checkedAt = null;
-                            observations[index].primary = null;
-                            observations[index].secondary = null;
-                        }
-                        Run("list", -1); // Cancellation may race an already committed confirmation; reload persisted state.
+                        if (!sharedBindings || BindingListDirty) ReconcileCandidates();
+                        else { status.Text = ""; UpdateButtons(); }
                         return;
                     }
                     if (cancellationRequested) result = Failure("cancelled");
-                    if (result != null && result.ok && (command == "confirm" || command == "query") &&
-                        (expected == null || result.identity == null || expected.userId != result.identity.userId || expected.accountId != result.identity.accountId))
-                        result = Failure("identity_mismatch");
-                    if (result != null && result.ok && command == "query" && !ValidWindow(result.primary) && !ValidWindow(result.secondary))
+                    if (result.ok && command == "query" && !ValidWindow(result.primary) && !ValidWindow(result.secondary))
                         result = Failure("no_quota_data");
-                    if (result == null || !result.ok)
+                    if (!result.ok)
                     {
-                        if (index >= 0)
+                        if (command == "query")
                         {
-                            observations[index].code = result == null ? "client_error" : SafeCode(result.code);
-                            observations[index].checkedAt = null;
-                            observations[index].primary = null;
-                            observations[index].secondary = null;
-                            if (command == "query")
-                            {
-                                failedBinding[index] = true;
-                                if (result != null && result.code == "identity_mismatch") quotaLabels[index].Text = "";
-                            }
+                            SetQuotaFailure(index, result.code);
                             SaveObservations();
                         }
-                        string failure = result == null ? "client_error" : result.code;
+                        string failure = result.code;
+                        if (verifyWrite && (failure == "identity_mismatch" || failure == "no_candidate" || failure == "not_connected"))
+                        {
+                            afterListMessage = status.Text = ConnectionError(failure);
+                            ReconcileCandidates();
+                            return;
+                        }
                         status.Text = (command == "discover" || command == "bind-current") &&
                             (failure == "identity_unavailable" || failure == "auth_failed")
                             ? AccountText.T("未识别到可绑定账号。请选择 Codex 查询程序，或点击浏览器授权。")
@@ -769,7 +856,6 @@ namespace QuotaTrayApp
                         if (command == "discover") { discoveredIdentity = null; UpdateReadingMode(); }
                         if (command == "list")
                         {
-                            for (int i = 0; i < slots.Length; i++) failedBinding[i] = knownBinding[i];
                             modeLabel.Text = AccountText.T("账号列表读取失败，请重新打开窗口。");
                         }
                         UpdateButtons();
@@ -777,6 +863,7 @@ namespace QuotaTrayApp
                     }
                     if (command == "list")
                     {
+                        BindingListDirty = false;
                         ApplyList(result.accounts);
                     }
                     else if (command == "discover")
@@ -784,9 +871,7 @@ namespace QuotaTrayApp
                         discoveredIdentity = result.identity;
                         UpdateReadingMode();
                         status.Text = "";
-                        bool anyBound = false;
-                        foreach (ConnectedSlot item in slots) if (item.connected || item.pending) anyBound = true;
-                        if (InitialSetup && !anyBound)
+                        if (InitialSetup && NoBindingOrCandidate())
                         {
                             Run("bind-current", 0);
                             return;
@@ -797,56 +882,25 @@ namespace QuotaTrayApp
                         slots[index].pending = true;
                         slots[index].candidateSource = result.source;
                         slots[index].candidateIdentity = result.identity;
-                        SetIdentity(index, result.identity, true);
+                        RenderSlot(index);
+                        SaveObservations();
                         status.Text = AccountText.T("绑定这个账号？请核对身份后确认，或取消。");
-                    }
-                    else if (command == "confirm")
-                    {
-                        slots[index].pending = false;
-                        slots[index].connected = true;
-                        slots[index].source = slots[index].candidateSource;
-                        slots[index].candidateSource = null;
-                        slots[index].candidateIdentity = null;
-                        knownBinding[index] = true;
-                        failedBinding[index] = false;
-                        if (BindingChanged != null) BindingChanged(this, EventArgs.Empty);
-                        UpdateReadingMode();
-                        slots[index].identity = result.identity;
-                        SetIdentity(index, result.identity, false);
-                        status.Text = AccountText.T("已绑定");
                     }
                     else if (command == "cancel")
                     {
-                        Run("list", -1); // Reload the preserved binding instead of clearing it locally.
-                        return;
-                    }
-                    else if (command == "unbind")
-                    {
-                        slots[index].connected = false;
-                        slots[index].pending = false;
-                        slots[index].identity = null;
-                        slots[index].source = null;
-                        slots[index].candidateIdentity = null;
-                        slots[index].candidateSource = null;
-                        knownBinding[index] = false;
-                        failedBinding[index] = false;
-                        identityLabels[index].Text = "";
-                        quotaLabels[index].Text = "";
-                        observations[index] = new ConnectionObservation { slot = SlotNames[index], code = "not_connected" };
-                        status.Text = AccountText.T("已取消绑定。");
-                        if (BindingChanged != null) BindingChanged(this, EventArgs.Empty);
-                        Run("list", -1);
+                        ReconcileCandidates();
                         return;
                     }
                     else if (command == "query")
                     {
-                        SetIdentity(index, result.identity, false);
-                        quotaLabels[index].Text = QuotaText(result.primary, result.secondary);
+                        latestQuota[index] = new SettingsAccount {
+                            IdentityKey = QuotaReminderHistory.IdentityKey(result.identity),
+                            LastSuccess = DateTime.UtcNow, Plan = result.identity.plan,
+                            Primary = result.primary, Secondary = result.secondary
+                        };
                         failedBinding[index] = false;
-                        observations[index].code = "ok";
-                        observations[index].checkedAt = DateTime.UtcNow.ToString("o");
-                        observations[index].primary = result.primary;
-                        observations[index].secondary = result.secondary;
+                        quotaErrors[index] = null;
+                        RenderSlot(index);
                         SaveObservations();
                         status.Text = AccountText.T("已核对账号并读到额度。");
                     }
@@ -855,54 +909,148 @@ namespace QuotaTrayApp
             });
         }
 
-        // Production quota checks consume the same refreshed account data as the tray.
-        // A successful batch for another account must not confirm the selected slot.
+        private void ReconcileCandidates()
+        {
+            if (!sharedBindings || CandidatesChanged == null) { Run("list", -1); return; }
+            BindingListDirty = false;
+            SyncBindings(null, null);
+            CandidatesChanged(this, EventArgs.Empty);
+        }
+
+        private static bool HasIdentity(ConnectedIdentity identity)
+        {
+            return identity != null && !String.IsNullOrEmpty(identity.userId) && !String.IsNullOrEmpty(identity.accountId);
+        }
+
+        private static bool SameIdentity(ConnectedIdentity first, ConnectedIdentity second)
+        {
+            return HasIdentity(first) && second != null
+                && first.userId == second.userId && first.accountId == second.accountId;
+        }
+
+        private ConnectionReply RecoverConfirmation(ConnectionReply failure, string slot, ConnectedIdentity expected, long previousConfirmation)
+        {
+            ConnectionReply listed;
+            lock (AccountOperationGate.Sync) listed = ExecuteCore("list", "", true);
+            if (listed.ok && listed.accounts != null)
+                foreach (ConnectedSlot item in listed.accounts)
+                    if (item != null && item.slot == slot && item.connected && !item.pending && item.confirmedAt > 0
+                        && item.confirmedAt != previousConfirmation && SameIdentity(expected, item.identity))
+                        return new ConnectionReply { ok = true, identity = item.identity, source = item.source, confirmedAt = item.confirmedAt };
+            return failure;
+        }
+
+        private void ApplyBindingChange(int index, string command, ConnectionReply result)
+        {
+            bool confirmed = command == "confirm";
+            bool changed = !confirmed || !SameIdentity(slots[index].identity, result.identity);
+            slots[index] = new ConnectedSlot {
+                slot = SlotNames[index], connected = confirmed, identity = result.identity,
+                source = confirmed ? result.source ?? slots[index].candidateSource : null,
+                confirmedAt = result.confirmedAt
+            };
+            latestQuota[index] = null;
+            quotaErrors[index] = null;
+            BindingListDirty = false;
+            failedBinding[index] = false;
+            RenderSlot(index);
+            SaveObservations();
+            UpdateReadingMode();
+            status.Text = AccountText.T(confirmed ? "已绑定" : "已取消绑定。");
+            if (changed && BindingInvalidated != null) BindingInvalidated(SlotNames[index]);
+            if (BindingChanged != null) BindingChanged(this, EventArgs.Empty);
+        }
+
+        private static bool MatchesBinding(ConnectedSlot slot, SettingsAccount row)
+        {
+            return row != null && slot.connected && HasIdentity(slot.identity)
+                && row.IdentityKey == QuotaReminderHistory.IdentityKey(slot.identity)
+                && (slot.confirmedAt <= 0 || row.LastSuccess == DateTime.MinValue
+                    || (row.LastSuccess.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds > slot.confirmedAt);
+        }
+
+        private static WindowInfo FreshWindow(SettingsAccount row, bool longWindow)
+        {
+            if (row == null || (row.Freshness != null && row.Freshness.ErrorFor(longWindow) != null)) return null;
+            WindowInfo window = longWindow ? row.Secondary : row.Primary;
+            return ValidWindow(window) ? window : null;
+        }
+
+        private static WindowInfo DisplayWindow(SettingsAccount row, bool longWindow)
+        {
+            if (row == null || row.ReadError == "identity_mismatch" || row.ReadError == "not_connected") return null;
+            if (row.Freshness != null && row.Freshness.ErrorFor(longWindow) == "window_expired") return null;
+            WindowInfo window = longWindow ? row.Secondary : row.Primary;
+            return ValidWindow(window) && !MultiAccountController.WindowExpired(window, DateTime.UtcNow) ? window : null;
+        }
+
+        private static bool ShowQuotaError(SettingsAccount row)
+        {
+            return row != null && (row.ReadError == "identity_mismatch" || row.ReadError == "not_connected" ||
+                (row.Failed && row.RefreshFailureCount >= MultiAccountController.RefreshFailureNoticeThreshold));
+        }
+
+        private void SetQuotaFailure(int index, string code)
+        {
+            failedBinding[index] = true;
+            quotaErrors[index] = SafeCode(code);
+            if (code == "identity_mismatch" || code == "not_connected") latestQuota[index] = null;
+            RenderSlot(index);
+        }
+
         internal void SyncQuotaRefresh(AccountRefreshStatus result, IEnumerable<SettingsAccount> rows)
         {
-            if (requestQuota == null || IsDisposed) return;
+            if (IsDisposed) return;
             SettingsAccount selected = null;
+            bool changed = false;
             if (rows != null)
             {
                 foreach (SettingsAccount row in rows)
                 {
                     if (row == null) continue;
-                    int slot = Array.IndexOf(SlotNames, row.Slot);
-                    if (slot < 0) continue;
-                    knownQuotaTimes[slot] = row.LastSuccess;
-                    if (slot == sharedQuotaIndex) selected = row;
+                    int index = Array.IndexOf(SlotNames, row.Slot);
+                    if (index < 0 || !MatchesBinding(slots[index], row)) continue;
+                    SettingsAccount prior = latestQuota[index];
+                    if (prior != null && row.LastSuccess < prior.LastSuccess &&
+                        row.ReadError != "identity_mismatch" && row.ReadError != "not_connected") continue;
+                    if (index == sharedQuotaIndex) selected = row;
+                    if (row.ReadError == "identity_mismatch" || row.ReadError == "not_connected") latestQuota[index] = null;
+                    else if (row.LastSuccess != DateTime.MinValue) latestQuota[index] = row;
+                    bool wasFailed = failedBinding[index];
+                    failedBinding[index] = ShowQuotaError(row);
+                    changed |= wasFailed != failedBinding[index];
+                    quotaErrors[index] = row.Failed ? SafeCode(row.ReadError) : null;
+                    changed |= RenderSlot(index);
                 }
             }
-            if (sharedQuotaIndex < 0 || result == null || result.Phase == AccountRefreshPhase.Idle || result.Phase == AccountRefreshPhase.Refreshing) return;
-
-            int index = sharedQuotaIndex;
-            sharedQuotaIndex = -1;
-            WindowInfo primary = selected == null || (selected.Freshness != null && selected.Freshness.ShortError != null) ? null : selected.Primary;
-            WindowInfo secondary = selected == null || (selected.Freshness != null && selected.Freshness.LongError != null) ? null : selected.Secondary;
-            bool accepted = (result.Phase == AccountRefreshPhase.Succeeded || result.Phase == AccountRefreshPhase.PartiallyFailed)
-                && selected != null && !selected.Failed && selected.LastSuccess > sharedQuotaBaseline
-                && (ValidWindow(primary) || ValidWindow(secondary));
-            ConnectionObservation observation = observations[index];
-            failedBinding[index] = !accepted;
-            if (accepted)
+            if (sharedQuotaIndex >= 0 && result != null && result.Phase != AccountRefreshPhase.Idle && result.Phase != AccountRefreshPhase.Refreshing)
             {
-                quotaLabels[index].Text = QuotaText(primary, secondary);
-                observation.code = "ok";
-                observation.checkedAt = selected.LastSuccess.ToUniversalTime().ToString("o");
-                observation.primary = primary;
-                observation.secondary = secondary;
-                status.Text = AccountText.T("已核对账号并读到额度。");
+                int index = sharedQuotaIndex;
+                sharedQuotaIndex = -1;
+                bool failed = result.FailedSlots != null && Array.IndexOf(result.FailedSlots, SlotNames[index]) >= 0;
+                bool accepted = !failed && (result.Phase == AccountRefreshPhase.Succeeded || result.Phase == AccountRefreshPhase.PartiallyFailed)
+                    && selected != null && !selected.Failed && String.IsNullOrEmpty(selected.ReadError)
+                    && selected.LastSuccess != DateTime.MinValue && selected.LastSuccess >= sharedQuotaBaseline
+                    && (FreshWindow(selected, false) != null || FreshWindow(selected, true) != null);
+                if (accepted)
+                {
+                    status.Text = selected.LastSuccess == sharedQuotaBaseline
+                        ? AccountText.F("已使用 {0} 的额度读数。", selected.LastSuccess.ToLocalTime().ToString("T"))
+                        : AccountText.T("已核对账号并读到额度。");
+                }
+                else
+                {
+                    string code = (selected == null ? null : selected.ReadError) ?? result.Error ?? "no_quota_data";
+                    if (ShowQuotaError(selected)) SetQuotaFailure(index, code);
+                    status.Text = code == "no_quota_data" ? AccountText.T("本次未读到额度") : ConnectionError(code);
+                }
+                changed = true;
             }
-            else
+            if (changed)
             {
-                string code = (selected == null ? null : selected.ReadError) ?? result.Error ?? "no_quota_data";
-                if (code == "identity_mismatch" || code == "not_connected") quotaLabels[index].Text = "";
-                observation.code = SafeCode(code);
-                observation.checkedAt = null;
-                observation.primary = observation.secondary = null;
-                status.Text = code == "no_quota_data" ? AccountText.T("本次未读到额度") : ConnectionError(code);
+                SaveObservations();
+                UpdateButtons();
             }
-            SaveObservations();
-            UpdateButtons();
         }
 
         private void ApplyList(ConnectedSlot[] accounts)
@@ -912,35 +1060,41 @@ namespace QuotaTrayApp
             accountList.SuspendLayout();
             try
             {
-            for (int i = 0; i < SlotNames.Length; i++)
-            {
-                string slot = SlotNames[i];
-                slots[i] = new ConnectedSlot { slot = slot };
-                observations[i] = new ConnectionObservation { slot = slot, code = "not_checked" };
-                SetTextIfChanged(identityLabels[i], "");
-                SetTextIfChanged(quotaLabels[i], "");
-            }
+            var incoming = new ConnectedSlot[SlotNames.Length];
             if (accounts != null)
                 foreach (ConnectedSlot item in accounts)
                 {
                     if (item == null) continue;
                     int i = Array.IndexOf(SlotNames, item.slot);
                     if (i < 0) continue;
-                    slots[i] = item;
-                    if (item.connected) knownBinding[i] = true;
-                    if (item.pending && !item.connected && item.candidateIdentity == null)
+                    ConnectedSlot copy = item.Copy();
+                    if (copy.pending && !copy.connected && copy.candidateIdentity == null)
                     {
-                        item.candidateIdentity = item.identity;
-                        item.candidateSource = item.source;
+                        copy.candidateIdentity = copy.identity;
+                        copy.candidateSource = copy.source;
                     }
-                    ConnectedIdentity identity = (item.pending ? item.candidateIdentity : item.identity)
-                        ?? new ConnectedIdentity { emailMask = item.emailMask, plan = item.plan };
-                    if (item.connected || item.pending) SetIdentity(i, identity, item.pending);
+                    incoming[i] = copy;
                 }
+            for (int i = 0; i < SlotNames.Length; i++)
+            {
+                ConnectedSlot prior = slots[i];
+                ConnectedSlot item = incoming[i] ?? new ConnectedSlot { slot = SlotNames[i] };
+                bool sameBinding = prior.connected && item.connected && prior.confirmedAt == item.confirmedAt
+                    && prior.source == item.source && SameIdentity(prior.identity, item.identity);
+                if (!sameBinding)
+                {
+                    if (prior.connected || !MatchesBinding(item, latestQuota[i])) latestQuota[i] = null;
+                    failedBinding[i] = ShowQuotaError(latestQuota[i]);
+                    quotaErrors[i] = failedBinding[i] ? SafeCode(latestQuota[i].ReadError) : null;
+                }
+                slots[i] = item;
+                RenderSlot(i);
+            }
             UpdateReadingMode();
-            ActiveControl = locateButton;
+            ActiveControl = NoBindingOrCandidate() ? discoverButton : locateButton;
             accountList.AutoScrollPosition = Point.Empty;
-            SetTextIfChanged(status, "");
+            SetTextIfChanged(status, afterListMessage ?? "");
+            afterListMessage = null;
             SaveObservations();
             }
             finally
@@ -951,17 +1105,41 @@ namespace QuotaTrayApp
             }
         }
 
-        private void SetIdentity(int index, ConnectedIdentity identity, bool pending)
+        private bool RenderSlot(int index)
         {
-            if (identity == null) return;
-            string mask = SafeEmailMask(identity.emailMask);
-            string plan = SafePlan(identity.plan);
-            string source = pending ? slots[index].candidateSource : slots[index].source;
-            identityLabels[index].Text = mask + "  ·  " + PlanNames.Title(plan)
+            ConnectedSlot slot = slots[index];
+            SettingsAccount row = latestQuota[index];
+            if (!MatchesBinding(slot, row) || slot.pending || row.LastSuccess == DateTime.MinValue) row = null;
+            ConnectedIdentity identity = slot.pending ? slot.candidateIdentity : slot.identity;
+            if (identity == null && (slot.pending || slot.connected))
+                identity = new ConnectedIdentity { emailMask = slot.emailMask, plan = slot.plan };
+            string mask = identity == null ? null : SafeEmailMask(identity.emailMask);
+            string plan = identity == null ? null : SafePlan(row != null && !String.IsNullOrEmpty(row.Plan) ? row.Plan : identity.plan);
+            string source = slot.pending ? slot.candidateSource : slot.source;
+            string caption = identity == null ? "" : mask + "  ·  " + PlanNames.Title(plan)
                 + (source == "current" ? "  ·  " + AccountText.T("Codex 当前登录") : "");
-            observations[index].connected = slots[index].connected;
-            observations[index].emailMask = mask;
-            observations[index].plan = plan;
+            WindowInfo primary = DisplayWindow(row, false), secondary = DisplayWindow(row, true);
+            bool hasQuota = primary != null || secondary != null;
+            string quota = !slot.connected || slot.pending ? "" :
+                hasQuota ? QuotaText(primary, secondary) : AccountText.T("等待读数…");
+            SetTextIfChanged(identityLabels[index], caption);
+            SetTextIfChanged(quotaLabels[index], quota);
+
+            ConnectionObservation observation = observations[index];
+            string code = slot.pending ? "not_checked" : quotaErrors[index] ?? (hasQuota ? "ok" : slot.connected ? "not_checked" : "not_connected");
+            string checkedAt = code == "ok" ? row.LastSuccess.ToUniversalTime().ToString("o") : null;
+            if (code != "ok") primary = secondary = null;
+            if (observation.connected == slot.connected && observation.emailMask == mask && observation.plan == plan &&
+                observation.code == code && observation.checkedAt == checkedAt && observation.primary == primary && observation.secondary == secondary)
+                return false;
+            observation.connected = slot.connected;
+            observation.emailMask = mask;
+            observation.plan = plan;
+            observation.code = code;
+            observation.checkedAt = checkedAt;
+            observation.primary = primary;
+            observation.secondary = secondary;
+            return true;
         }
 
         private static string SafeEmailMask(string value)
@@ -1024,9 +1202,9 @@ namespace QuotaTrayApp
             foreach (WindowInfo w in new WindowInfo[] { primary, secondary })
             {
                 if (w == null || w.used < 0 || w.used > 100 || w.windowMins <= 0) continue;
-                string window = QuotaWindow.IsLong(w.windowMins) ? AccountText.F("{0} 天", QuotaWindow.Days(w.windowMins)) : AccountText.F("{0} 小时", Math.Round(w.windowMins / 60, 1));
+                string window = QuotaWindowText.Title(w);
                 if (text.Length > 0) text += "   ";
-                text += AccountText.F("{0}剩余 {1}%", window, 100 - (int)Math.Round(w.used));
+                text += window + TrayContext.QuotaRemainingText(w.used);
             }
             return text.Length == 0 ? AccountText.T("暂无额度窗口数据") : text;
         }
@@ -1043,7 +1221,10 @@ namespace QuotaTrayApp
 
         private ConnectionReply Execute(string command, string slot)
         {
-            lock (AccountOperationGate.Sync) return ExecuteCore(command, slot);
+            while (!Monitor.TryEnter(AccountOperationGate.Sync, 100))
+                if (cancellationRequested) return Failure("cancelled");
+            try { return cancellationRequested ? Failure("cancelled") : ExecuteCore(command, slot, false); }
+            finally { Monitor.Exit(AccountOperationGate.Sync); }
         }
 
         private static bool NeedsQueryHelper(string command)
@@ -1051,7 +1232,7 @@ namespace QuotaTrayApp
             return command != "list" && command != "unbind" && command != "cancel";
         }
 
-        private ConnectionReply ExecuteCore(string command, string slot)
+        private ConnectionReply ExecuteCore(string command, string slot, bool recoverConfirmation)
         {
             ConnectionReply result = null;
             object resultGate = new object();
@@ -1073,6 +1254,9 @@ namespace QuotaTrayApp
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.StandardErrorEncoding = Encoding.UTF8;
+                if (expectedBindingKey != null && !recoverConfirmation)
+                    psi.EnvironmentVariables["QUOTA_EXPECTED_BINDING"] = expectedBindingKey;
+                else psi.EnvironmentVariables.Remove("QUOTA_EXPECTED_BINDING");
                 if (!string.IsNullOrEmpty(helper)) psi.EnvironmentVariables["CODEX_CLI_PATH"] = helper;
                 else psi.EnvironmentVariables.Remove("CODEX_CLI_PATH");
                 using (var p = new Process())
@@ -1085,7 +1269,7 @@ namespace QuotaTrayApp
                         if (e.Data.Length > 32768) { lock (resultGate) badOutput = true; return; }
                         try
                         {
-                            ConnectionReply msg = new JavaScriptSerializer().Deserialize<ConnectionReply>(e.Data);
+                            ConnectionReply msg = TrayContext.ReadAccountReply(e.Data);
                             if (msg == null) return;
                             if (command != "list" && command != "discover" && msg.slot != slot)
                             {
@@ -1129,11 +1313,12 @@ namespace QuotaTrayApp
                     };
                     lock (processGate)
                     {
-                        if (exiting || cancellationRequested) return Failure("cancelled");
+                        if (exiting || (cancellationRequested && !recoverConfirmation)) return Failure("cancelled");
                         try { p.Start(); }
                         catch (System.ComponentModel.Win32Exception) { return Failure("node_start_failed"); }
                         catch (InvalidOperationException) { return Failure("node_start_failed"); }
                         activeProcess = p;
+                        operationStarted = true;
                     }
                     p.BeginOutputReadLine();
                     p.BeginErrorReadLine();
@@ -1142,7 +1327,7 @@ namespace QuotaTrayApp
                     int timeout = command == "login" ? 240000 : command == "list" ? 15000 : 40000;
                     while (!p.WaitForExit(200))
                     {
-                        if (cancellationRequested && cancelAt < 0) cancelAt = clock.ElapsedMilliseconds;
+                        if (cancellationRequested && !recoverConfirmation && cancelAt < 0) cancelAt = clock.ElapsedMilliseconds;
                         if (clock.ElapsedMilliseconds < timeout && (cancelAt < 0 || clock.ElapsedMilliseconds - cancelAt < 12000)) continue;
                         // Kill only the process tree created by this operation; never a global Codex process.
                         try

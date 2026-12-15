@@ -10,7 +10,7 @@ using System.Windows.Forms;
 
 namespace QuotaTrayApp
 {
-    internal sealed class SettingsAccount { internal string Slot, Source, Label, Plan, EmailMask, Quota, ReadError, ReadPhase; internal int DisplayNumber; internal WindowInfo Primary, Secondary; internal ResetCreditsInfo ResetCredits; internal DailyPaceProgress DailyPaceProgress; internal QuotaActivities Activities; internal DateTime LastSuccess; internal QuotaWindowFreshness Freshness; internal bool Failed; internal bool Visible; internal int NotifyLevel; internal int RefreshFailureCount = MultiAccountController.RefreshFailureNoticeThreshold; internal bool DailyPace = true; internal bool ResetCredit = true; }
+    internal sealed class SettingsAccount { internal string Slot, Source, Label, Plan, EmailMask, Quota, ReadError, ReadPhase, IdentityKey; internal int DisplayNumber; internal WindowInfo Primary, Secondary, AdditionalWindow; internal ResetCreditsInfo ResetCredits; internal DailyPaceProgress DailyPaceProgress; internal QuotaActivities Activities; internal DateTime LastSuccess; internal QuotaWindowFreshness Freshness; internal bool Failed; internal bool Visible; internal int NotifyLevel; internal int RefreshFailureCount = MultiAccountController.RefreshFailureNoticeThreshold; internal bool DailyPace = true; internal bool ResetCredit = true; }
     internal sealed class SettingsSnapshot
     {
         internal List<SettingsAccount> Accounts;
@@ -24,11 +24,13 @@ namespace QuotaTrayApp
         internal bool AutoStart, AccountsLoading, CodexMissing;
         internal AccountRefreshStatus AccountRefresh;
     }
-    internal sealed class SettingsActions
+    internal sealed partial class SettingsActions
     {
         internal Func<SettingsSnapshot> Read;
         internal Action ConnectAccounts, RefreshAll, LocateCodex, CreateShortcut, Exit;
         internal Func<string[], string, bool> SaveDisplay;
+        internal Func<bool> RetryFailedAccounts;
+        internal Func<string, bool> TrySetLanguage, TrySetTheme;
         internal Func<string, int, bool> SetAccountLevel;
         internal Func<int, bool> ApplyGlobalLevel;
         internal Func<bool, bool> ApplyGlobalDailyPace;
@@ -45,7 +47,7 @@ namespace QuotaTrayApp
         internal Func<Version> ReadVersion;
     }
 
-    internal sealed class QuotaSettingsForm : UiWindow
+    internal sealed partial class QuotaSettingsForm : UiWindow
     {
         private readonly SettingsActions actions;
         private readonly UiFlowPanel sidebar, content;
@@ -55,13 +57,25 @@ namespace QuotaTrayApp
         private readonly Dictionary<Control, int> baseChildTops = new Dictionary<Control, int>();
         private double scrollTarget, scrollCurrent, overscroll;
         private int maxScroll, totalContentHeight, lastAppliedOffset = int.MinValue;
-        private bool applyingScroll;
+        private bool applyingScroll, restoringContentFocus;
         [DllImport("user32.dll")] private static extern IntPtr BeginDeferWindowPos(int numWindows);
         [DllImport("user32.dll")] private static extern IntPtr DeferWindowPos(IntPtr winPosInfo, IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] private static extern bool EndDeferWindowPos(IntPtr winPosInfo);
         [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hwnd, IntPtr rectUpdate, IntPtr regionUpdate, uint flags);
         private readonly RadioButton[] navigation = new RadioButton[4];
-        private bool updatingNavigation, resizingCards;
+        private bool updatingNavigation, resizingCards, restoringPage;
+        private readonly Dictionary<string, SavedPage> inactivePages = new Dictionary<string, SavedPage>();
+        private object[] pageInputs;
+        private int choiceWidth;
+
+        private sealed class SavedPage
+        {
+            internal Control[] Roots;
+            internal object[] Inputs;
+            internal SettingsSnapshot Data;
+            internal int Width;
+            internal void Dispose() { foreach (Control root in Roots) root.Dispose(); }
+        }
         private readonly System.Windows.Forms.Timer themeTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer currentNoticeTimer = new System.Windows.Forms.Timer();
         private readonly ToolTip tips = new ToolTip();
@@ -74,12 +88,20 @@ namespace QuotaTrayApp
         private int? pendingGlobalLevel;
         private readonly Dictionary<string, FlowLayoutPanel> accountQuotaRows = new Dictionary<string, FlowLayoutPanel>();
         private Button accountRefreshButton;
-        private UiLabel accountRefreshLabel;
+        private Button retryRefreshButton;
+        private UiLabel accountRefreshLabel, batchFailureLabel;
+        private bool retryRequestRejected;
         private string page;
         private SettingsSnapshot snapshot;
         private readonly List<CheckBox> displayToggles = new List<CheckBox>();
         private UiComboBox desktop;
         private Label error;
+        private Button saveDisplayButton;
+        private string displayFeedback;
+        private bool displayFeedbackWarning;
+        private readonly Dictionary<string, KeyValuePair<string, bool>> displayDraft =
+            new Dictionary<string, KeyValuePair<string, bool>>(StringComparer.Ordinal);
+        private string desktopDraftSlot, desktopDraftIdentity;
         private readonly List<string> desktopSlots = new List<string>();
         private static readonly string[] Pages = { "accounts", "display", "notifications", "general" };
         private static readonly string[] PageNames = { "账号", "显示", "额度提醒", "通用" };
@@ -94,7 +116,7 @@ namespace QuotaTrayApp
         private int LongSelectWidth { get { return S(252); } }
         private int CardPaddingSize { get { return CardInset; } }
         private const string DailyPaceHelpKey = "按 7 天剩余额度与距重置天数动态提醒今日建议上限；也可在下方按账号单独开关。";
-        private const string DailyPaceTipKey = "按 7 天剩余额度与距重置天数动态计算每日建议上限，防止提前用光。\n开启后：当日达到推荐用量时静默提醒一次（每天每账号最多一次；已耗尽或最后 24 小时不提醒）。\n关闭后：不再弹出每日推荐用量提示。";
+        private const string DailyPaceTipKey = "按 7 天剩余额度与距重置天数动态计算每日建议上限，防止提前用光。\n开启后：当日达到推荐用量时每账号每天最多提醒一次，声音跟随提醒设置。已耗尽或最后 24 小时不提醒。\n关闭后：不再弹出每日推荐用量提示。";
         private const string ResetCreditHelpKey = "在「账号」页查看现有重置券，新发券或临近过期时提醒；也可在下方按账号单独开关。";
         private const string ResetCreditTipKey = "开启后：在设置「账号」页显示可用重置券张数与最近过期时间；官方发放新重置券或距离过期不足 24 小时时弹窗提醒。\n关闭后：不再弹出新券与临期提醒。";
         private static readonly string[] LevelTips = {
@@ -106,6 +128,8 @@ namespace QuotaTrayApp
 
         private static readonly Dictionary<string, string[]> Translations = new Dictionary<string, string[]> {
             { "外观", new string[] { "外観", "Appearance" } },
+            { "立即生效", new string[] { "すぐに適用", "Applies instantly" } },
+            { "账号已更改，已清除该账号的未保存选择。", new string[] { "アカウントが変更されたため、そのアカウントの未保存の選択を解除しました。", "The account changed. Its unsaved selections were cleared." } },
             { "账号 {0}", new string[] { "アカウント {0}", "Account {0}" } },
             { "跟随系统", new string[] { "システム設定", "System" } },
             { "浅色", new string[] { "ライト", "Light" } },
@@ -152,6 +176,13 @@ namespace QuotaTrayApp
             { "刷新成功", new string[] { "更新完了", "Refreshed" } },
             { "部分刷新失败", new string[] { "一部更新失敗", "Some failed" } },
             { "刷新失败", new string[] { "更新失敗", "Refresh failed" } },
+            { "重试失败账号", new string[] { "失敗したアカウントを再試行", "Retry failed accounts" } },
+            { "未能开始重试，请再次尝试。", new string[] { "再試行を開始できませんでした。もう一度お試しください。", "Could not start the retry. Try again." } },
+            { "未更新：{0}", new string[] { "未更新：{0}", "Not updated: {0}" } },
+            { "上次成功 {0}", new string[] { "前回の成功 {0}", "Last successful at {0}" } },
+            { "上次额度", new string[] { "前回の残量", "Last known" } },
+            { "绑定账号", new string[] { "アカウントを連携", "Connect an account" } },
+            { "重试读取", new string[] { "再読み込み", "Retry loading" } },
             { "检查网络后再刷新。", new string[] { "ネット接続を確認して再試行してください。", "Check your connection and try again." } },
             { "服务暂时限制刷新，请稍后再试。", new string[] { "更新が一時的に制限されています。しばらくしてから再試行してください。", "Refresh is temporarily rate limited. Try again shortly." } },
             { "其他账号操作尚未完成，请稍后再刷新。", new string[] { "別のアカウント操作が終わってから、もう一度更新してください。", "Wait for the other account operation to finish, then refresh again." } },
@@ -159,7 +190,7 @@ namespace QuotaTrayApp
             { "请先绑定账号。", new string[] { "先にアカウントを連携してください。", "Connect an account first." } },
             { "查询超时，可以再次点击刷新。", new string[] { "確認がタイムアウトしました。更新を再試行できます。", "The query timed out. You can refresh again." } },
             { "可以再次点击刷新。", new string[] { "更新を再試行できます。", "You can refresh again." } },
-            { "绑定或更改账号", new string[] { "アカウントを接続・変更", "Connect or change accounts" } },
+            { "绑定或更改账号", new string[] { "アカウント管理", "Manage accounts" } },
             { "选择要显示的账号", new string[] { "表示するアカウントを選択", "Choose accounts to display" } },
             { "桌面快捷方式图标", new string[] { "デスクトップのショートカットアイコン", "Desktop shortcut icon" } },
             { "自动", new string[] { "自動", "Automatic" } },
@@ -175,8 +206,8 @@ namespace QuotaTrayApp
                 "7日間の残量とリセットまでの日数から1日の目安を通知します。下のアカウント別に個別の変更もできます。",
                 "Dynamically alerts on a suggested daily budget from your 7-day quota; toggle per account below." } },
             { DailyPaceTipKey, new string[] {
-                "7日間の残量とリセットまでの日数から1日の目安を動的に計算し、使いすぎを防ぎます。\nオン時：目安に達すると無音で1日1回通知します（残量0%や残り24時間以内は通知しません）。\nオフ時：推奨使用量の通知は表示されません。",
-                "Dynamically estimates a daily budget from your remaining 7-day quota and days until reset so you do not run out early.\nWhen on: shows one silent alert per account per day once reached (skipped at 0% or in the final 24h).\nWhen off: no daily pace alerts are shown." } },
+                "7日間の残量とリセットまでの日数から1日の目安を動的に計算し、使いすぎを防ぎます。\nオン時：目安に達するとアカウントごとに1日1回まで通知し、音は通知設定に従います。残量0%や残り24時間以内は通知しません。\nオフ時：推奨使用量の通知は表示されません。",
+                "Dynamically estimates a daily budget from your remaining 7-day quota and days until reset so you do not run out early.\nWhen the daily guide is reached, alerts appear at most once per account per day. Sound follows your alert settings. Alerts are skipped at 0% remaining or in the final 24 hours.\nWhen off: no daily pace alerts are shown." } },
             { "重置券提醒", new string[] { "リセット券アラート", "Reset pass alerts" } },
             { ResetCreditHelpKey, new string[] {
                 "「アカウント」画面でリセット券を確認し、新規付与や期限間近を通知します。下のアカウント別に個別の変更もできます。",
@@ -197,7 +228,7 @@ namespace QuotaTrayApp
             { "开机启动", new string[] { "Windowsの起動時に開始", "Start with Windows" } },
             { "有更新时自动更新", new string[] { "更新時に自動アップデート", "Update automatically" } },
             { "创建桌面快捷方式", new string[] { "デスクトップにショートカットを作成", "Create desktop shortcut" } },
-            { "手动选择 Codex", new string[] { "Codexを手動で選択", "Choose Codex manually" } },
+            { "手动选择 Codex", new string[] { "Codex を選択", "Locate Codex" } },
             { "退出程序", new string[] { "アプリを終了", "Exit application" } },
             { "今日推荐用量", new string[] { "本日の推奨目安", "Today's pace" } },
             { "仅参考", new string[] { "目安", "Guide" } },
@@ -261,7 +292,9 @@ namespace QuotaTrayApp
             content.FlowDirection = FlowDirection.TopDown;
             content.WrapContents = false;
             content.AutoScroll = false;
-            content.Padding = new Padding(S(18), S(15), S(18), S(14));
+            // Keep the scrollbar outside the fill panel's paint area, within the right inset.
+            Padding = new Padding(0, ScaledCaptionHeight, S(16), 0);
+            content.Padding = new Padding(S(18), S(15), S(18) - Padding.Right, S(14));
             content.GetCustomScroll = delegate { return new Point(0, -(int)Math.Round(scrollCurrent)); };
             content.SetCustomScroll = delegate(Point pt)
             {
@@ -272,6 +305,7 @@ namespace QuotaTrayApp
                 ApplyCustomScroll();
             };
             content.AfterCustomLayout = delegate { CaptureBasePositionsAndApplyScroll(); };
+            content.ControlAdded += delegate(object sender, ControlEventArgs args) { if (!restoringPage) TrackContentFocus(args.Control); };
             scrollBar = new UiScrollBar();
             scrollBar.Name = "content-scrollbar";
             scrollBar.Visible = false;
@@ -330,7 +364,7 @@ namespace QuotaTrayApp
                 });
             };
             Navigate(page);
-            Shown += delegate { ResizeCards(); };
+            Shown += delegate { ResizeCards(); pageInputs = PageInputs(snapshot); };
             UiTheme.Hook(this);
             themeTimer.Interval = 2000;
             themeTimer.Tick += delegate { UiTheme.RefreshSystem(); RefreshReleaseStatus(); };
@@ -351,6 +385,15 @@ namespace QuotaTrayApp
             bool samePage = this.page == nextPage;
             if (samePage && nextPage == "display" && desktop != null) return;
             if (samePage && nextPage == "accounts" && snapshot != null) { RefreshAccounts(); return; }
+            if (!samePage && snapshot != null)
+            {
+                EndRename(true, false);
+                // Detaching should not make the entire tree inherit the system font twice.
+                foreach (Control root in content.Controls)
+                    if (root.Font == Font) root.Font = Font;
+                inactivePages[this.page] = new SavedPage { Inputs = pageInputs, Data = snapshot,
+                    Roots = content.Controls.Cast<Control>().ToArray(), Width = content.ClientSize.Width };
+            }
             this.page = nextPage;
             Reload(samePage);
         }
@@ -375,8 +418,13 @@ namespace QuotaTrayApp
             {
                 SettingsAccount before = snapshot.Accounts[i], after = current.Accounts[i];
                 sameAccounts = before.Slot == after.Slot && before.Source == after.Source && before.DisplayNumber == after.DisplayNumber &&
-                    before.Plan == after.Plan && before.EmailMask == after.EmailMask;
+                    before.Plan == after.Plan && before.EmailMask == after.EmailMask && before.IdentityKey == after.IdentityKey &&
+                    (page != "display" || before.Visible == after.Visible);
             }
+            if (page == "display") sameAccounts &= current.DesktopSlot == snapshot.DesktopSlot;
+            if (page == "accounts")
+                sameAccounts &= current.Accounts.Count == accountQuotaRows.Count &&
+                    current.Accounts.All(account => accountQuotaRows.ContainsKey(account.Slot));
             if (!sameAccounts)
             {
                 Reload(true, current);
@@ -385,21 +433,75 @@ namespace QuotaTrayApp
 
             if (page != "accounts") return;
             snapshot = current;
-            UpdateAccountRefresh();
-            bool layoutChanged = false;
-            foreach (SettingsAccount account in current.Accounts)
+            RefreshAccountReadings();
+        }
+
+        private void RefreshAccountReadings()
+        {
+            bool layoutChanged = UpdateAccountRefresh();
+            layoutChanged |= RefreshAvailability();
+            foreach (SettingsAccount account in snapshot.Accounts)
                 layoutChanged |= UpdateAccountQuota(accountQuotaRows[account.Slot], account);
             if (layoutChanged) ResizeCards();
         }
 
+        // Keep at most one control tree per tab. Compare values, not mutable account objects.
+        // Quota readings are deliberately absent: returning to Accounts updates its meters in place.
+        private object[] PageInputs(SettingsSnapshot data)
+        {
+            var key = new List<object> { L.Lang, data.Language, data.Theme, UiTheme.Dark, GlassEnabled,
+                SystemInformation.HighContrast, UiScale };
+            if (page == "general")
+            {
+                key.Add(data.AutoStart);
+                key.Add(data.AutoUpdate);
+                return key.ToArray();
+            }
+            key.Add(data.AccountsLoading);
+            key.Add(data.AccountReadError);
+            key.Add(data.CodexMissing);
+            if (page == "display") key.Add(data.DesktopSlot);
+            if (page == "notifications")
+                key.Add(new { data.DefaultNotifyLevel, data.DefaultDailyPace, data.DefaultResetCredit,
+                    data.NotifySound, data.NotifyVolume });
+            foreach (var row in data.Accounts)
+            {
+                key.Add(new { row.Slot, row.IdentityKey, row.DisplayNumber, row.Source, row.Plan, row.EmailMask,
+                    Name = AccountNumber(row, true) });
+                if (page == "display") key.Add(new { row.Label, row.Visible });
+                if (page == "notifications") key.Add(new { row.NotifyLevel, row.DailyPace, row.ResetCredit });
+            }
+            return key.ToArray();
+        }
+
+        private void ResetPageControls()
+        {
+            if (page == "accounts")
+            {
+                accountQuotaRows.Clear();
+                accountRefreshButton = retryRefreshButton = null;
+                accountRefreshLabel = batchFailureLabel = null;
+            }
+            if (page == "general") { checkUpdateButton = null; updateMessage = null; }
+            if (page == "display")
+            {
+                displayToggles.Clear(); desktopSlots.Clear();
+                desktop = null; error = null; saveDisplayButton = null;
+            }
+        }
+
         private void Reload(bool preserveScroll, SettingsSnapshot current = null)
         {
+            // A structural refresh may rebuild these controls. Restore only the same binding.
+            var draft = CaptureNameDraft(preserveScroll && page == "accounts");
             double oldScrollY = scrollCurrent;
-            bool keepRefreshFocus = page == "accounts" && accountRefreshButton != null && accountRefreshButton.Focused;
+            Control priorFocus = preserveScroll ? FocusedContentDescendant(content) : null;
+            string focusName = priorFocus == null ? null : priorFocus.Name;
             snapshot = current ?? ReadSnapshot();
             FontFamily targetFamily = UiTheme.FontFamilyFor(snapshot.Language);
             if (!Equals(Font.FontFamily, targetFamily))
             {
+                choiceWidth = 0;
                 Font oldFont = Font;
                 Font = new Font(targetFamily, 10.5f);
                 foreach (RadioButton nav in navigation) nav.Font = Font;
@@ -415,18 +517,29 @@ namespace QuotaTrayApp
                 if (oldFont != null) oldFont.Dispose();
                 PositionVersionFooter();
             }
-            accountQuotaRows.Clear();
-            accountRefreshButton = null;
-            accountRefreshLabel = null;
+            object[] nextInputs = PageInputs(snapshot);
+            SavedPage cached;
+            inactivePages.TryGetValue(page, out cached);
+            inactivePages.Remove(page);
+            // A callback may also have modified the old snapshot since the controls were built.
+            if (cached != null && (!cached.Inputs.SequenceEqual(nextInputs) ||
+                (page != "accounts" && !cached.Inputs.SequenceEqual(PageInputs(cached.Data)))))
+            {
+                cached.Dispose();
+                cached = null;
+            }
             Text = T("额度显示器设置");
             TitlePrimary = T("额度显示器"); TitleSecondary = T("设置"); TitleBar.Invalidate();
             if (versionLabel != null) versionLabel.Text = VersionCaption();
             content.SuspendLayout();
-            while (content.Controls.Count > 0) content.Controls[0].Dispose();
+            if (preserveScroll)
+            {
+                while (content.Controls.Count > 0) content.Controls[0].Dispose();
+            }
+            else content.Controls.Clear();
+            pageInputs = nextInputs;
             baseChildTops.Clear();
             lastAppliedOffset = int.MinValue;
-            checkUpdateButton = null; updateMessage = null;
-            displayToggles.Clear(); desktopSlots.Clear(); desktop = null; error = null;
             updatingNavigation = true;
             for (int i = 0; i < Pages.Length; i++)
             {
@@ -434,27 +547,91 @@ namespace QuotaTrayApp
                 navigation[i].Checked = Pages[i] == page;
             }
             updatingNavigation = false;
-            Label heading = TextLine(T(PageNames[Array.IndexOf(Pages, page)]), true);
-            heading.Name = "page-heading"; heading.Font = new Font(Font.FontFamily, 17f, FontStyle.Bold);
-            Font headingFont = heading.Font;
-            heading.Disposed += delegate { headingFont.Dispose(); };
-            heading.Margin = new Padding(0, 0, 0, 4); content.Controls.Add(heading);
-            string subtitle = page == "accounts" ? "账号与额度" : page == "display" ? "选择通知区域与桌面显示的账号" : page == "notifications" ? "独立设置每个账号的提醒" : "语言与系统";
-            Label caption = TextLine(subtitle, false); caption.Name = "page-caption"; caption.UseMnemonic = false; caption.Margin = new Padding(0, 0, 0, LayoutGap); content.Controls.Add(caption);
-            if (page == "accounts") AccountsPage();
-            else if (page == "display") DisplayPage();
-            else if (page == "notifications") NotificationsPage();
-            else GeneralPage();
-            RefreshReleaseStatus(true);
-            UiTheme.Apply(this);
-            content.ResumeLayout();
-            ResizeCards();
-            content.PerformLayout();
-            scrollTarget = scrollCurrent = preserveScroll ? Math.Max(0, Math.Min(maxScroll, oldScrollY)) : 0;
+            scrollTarget = scrollCurrent = preserveScroll ? oldScrollY : 0;
             overscroll = 0;
             scrollTimer.Stop();
+            if (cached != null)
+            {
+                restoringPage = true;
+                try { content.Controls.AddRange(cached.Roots); }
+                finally { restoringPage = false; }
+                // Preference handlers close over the same rows as their page.
+                if (page != "accounts") snapshot = cached.Data;
+                content.ResumeLayout(true);
+                if (page == "accounts") RefreshAccountReadings();
+                if (page == "general") RefreshReleaseStatus(true);
+                if (cached.Width != content.ClientSize.Width) ResizeCards();
+                content.PerformLayout();
+                ApplyCustomScroll();
+                return;
+            }
+            // Build and size each control before it receives a native window. This avoids
+            // creating, resizing and repainting every intermediate FlowLayoutPanel layout.
+            content.Visible = false;
+            try
+            {
+                ResetPageControls();
+                AddPageHeader();
+                if (page == "accounts") AccountsPage();
+                else if (page == "display") DisplayPage();
+                else if (page == "notifications") NotificationsPage();
+                else GeneralPage();
+                RefreshReleaseStatus(true);
+                UiTheme.Apply(this);
+                content.ResumeLayout(false);
+                ResizeCards();
+            }
+            finally { content.Visible = true; }
+            content.PerformLayout();
+            scrollTarget = scrollCurrent = preserveScroll ? Math.Max(0, Math.Min(maxScroll, oldScrollY)) : 0;
             ApplyCustomScroll();
-            if (keepRefreshFocus && accountRefreshButton != null) accountRefreshButton.Select();
+            if (draft != null) draft();
+            else if (!String.IsNullOrEmpty(focusName))
+            {
+                Control replacement = content.Controls.Find(focusName, true).FirstOrDefault(c => c.CanSelect);
+                if (replacement != null)
+                {
+                    restoringContentFocus = true;
+                    try { replacement.Select(); }
+                    finally { restoringContentFocus = false; }
+                }
+            }
+        }
+
+        private void AddPageHeader()
+        {
+            var header = new UiPanel { Name = "page-header", Margin = new Padding(0, 0, 0, LayoutGap) };
+            var titleFont = new Font(Font.FontFamily, 17f, FontStyle.Bold);
+            var heading = TextLine(PageNames[Array.IndexOf(Pages, page)], false);
+            heading.Name = "page-heading";
+            heading.Font = titleFont;
+            heading.Disposed += delegate { titleFont.Dispose(); };
+            string subtitle = page == "accounts" ? "账号与额度" : page == "display" ? "选择通知区域与桌面显示的账号"
+                : page == "notifications" ? "独立设置每个账号的提醒" : "语言与系统";
+            var caption = TextLine(subtitle, false);
+            caption.Name = "page-caption";
+            header.Controls.Add(heading);
+            header.Controls.Add(caption);
+            content.Controls.Add(header);
+        }
+
+        private static int TextBaseline(Font font)
+        {
+            var family = font.FontFamily;
+            return (int)Math.Round((double)font.Height * family.GetCellAscent(font.Style) / family.GetLineSpacing(font.Style));
+        }
+
+        private void LayoutPageHeader(Control header, int width)
+        {
+            var heading = header.Controls["page-heading"];
+            var caption = header.Controls["page-caption"];
+            heading.MaximumSize = caption.MaximumSize = new Size(width, 0);
+            // Label already includes horizontal text padding. Align the two font baselines.
+            int x = heading.Right;
+            int y = Math.Max(0, TextBaseline(heading.Font) - TextBaseline(caption.Font));
+            caption.Location = x + caption.Width <= width
+                ? new Point(x, y) : new Point(0, heading.Bottom + S(2));
+            header.Size = new Size(width, Math.Max(heading.Bottom, caption.Bottom));
         }
 
         private GroupBox Card(string slot = null)
@@ -480,10 +657,11 @@ namespace QuotaTrayApp
             content.SuspendLayout();
             try
             {
-                // The client area already excludes the visible scrollbar.
+                // The gutter is reserved even when the page fits, so the card edges stay fixed.
                 int width = Math.Max(S(250), content.ClientSize.Width - content.Padding.Horizontal);
                 foreach (Control c in content.Controls)
                 {
+                    if (c.Name == "page-header") { LayoutPageHeader(c, width); continue; }
                     GroupBox card = c as GroupBox;
                     if (card == null) { c.MaximumSize = new Size(width, 0); continue; }
                     FlowLayoutPanel inner = Inner(card);
@@ -506,17 +684,16 @@ namespace QuotaTrayApp
                                     ? new Padding(gap, 0, 0, 0)
                                     : new Padding(Math.Max(0, innerWidth - apply.Width), LayoutGap, 0, 0);
                             }
-                            if (row.Name == "account-header")
+                            if (row.Name == "account-header") LayoutAccountHeader(row, innerWidth);
+                            if (row.Name == "account-actions") LayoutAccountActions(row, innerWidth);
+                            if (row.Name == "display-actions")
+                                desktop.Width = Math.Max(S(150), Math.Min(LongSelectWidth, innerWidth - saveDisplayButton.Width - LayoutGap));
+                            if (row.Name == "display-account")
                             {
-                                Control email = row.Controls["account-email"];
-                                if (email != null)
-                                {
-                                    int used = 0;
-                                    foreach (Control part in row.Controls)
-                                        if (part != email) used += part.GetPreferredSize(Size.Empty).Width + part.Margin.Horizontal;
-                                    Size natural = email.GetPreferredSize(Size.Empty);
-                                    email.Size = new Size(Math.Min(natural.Width, Math.Max(1, innerWidth - used)), natural.Height);
-                                }
+                                Control toggle = row.Controls[0];
+                                Size preferred = toggle.GetPreferredSize(Size.Empty);
+                                toggle.Size = new Size(Math.Min(innerWidth, preferred.Width), preferred.Height);
+                                tips.SetToolTip(toggle, toggle.Width < preferred.Width ? toggle.Text : "");
                             }
                         }
                         if (child.Name == "account-quota-summary") LayoutAccountSummary(child, innerWidth);
@@ -537,7 +714,69 @@ namespace QuotaTrayApp
             }
             CaptureBasePositionsAndApplyScroll();
         }
-        private bool PageScrollable { get { return page != "general"; } }
+        private void TrackContentFocus(Control control)
+        {
+            control.GotFocus += delegate { RevealContentFocus(control); };
+            control.ControlAdded += delegate(object sender, ControlEventArgs args) { TrackContentFocus(args.Control); };
+            foreach (Control child in control.Controls) TrackContentFocus(child);
+        }
+
+        private static Control FocusedContentDescendant(Control parent)
+        {
+            if (parent.Focused) return parent;
+            foreach (Control child in parent.Controls)
+                if (child.ContainsFocus) return FocusedContentDescendant(child);
+            return null;
+        }
+
+        private void RevealContentFocus(Control control)
+        {
+            if (restoringContentFocus || maxScroll == 0 || lastAppliedOffset == int.MinValue || !control.IsHandleCreated ||
+                !content.IsHandleCreated || !content.Contains(control)) return;
+            Rectangle focus = content.RectangleToClient(control.RectangleToScreen(control.ClientRectangle));
+            int viewHeight = content.ClientSize.Height;
+            if (focus.Top >= 0 && focus.Bottom <= viewHeight) return;
+            int inset = S(5);
+            int delta = focus.Top < 0 || focus.Height > viewHeight
+                ? focus.Top - inset : focus.Bottom - viewHeight + inset;
+            scrollTarget = scrollCurrent = Math.Max(0, Math.Min(maxScroll, lastAppliedOffset + delta));
+            overscroll = 0;
+            scrollTimer.Stop();
+            ApplyCustomScroll(true);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            bool pageKey = keyData == Keys.PageUp || keyData == Keys.PageDown;
+            bool edgeKey = keyData == Keys.Home || keyData == Keys.End;
+            if (maxScroll == 0 || (!pageKey && !edgeKey) || ActiveControl is UiPillSlider ||
+                ActiveControl is TextBoxBase || (edgeKey && ActiveControl is UiComboBox) || HasOpenComboPopup(content))
+                return base.ProcessCmdKey(ref msg, keyData);
+
+            bool forward = keyData == Keys.PageDown || keyData == Keys.End;
+            int step = Math.Max(1, content.ClientSize.Height - ControlHeight);
+            int target = edgeKey ? (forward ? maxScroll : 0) : (int)Math.Round(scrollCurrent) + (forward ? step : -step);
+            UiInput.Keyboard = true;
+            content.AutoScrollPosition = new Point(0, Math.Max(0, target));
+
+            Control focused = FocusedContentDescendant(content);
+            if (focused != null && !InViewport(focused))
+            {
+                // A page can have only read-only meters. Keep keyboard focus visible there too.
+                bool fromTop = pageKey ? forward : !forward;
+                Control next = content.GetNextControl(null, fromTop);
+                while (next != null && (!next.TabStop || !next.CanSelect || !InViewport(next)))
+                    next = content.GetNextControl(next, fromTop);
+                (next ?? scrollBar).Select();
+            }
+            return true;
+        }
+
+        private bool InViewport(Control control)
+        {
+            return content.ClientRectangle.Contains(content.RectangleToClient(control.RectangleToScreen(control.ClientRectangle)));
+        }
+
         private void CaptureBasePositionsAndApplyScroll()
         {
             if (content == null || scrollBar == null || applyingScroll || resizingCards) return;
@@ -550,25 +789,13 @@ namespace QuotaTrayApp
                 if (child.Visible) bottom = Math.Max(bottom, child.Top + child.Height + child.Margin.Bottom);
             }
             int viewHeight = Math.Max(1, content.ClientSize.Height);
-            if (!PageScrollable)
-            {
-                totalContentHeight = viewHeight;
-                maxScroll = 0;
-                scrollTarget = 0;
-                scrollCurrent = 0;
-                overscroll = 0;
-                scrollTimer.Stop();
-            }
-            else
-            {
-                totalContentHeight = Math.Max(viewHeight, bottom + content.Padding.Bottom);
-                maxScroll = Math.Max(0, totalContentHeight - viewHeight);
-                scrollTarget = Math.Max(0, Math.Min(maxScroll, scrollTarget));
-                scrollCurrent = Math.Max(0, Math.Min(maxScroll, scrollCurrent));
-                if (maxScroll == 0) overscroll = Math.Max(-S(36), Math.Min(S(36), overscroll));
-            }
+            totalContentHeight = Math.Max(viewHeight, bottom + content.Padding.Bottom);
+            maxScroll = Math.Max(0, totalContentHeight - viewHeight);
+            scrollTarget = Math.Max(0, Math.Min(maxScroll, scrollTarget));
+            scrollCurrent = Math.Max(0, Math.Min(maxScroll, scrollCurrent));
+            if (maxScroll == 0) overscroll = Math.Max(-S(36), Math.Min(S(36), overscroll));
             int barWidth = S(12);
-            scrollBar.SetBounds(Math.Max(0, ClientSize.Width - barWidth - S(4)),
+            scrollBar.SetBounds(Math.Max(0, ClientSize.Width - Padding.Right),
                 ScaledCaptionHeight + S(4), barWidth, Math.Max(1, ClientSize.Height - ScaledCaptionHeight - S(8)));
             scrollBar.BringToFront();
             ApplyCustomScroll();
@@ -611,7 +838,7 @@ namespace QuotaTrayApp
             bool moved = false;
             try
             {
-                int offset = PageScrollable ? (int)Math.Round(scrollCurrent + overscroll) : 0;
+                int offset = (int)Math.Round(scrollCurrent + overscroll);
                 content.SuppressLayout = true;
                 if (offset != lastAppliedOffset)
                 {
@@ -619,7 +846,7 @@ namespace QuotaTrayApp
                     lastAppliedOffset = offset;
                 }
                 int viewHeight = Math.Max(1, content.ClientSize.Height);
-                bool canScroll = PageScrollable && totalContentHeight > viewHeight + 1;
+                bool canScroll = maxScroll > 0;
                 if (scrollBar != null)
                 {
                     scrollBar.Visible = canScroll;
@@ -666,7 +893,7 @@ namespace QuotaTrayApp
         }
         internal void HandleWheelDelta(int delta)
         {
-            if (delta == 0 || !PageScrollable) return;
+            if (delta == 0 || (page == "general" && maxScroll == 0)) return;
             double step = -(delta / 120.0) * S(54);
             double desired = scrollTarget + step;
             double maxBounce = S(40);
@@ -708,7 +935,7 @@ namespace QuotaTrayApp
         }
         private bool CanHandleWheel()
         {
-            if (!Visible || !PageScrollable || (!ContainsFocus && Form.ActiveForm != this)) return false;
+            if (!Visible || (!ContainsFocus && Form.ActiveForm != this)) return false;
             return !HasOpenComboPopup(this);
         }
         private static bool HasOpenComboPopup(Control parent)
@@ -728,6 +955,11 @@ namespace QuotaTrayApp
             internal WheelFilter(QuotaSettingsForm owner) { this.owner = owner; }
             public bool PreFilterMessage(ref Message m)
             {
+                // A click on a static caption or meter does not move keyboard focus in WinForms.
+                if (m.Msg == 0x0201 && owner.nameEditor != null && owner.nameEditor.Handle != m.HWnd &&
+                    owner.nameEditor.Parent != null && owner.nameEditor.Parent.Handle != m.HWnd &&
+                    !owner.IsDisposed && owner.Contains(Control.FromChildHandle(m.HWnd)))
+                    owner.EndRename(true, false);
                 if (m.Msg != 0x020A || owner.IsDisposed || !owner.Visible || !owner.CanHandleWheel()) return false;
                 long lp = m.LParam.ToInt64();
                 Point pt = new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
@@ -740,7 +972,7 @@ namespace QuotaTrayApp
         }
         private Label TextLine(string text, bool bold)
         {
-            Label l = new UiLabel(); l.Text = T(text); l.AutoSize = true; l.MaximumSize = new Size(S(760), 0);
+            Label l = new UiLabel { Text = T(text), UseMnemonic = false, AutoSize = true, MaximumSize = new Size(S(760), 0) };
             l.Margin = new Padding(0, 0, 0, LayoutGap); if (bold) l.Font = new Font(Font, FontStyle.Bold); return l;
         }
         private Button Button(string text, bool accent, EventHandler click)
@@ -756,7 +988,8 @@ namespace QuotaTrayApp
         private void Call(Action action) { if (action != null) action(); }
         private void Reading(FlowLayoutPanel target)
         {
-            string status = snapshot.AccountsLoading ? "正在读取账号…" : snapshot.AccountReadError ?? "未绑定任何账号";
+            string status = snapshot.AccountsLoading ? "正在读取账号…" :
+                String.IsNullOrEmpty(snapshot.AccountReadError) ? "未绑定任何账号" : snapshot.AccountReadError;
             target.Controls.Add(TextLine(status, false));
             if (snapshot.CodexMissing && !snapshot.AccountsLoading && String.IsNullOrEmpty(snapshot.AccountReadError))
                 AddMissingCodex(target);
@@ -769,8 +1002,9 @@ namespace QuotaTrayApp
             target.Controls.Add(missing);
         }
 
-        private string AccountNumber(SettingsAccount account)
+        private string AccountNumber(SettingsAccount account, bool includeAlias = false)
         {
+            if (includeAlias && actions.Insights != null) return actions.Insights.Name(account);
             return String.Format(T("账号 {0}"), account.DisplayNumber > 0 ? account.DisplayNumber : UiTheme.AccountNumber(account.Slot));
         }
         private string AccountSummary(SettingsAccount account)
@@ -779,32 +1013,85 @@ namespace QuotaTrayApp
             string plan = String.IsNullOrEmpty(account.Plan) ? "" : account.Plan;
             string email = String.IsNullOrEmpty(account.EmailMask) ? "" : account.EmailMask;
             string tail = String.IsNullOrEmpty(plan) ? email : plan + (String.IsNullOrEmpty(email) ? "" : "  |  " + email);
-            return AccountNumber(account) + (String.IsNullOrEmpty(tail) ? "" : "  |  " + tail);
+            return AccountNumber(account, true) + (String.IsNullOrEmpty(tail) ? "" : "  |  " + tail);
         }
+        private Label HeaderPart(string name, string text, Font font)
+        {
+            var part = new UiLabel
+            {
+                Name = name, Text = text, AccessibleName = text, Font = font,
+                AutoEllipsis = true, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft,
+                Margin = new Padding(0, 0, S(8), 0)
+            };
+            tips.SetToolTip(part, text);
+            return part;
+        }
+
         private Control AccountHeader(SettingsAccount account)
         {
-            FlowLayoutPanel row = new UiFlowPanel(); row.Name = "account-header"; row.AutoSize = true; row.AutoSizeMode = AutoSizeMode.GrowAndShrink; row.WrapContents = false; row.Margin = new Padding(0, 0, 0, LayoutGap);
-            Label number = new UiLabel(); number.AutoSize = true; number.Text = AccountNumber(account); number.Name = "account-number"; number.Tag = account.Slot; number.Font = new Font(Font, FontStyle.Bold); number.Margin = new Padding(0, 0, S(8), 0); row.Controls.Add(number);
-            Label divider = new UiLabel(); divider.AutoSize = true; divider.Text = "|"; divider.ForeColor = UiTheme.Border; divider.Margin = new Padding(0, 0, S(8), 0); row.Controls.Add(divider);
-            Label plan = new UiLabel(); plan.AutoSize = true; plan.Text = String.IsNullOrEmpty(account.Plan) ? "" : account.Plan; plan.ForeColor = UiTheme.TextColor; plan.Font = new Font(Font, FontStyle.Bold); plan.Margin = new Padding(0, 0, S(8), 0); if (!String.IsNullOrEmpty(plan.Text)) row.Controls.Add(plan);
-            Label email = new UiLabel { Name = "account-email", Text = account.EmailMask ?? "", ForeColor = UiTheme.Muted,
-                AutoEllipsis = true, Margin = Padding.Empty };
-            if (!String.IsNullOrEmpty(email.Text))
-            {
-                email.AccessibleName = email.Text;
-                tips.SetToolTip(email, email.Text);
-                email.Size = email.GetPreferredSize(Size.Empty);
-                row.Controls.Add(email);
-            }
+            FlowLayoutPanel row = Row();
+            row.Name = "account-header";
+            row.WrapContents = false;
+            row.Margin = new Padding(0, 0, 0, LayoutGap);
+            var bold = new Font(Font, FontStyle.Bold);
+            row.Disposed += delegate { bold.Dispose(); };
+            Label number = HeaderPart("account-number", AccountNumber(account, true), bold);
+            number.Tag = account.Slot;
+            number.MinimumSize = new Size(TextRenderer.MeasureText(AccountNumber(account), bold).Width, 0);
+            row.Controls.Add(number);
+            if (page == "accounts" && actions.Insights != null && !String.IsNullOrEmpty(account.IdentityKey))
+                EnableRename((UiLabel)number, account);
+            if (!String.IsNullOrWhiteSpace(account.Plan) || !String.IsNullOrWhiteSpace(account.EmailMask))
+                row.Controls.Add(new UiLabel { Name = "account-divider", Text = "|", AutoSize = true, Margin = number.Margin });
+            if (!String.IsNullOrWhiteSpace(account.Plan))
+                row.Controls.Add(HeaderPart("account-plan", account.Plan, bold));
+            if (!String.IsNullOrWhiteSpace(account.EmailMask))
+                row.Controls.Add(HeaderPart("account-email", account.EmailMask, Font));
+            row.Controls[row.Controls.Count - 1].Margin = Padding.Empty;
             return row;
+        }
+
+        private void LayoutAccountHeader(FlowLayoutPanel row, int width)
+        {
+            Control number = row.Controls["account-number"], plan = row.Controls["account-plan"], email = row.Controls["account-email"];
+            Control divider = row.Controls["account-divider"];
+            int available = width - row.Controls.Cast<Control>().Sum(part => part.Margin.Horizontal);
+            if (divider != null) available -= divider.GetPreferredSize(Size.Empty).Width;
+            Size nameSize = number.GetPreferredSize(Size.Empty);
+            if (nameEditor != null && nameEditor.Parent == number)
+                nameSize.Width = Math.Max(nameSize.Width, NameTextWidth(nameEditor));
+            Size emailSize = email == null ? Size.Empty : email.GetPreferredSize(Size.Empty);
+            Size planSize = plan == null ? Size.Empty : plan.GetPreferredSize(Size.Empty);
+            int height = Math.Max(nameSize.Height, Math.Max(planSize.Height, emailSize.Height));
+            // Budget actual displayed widths. A long alias can otherwise consume the email's space twice.
+            int planWidth = Math.Min(planSize.Width, available / 3);
+            int remaining = available - planWidth;
+            int nameLimit = Math.Max(number.MinimumSize.Width, remaining - Math.Min(emailSize.Width, remaining / 2));
+            number.Size = new Size(Math.Min(nameSize.Width, nameLimit), height);
+            if (plan != null) plan.Size = new Size(planWidth, height);
+            if (email != null) email.Size = new Size(Math.Max(1, Math.Min(emailSize.Width, remaining - number.Width)), height);
         }
 
         private void AccountsPage()
         {
+            AddAvailability();
             if (snapshot.Accounts.Count == 0)
             {
-                GroupBox empty = Card(); Reading(Inner(empty));
+                FlowLayoutPanel empty = Inner(Card());
+                Reading(empty);
+                FlowLayoutPanel entry = ActionRow();
+                Button connect = Button("绑定账号", true, delegate { Call(actions.ConnectAccounts); });
+                connect.Name = "account-connect";
+                entry.Controls.Add(connect);
+                if (!snapshot.AccountsLoading && !String.IsNullOrEmpty(snapshot.AccountReadError))
+                    entry.Controls.Add(Button("重试读取", false, delegate { Call(actions.RefreshAll); RefreshAccounts(); }));
+                if (!snapshot.AccountsLoading && snapshot.CodexMissing)
+                    entry.Controls.Add(Button("手动选择 Codex", false, delegate { Call(actions.LocateCodex); }));
+                EqualizeActions(entry);
+                empty.Controls.Add(entry);
+                return;
             }
+            AddAccountActions();
             foreach (SettingsAccount account in snapshot.Accounts)
             {
                 GroupBox card = Card(account.Slot); FlowLayoutPanel inner = Inner(card);
@@ -837,56 +1124,125 @@ namespace QuotaTrayApp
                 accountQuotaRows[account.Slot] = meters;
                 UpdateAccountQuota(meters, account);
             }
-            GroupBox top = Card(); FlowLayoutPanel row = ActionRow();
+        }
+
+        private void AddAccountActions()
+        {
+            FlowLayoutPanel actionCard = Inner(Card());
+            FlowLayoutPanel row = ActionRow();
             row.Name = "account-actions";
-            Button bind = Button("绑定或更改账号", true, delegate { Call(actions.ConnectAccounts); });
-            accountRefreshButton = Button("刷新额度", false, delegate
+            accountRefreshButton = Button("刷新额度", true, delegate
             {
                 if (snapshot.AccountRefresh != null && snapshot.AccountRefresh.Phase == AccountRefreshPhase.Refreshing) return;
+                retryRequestRejected = false;
                 Call(actions.RefreshAll);
                 RefreshAccounts();
             });
             accountRefreshButton.Name = "account-refresh";
-            var buttons = new List<Button> { bind, accountRefreshButton };
-            if (snapshot.Accounts.Count == 0 || snapshot.Accounts.Any(account => account.Source == "current"))
-                buttons.Add(Button("手动选择 Codex", false, delegate { Call(actions.LocateCodex); }));
-            EqualizeActions(buttons);
-            var refreshGroup = new UiPanel { Name = "account-refresh-group", Margin = accountRefreshButton.Margin };
-            accountRefreshLabel = new UiLabel { Name = "account-refresh-status", AutoSize = false, Visible = false,
-                AccessibleRole = AccessibleRole.StaticText, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
-            int statusWidth = new[] { "正在刷新", "刷新成功", "部分刷新失败", "刷新失败" }.Max(text =>
-                TextRenderer.MeasureText(T(text), Font).Width) + S(4);
-            refreshGroup.Size = new Size(accountRefreshButton.Width + LayoutGap + statusWidth, ControlHeight);
-            accountRefreshButton.Margin = Padding.Empty;
-            accountRefreshLabel.SetBounds(accountRefreshButton.Right + LayoutGap, 0, statusWidth, ControlHeight);
-            refreshGroup.Controls.Add(accountRefreshButton);
-            refreshGroup.Controls.Add(accountRefreshLabel);
+            row.Controls.Add(accountRefreshButton);
+            Button bind = Button("绑定或更改账号", false, delegate { Call(actions.ConnectAccounts); });
+            bind.Name = "account-connect";
             row.Controls.Add(bind);
-            row.Controls.Add(refreshGroup);
-            if (buttons.Count > 2) row.Controls.Add(buttons[2]);
-            Inner(top).Controls.Add(row);
+            if (snapshot.Accounts.Any(account => account.Source == "current"))
+                row.Controls.Add(Button("手动选择 Codex", false, delegate { Call(actions.LocateCodex); }));
+            EqualizeActions(row, 20);
+            row.Controls[row.Controls.Count - 1].Margin = accountRefreshButton.Margin;
+            accountRefreshButton.MaximumSize = new Size(accountRefreshButton.Width, 0);
+            bind.AccessibleName = bind.Text;
+            actionCard.Controls.Add(row);
+
+            // Reserve the longest short message even while idle so refresh never moves the cards.
+            int feedbackWidth = new[] { T("正在刷新"), T("刷新成功"), T("刷新失败") }
+                .Max(text => TextRenderer.MeasureText(text, Font).Width);
+            FlowLayoutPanel statusRow = ActionRow();
+            statusRow.Name = "account-refresh-group";
+            accountRefreshLabel = new UiLabel
+            {
+                Name = "account-refresh-status", AutoSize = true, UseMnemonic = false,
+                AccessibleRole = AccessibleRole.StaticText, TextAlign = ContentAlignment.MiddleLeft,
+                MinimumSize = new Size(feedbackWidth, ControlHeight), Margin = Padding.Empty
+            };
+            statusRow.Controls.Add(accountRefreshLabel);
+            retryRefreshButton = Button("重试失败账号", false, delegate
+            {
+                retryRequestRejected = !actions.RetryFailedAccounts();
+                RefreshAccounts();
+            });
+            retryRefreshButton.Name = "retry-failed-accounts";
+            retryRefreshButton.Margin = new Padding(LayoutGap, 0, LayoutGap, 0);
+            statusRow.Controls.Add(retryRefreshButton);
+            batchFailureLabel = (UiLabel)HelpText("", "batch-refresh-failure");
+            batchFailureLabel.MinimumSize = new Size(0, ControlHeight);
+            batchFailureLabel.TextAlign = ContentAlignment.MiddleLeft;
+            batchFailureLabel.Margin = Padding.Empty;
+            statusRow.Controls.Add(batchFailureLabel);
+            row.Controls.Add(statusRow);
             UpdateAccountRefresh();
         }
 
-        private void UpdateAccountRefresh()
+        private void LayoutAccountActions(FlowLayoutPanel row, int innerWidth)
         {
+            accountRefreshLabel.Parent.MaximumSize = batchFailureLabel.MaximumSize = new Size(innerWidth, 0);
+            int buttonCount = row.Controls.Count - 1;
+            if (buttonCount < 3) return;
+            int available = (innerWidth - accountRefreshLabel.MinimumSize.Width) / buttonCount;
+            int width = Math.Max(accountRefreshButton.MinimumSize.Width,
+                Math.Min(accountRefreshButton.MaximumSize.Width, available - accountRefreshButton.Margin.Horizontal));
+            if (width == accountRefreshButton.Width) return;
+            Control bind = row.Controls["account-connect"];
+            bool compact = width < TextRenderer.MeasureText(bind.AccessibleName, Font).Width + S(5);
+            bind.Text = compact ? T("账号") : bind.AccessibleName;
+            tips.SetToolTip(bind, compact ? bind.AccessibleName : "");
+            for (int i = 0; i < buttonCount; i++) row.Controls[i].Width = width;
+        }
+
+        private static bool ShowRefreshFailure(SettingsAccount account)
+        {
+            return account.Failed && account.RefreshFailureCount >= MultiAccountController.RefreshFailureNoticeThreshold;
+        }
+
+        private bool UpdateAccountRefresh()
+        {
+            if (accountRefreshButton == null) return false;
             AccountRefreshStatus status = snapshot.AccountRefresh;
             AccountRefreshPhase phase = status == null ? AccountRefreshPhase.Idle : status.Phase;
             string text, detail = "";
+            string[] failedAccounts = new string[0];
             switch (phase)
             {
                 case AccountRefreshPhase.Refreshing: text = T("正在刷新"); break;
                 case AccountRefreshPhase.Succeeded: text = T("刷新成功"); break;
                 case AccountRefreshPhase.PartiallyFailed:
                 case AccountRefreshPhase.Failed:
+                    // Manual results outlive their batch. Recheck the current streak after each background poll.
+                    bool named = status.FailedSlots.Length > 0;
+                    var visible = snapshot.Accounts.Where(account => ShowRefreshFailure(account) &&
+                        (!named || status.FailedSlots.Contains(account.Slot))).ToArray();
+                    if (visible.Length == 0)
+                    {
+                        phase = AccountRefreshPhase.Idle;
+                        text = "";
+                        break;
+                    }
+                    if (named) failedAccounts = visible.Select(account => AccountNumber(account, true)).ToArray();
                     text = T(phase == AccountRefreshPhase.Failed ? "刷新失败" : "部分刷新失败");
-                    detail = RefreshFailureDetail(status.Error);
+                    detail = RefreshFailureDetail(visible[0].ReadError ?? status.Error);
                     break;
                 default: text = ""; break;
             }
             // Keep keyboard focus on the button. Its click handler joins the request
             // already in progress by ignoring additional clicks until it finishes.
-            if (accountRefreshLabel.Text == text && accountRefreshLabel.AccessibleDescription == detail) return;
+            string separator = snapshot.Language == "en" ? ", " : "、";
+            string batchText = failedAccounts.Length == 0 ? "" : String.Format(T("未更新：{0}"), String.Join(separator, failedAccounts));
+            bool canRetry = failedAccounts.Length > 0 && actions.RetryFailedAccounts != null;
+            if (canRetry && retryRequestRejected) batchText += "\n" + T("未能开始重试，请再次尝试。");
+            bool layoutChanged = accountRefreshLabel.Text != text || batchFailureLabel.Text != batchText || retryRefreshButton.Visible != canRetry;
+            batchFailureLabel.Text = batchText;
+            batchFailureLabel.Visible = batchText.Length > 0;
+            if (!canRetry && retryRefreshButton.Focused) accountRefreshButton.Select();
+            retryRefreshButton.Visible = canRetry;
+            accountRefreshLabel.Parent.Visible = text.Length > 0;
+            if (accountRefreshLabel.Text == text && accountRefreshLabel.AccessibleDescription == detail) return layoutChanged;
             accountRefreshLabel.Text = text;
             accountRefreshLabel.AccessibleName = text;
             accountRefreshLabel.AccessibleDescription = detail;
@@ -897,6 +1253,7 @@ namespace QuotaTrayApp
             tips.SetToolTip(accountRefreshButton, detail);
             UiTheme.Apply(accountRefreshLabel);
             accountRefreshLabel.NotifyTextChanged();
+            return layoutChanged;
         }
 
         private string RefreshFailureDetail(string error)
@@ -928,7 +1285,7 @@ namespace QuotaTrayApp
             {
                 var meter = (QuotaMeter)meters.Controls[i];
                 int after = i + 1 < meters.Controls.Count ? S(8) : 0;
-                meter.Size = new Size(left, S(meter.HasSecondDetailLine ? 79 : 60));
+                meter.Size = new Size(left, meter.HeightForWidth(left));
                 meter.Margin = new Padding(0, 0, 0, after);
                 metersHeight += meter.Height + after;
             }
@@ -948,8 +1305,11 @@ namespace QuotaTrayApp
             Control inner = row.Parent.Parent;
             Control insights = row.Parent.Controls["account-insights"];
             Control errorLine = inner.Controls["quota-error"];
-            bool hasQuota = QuotaMeter.Valid(account.Primary) || QuotaMeter.Valid(account.Secondary);
-            bool showFailure = account.Failed && account.RefreshFailureCount >= MultiAccountController.RefreshFailureNoticeThreshold;
+            bool hasQuota = QuotaMeter.Valid(account.Primary) || QuotaMeter.Valid(account.Secondary) || QuotaMeter.Valid(account.AdditionalWindow);
+            bool showFailure = ShowRefreshFailure(account);
+            AccountRefreshStatus refresh = snapshot.AccountRefresh;
+            bool batchFailed = refresh != null && refresh.FailedSlots != null && refresh.FailedSlots.Contains(account.Slot) &&
+                (refresh.Phase == AccountRefreshPhase.Failed || refresh.Phase == AccountRefreshPhase.PartiallyFailed);
             string reason = account.ReadError == "query_runtime_unavailable" && account.Source == "current" && snapshot.CodexMissing
                 ? T("本机 Codex 暂不可用") : null;
             string detail = showFailure
@@ -958,7 +1318,9 @@ namespace QuotaTrayApp
                 ? TrayContext.QuotaNetworkWarning(account.LastSuccess, hasQuota) : detail;
             bool changed = errorLine.Text != errorText;
             errorLine.Text = errorText;
-            errorLine.Visible = showFailure;
+            errorLine.Visible = errorText.Length > 0;
+            errorLine.Tag = showFailure;
+            UiTheme.Apply(errorLine);
             if (errorLine.AccessibleDescription != detail)
             {
                 errorLine.AccessibleDescription = detail;
@@ -1013,59 +1375,134 @@ namespace QuotaTrayApp
                 if (!QuotaMeter.Valid(window)) continue;
                 if (QuotaWindow.IsLong(window.windowMins)) longWindow = window; else shortWindow = window;
             }
-            bool longExhausted = longWindow != null &&
-                (account.Failed || account.Freshness == null || account.Freshness.LongError == null) && QuotaWindow.IsExhausted(longWindow.used);
-            int count = shortWindow != null && longWindow != null ? 2 : 1;
+            QuotaWindowFreshness freshness = account.Freshness;
+            bool hasWindowErrors = freshness != null &&
+                (!String.IsNullOrEmpty(freshness.ShortError) || !String.IsNullOrEmpty(freshness.LongError));
+            bool longExhausted = longWindow != null && !account.Failed &&
+                (freshness == null || String.IsNullOrEmpty(freshness.LongError)) && QuotaWindow.IsExhausted(longWindow.used);
+            var windows = new[] { account.Primary, account.Secondary, account.AdditionalWindow }
+                .Where(QuotaMeter.Valid).Distinct().OrderBy(window => window.windowMins).ToList();
+            if (windows.Count == 0) windows.Add(null);
+            int count = windows.Count;
             changed |= row.Controls.Count != count;
             while (row.Controls.Count > count) row.Controls[row.Controls.Count - 1].Dispose();
             for (int i = 0; i < count; i++)
             {
-                WindowInfo window = i == 0 && shortWindow != null ? shortWindow : longWindow;
-                bool isLong = window != null && window == longWindow;
-                string windowError = window == null || account.Freshness == null ? null : account.Freshness.ErrorFor(isLong);
-                bool keepWindowDetails = account.Failed && keepDetails && !MultiAccountController.WindowExpired(window, DateTime.UtcNow);
-                bool stale = !keepWindowDetails && (account.Failed || windowError != null);
-                bool superseded = (account.Failed || !stale) && window != null && window == shortWindow && longExhausted;
-                string title = window == null ? L.T(showFailure ? "暂无数据" : "正在读取额度…") : window == shortWindow ? L.T("5 小时额度") :
-                    L.F("{0} 天额度", QuotaWindow.Days(window.windowMins));
-                string staleStatus = !account.Failed && windowError != null ? L.T("上次额度") + " · " + TrayContext.QuotaReadStatus(windowError) : null;
-                string staleTime = staleStatus != null ? TrayContext.QuotaLastSuccess(account.Freshness.LastSuccessFor(isLong)) : null;
-                QuotaActivity activity = window == null || stale ? null : (account.Activities ?? QuotaActivities.Empty).For(isLong);
-                if (i < row.Controls.Count)
+                WindowInfo window = windows[i];
+                bool isLong = window != null && QuotaWindow.IsLong(window.windowMins);
+                bool hasWindowHistory = window != null && (window == shortWindow || window == longWindow);
+                // A successful short window and a retained long window can share the same account.
+                bool specificError = hasWindowHistory && hasWindowErrors;
+                string windowError = specificError ? freshness.ErrorFor(isLong) : account.ReadError;
+                bool stale = window != null && (specificError ? !String.IsNullOrEmpty(windowError) : account.Failed);
+                bool superseded = !stale && window != null && window == shortWindow && longExhausted && !QuotaWindow.IsExhausted(window.used);
+                string title = window == null ? L.T(account.Failed || batchFailed ? "暂无数据" : "正在读取额度…") :
+                    window.windowMins == QuotaWindow.FiveHourMinutes ? L.T("5 小时额度") :
+                    window.windowMins == QuotaWindow.WeeklyMinutes ? L.F("{0} 天额度", 7) : QuotaWindowText.Title(window);
+                string staleTime = null, hint = "";
+                if (stale)
                 {
-                    var meter = (QuotaMeter)row.Controls[i];
-                    bool hadDetailLine = meter.HasSecondDetailLine;
-                    meter.UpdateQuota(window, title, superseded, activity, stale, staleStatus, staleTime, account.Failed);
-                    changed |= hadDetailLine != meter.HasSecondDetailLine;
+                    DateTime stamp = hasWindowHistory && freshness != null ? freshness.LastSuccessFor(isLong) : DateTime.MinValue;
+                    if (stamp == DateTime.MinValue && !specificError) stamp = account.LastSuccess;
+                    if (stamp.Kind == DateTimeKind.Utc) stamp = stamp.ToLocalTime();
+                    staleTime = stamp == DateTime.MinValue ? null :
+                        String.Format(T("上次成功 {0}"), stamp.ToString(stamp.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm"));
+                    bool waiting = windowError == "window_expired" || windowError == "window_unavailable" ||
+                        windowError == "refresh_delayed" || windowError == "awaiting_reconnect";
+                    if (showFailure || (!account.Failed && waiting))
+                        hint = title + " · " + (waiting ? TrayContext.QuotaWindowLastRead(windowError, stamp) :
+                            TrayContext.QuotaFailureFootnote(windowError, stamp, true, account.ReadPhase,
+                                windowError == account.ReadError ? reason : null));
+                    else if (staleTime != null) hint = title + " · " + staleTime;
                 }
-                else
+                QuotaActivity activity = !hasWindowHistory ? null : (account.Activities ?? QuotaActivities.Empty).For(isLong);
+                if (i == row.Controls.Count)
                 {
-                    var meter = new QuotaMeter(window, title, superseded);
-                    meter.UpdateQuota(window, title, superseded, activity, stale, staleStatus, staleTime, account.Failed);
-                    meter.BackColor = row.BackColor;
-                    row.Controls.Add(meter);
+                    row.Controls.Add(new QuotaMeter(window, title, superseded) { BackColor = row.BackColor });
                 }
+                var meter = (QuotaMeter)row.Controls[i];
+                meter.UpdateQuota(window, title, superseded, activity, stale, stale ? T("上次额度") : null, staleTime, account.Failed);
+                if (tips.GetToolTip(meter) != hint) tips.SetToolTip(meter, hint);
+                changed |= meter.Height != meter.HeightForWidth(meter.Width);
             }
             return changed;
         }
 
         private void DisplayPage()
         {
+            ReconcileDisplayDraft();
             GroupBox card = Card(); FlowLayoutPanel inner = Inner(card);
-            inner.Controls.Add(TextLine("外观", true));
+            var appearance = ActionRow();
+            FlowLayoutPanel appearanceTitle = Row();
+            appearanceTitle.FlowDirection = FlowDirection.TopDown;
+            appearanceTitle.WrapContents = false;
+            appearanceTitle.Margin = new Padding(0, 0, LayoutGap, 0);
+            Label heading = TextLine("外观", true);
+            heading.Margin = Padding.Empty;
+            Label instant = HelpText("立即生效", "theme-help");
+            instant.Margin = Padding.Empty;
+            appearanceTitle.Controls.Add(heading);
+            appearanceTitle.Controls.Add(instant);
+            appearance.Controls.Add(appearanceTitle);
             string[] themes = { "auto", "light", "dark" };
-            inner.Controls.Add(ChoiceRow("theme", Appearances,
+            Label themeError = PreferenceError("theme-error");
+            FlowLayoutPanel themeChoices = null;
+            bool restoringTheme = false;
+            themeChoices = ChoiceRow("theme", Appearances,
                 Array.IndexOf(themes, UiTheme.Normalize(snapshot.Theme)),
-                delegate(int choice) { if (actions.SetTheme != null) actions.SetTheme(themes[choice]); }));
+                delegate(int choice)
+                {
+                    if (restoringTheme) return;
+                    bool saved = TryPreference(themes[choice], actions.TrySetTheme, actions.SetTheme);
+                    if (saved) snapshot.Theme = themes[choice];
+                    else
+                    {
+                        restoringTheme = true;
+                        try { ((RadioButton)themeChoices.Controls[Array.IndexOf(themes, UiTheme.Normalize(snapshot.Theme))]).Checked = true; }
+                        finally { restoringTheme = false; }
+                    }
+                    ShowPreferenceError(themeError, !saved);
+                });
+            themeChoices.Anchor = AnchorStyles.Left;
+            appearance.Controls.Add(themeChoices);
+            inner.Controls.Add(appearance);
+            inner.Controls.Add(themeError);
             card = Card(); inner = Inner(card);
-            inner.Controls.Add(TextLine("选择要显示的账号", true));
-            if (snapshot.Accounts.Count == 0) { Reading(inner); inner.Controls.Add(Button("绑定或更改账号", true, delegate { Call(actions.ConnectAccounts); })); }
+            Label trayHeading = TextLine("选择要显示的账号", true);
+            trayHeading.Margin = new Padding(0, 0, 0, S(6));
+            inner.Controls.Add(trayHeading);
+            if (snapshot.Accounts.Count == 0)
+            {
+                Reading(inner);
+                if (!snapshot.AccountsLoading)
+                {
+                    FlowLayoutPanel actionsRow = ActionRow();
+                    actionsRow.Controls.Add(Button("绑定账号", true, delegate { Call(actions.ConnectAccounts); }));
+                    if (!String.IsNullOrEmpty(snapshot.AccountReadError))
+                        actionsRow.Controls.Add(Button("重试读取", false, delegate { Call(actions.RefreshAll); RefreshAccounts(); }));
+                    inner.Controls.Add(actionsRow);
+                }
+                error = HelpText("", "display-error");
+                inner.Controls.Add(error);
+                UpdateDisplayFeedback();
+                return;
+            }
             for (int i = 0; i < snapshot.Accounts.Count; i++)
             {
                 SettingsAccount account = snapshot.Accounts[i];
                 FlowLayoutPanel row = Row(); CheckBox toggle = new UiCheckBox(); toggle.Name = "display-" + account.Slot;
-                toggle.Tag = account.Slot; toggle.Text = AccountSummary(account); toggle.AutoSize = true;
-                toggle.Checked = snapshot.Accounts.Count == 1 || account.Visible; toggle.Enabled = snapshot.Accounts.Count > 1; toggle.Margin = new Padding(0);
+                row.Name = "display-account";
+                toggle.Tag = account.Slot; toggle.Text = AccountSummary(account); toggle.AutoSize = false;
+                toggle.AccessibleName = toggle.Text;
+                KeyValuePair<string, bool> edited;
+                toggle.Checked = snapshot.Accounts.Count == 1 || (displayDraft.TryGetValue(account.Slot, out edited) ? edited.Value : account.Visible);
+                toggle.Enabled = snapshot.Accounts.Count > 1; toggle.Margin = new Padding(0);
+                toggle.CheckedChanged += delegate
+                {
+                    if (toggle.Checked == account.Visible) displayDraft.Remove(account.Slot);
+                    else displayDraft[account.Slot] = new KeyValuePair<string, bool>(DisplayIdentity(account), toggle.Checked);
+                    SetDisplayFeedback(null);
+                };
                 row.Margin = new Padding(0, 0, 0, i == snapshot.Accounts.Count - 1 ? 0 : LayoutGap);
                 row.Controls.Add(toggle); inner.Controls.Add(row); displayToggles.Add(toggle);
             }
@@ -1075,34 +1512,108 @@ namespace QuotaTrayApp
                 hint.Margin = new Padding(0, 8, 0, 0);
                 inner.Controls.Add(hint);
             }
-            card = Card(); inner = Inner(card);
-            inner.Controls.Add(TextLine("桌面快捷方式图标", true));
+            Label desktopHeading = TextLine("桌面快捷方式图标", true);
+            desktopHeading.Margin = new Padding(0, LayoutGap, 0, S(6));
+            inner.Controls.Add(desktopHeading);
             desktop = new UiComboBox(); desktop.Name = "desktop-source";  desktop.Width = LongSelectWidth;
             desktop.Items.Add(T("自动")); desktopSlots.Add("auto");
             foreach (SettingsAccount account in snapshot.Accounts) { desktop.Items.Add(AccountSummary(account)); desktopSlots.Add(account.Slot); }
-            int selected = desktopSlots.IndexOf(snapshot.DesktopSlot ?? "auto"); desktop.SelectedIndex = selected < 0 ? 0 : selected;
-            inner.Controls.Add(desktop);
-            error = TextLine("", false); error.Name = "display-error"; error.Visible = false; error.Margin = new Padding(0); inner.Controls.Add(error);
-            Button save = Button("保存显示设置", true, SaveDisplay); save.Name = "save-display"; inner.Controls.Add(save);
+            int selected = desktopSlots.IndexOf(desktopDraftSlot ?? snapshot.DesktopSlot ?? "auto");
+            desktop.SelectedIndex = selected < 0 ? 0 : selected;
+            desktop.SelectedIndexChanged += delegate
+            {
+                if (desktop.SelectedIndex < 0) return;
+                string slot = desktopSlots[desktop.SelectedIndex];
+                desktopDraftSlot = slot == (snapshot.DesktopSlot ?? "auto") ? null : slot;
+                desktopDraftIdentity = desktopDraftSlot == null ? null : DisplayIdentity(snapshot.Accounts.Find(account => account.Slot == slot));
+                SetDisplayFeedback(null);
+            };
+            FlowLayoutPanel displayActions = ActionRow();
+            displayActions.Name = "display-actions";
+            desktop.Margin = new Padding(0, 0, LayoutGap, 0);
+            displayActions.Controls.Add(desktop);
+            saveDisplayButton = Button("保存显示设置", true, SaveDisplay);
+            saveDisplayButton.Name = "save-display";
+            saveDisplayButton.AutoSize = false;
+            saveDisplayButton.Size = new Size(Math.Max(S(100), TextRenderer.MeasureText(saveDisplayButton.Text, Font).Width + S(24)), ControlHeight);
+            saveDisplayButton.Margin = Padding.Empty;
+            displayActions.Controls.Add(saveDisplayButton);
+            inner.Controls.Add(displayActions);
+            error = HelpText("", "display-error");
+            error.Margin = new Padding(0, S(6), 0, 0);
+            inner.Controls.Add(error);
+            card.Margin = Padding.Empty;
+            UpdateDisplayFeedback();
         }
-        private void SetDisplayError(string text)
+
+        private static string DisplayIdentity(SettingsAccount account)
         {
-            string next = text ?? "";
+            return account == null ? null : account.IdentityKey ?? (account.Source + "|" + account.EmailMask);
+        }
+
+        private void ReconcileDisplayDraft()
+        {
+            if (snapshot.AccountsLoading || !String.IsNullOrEmpty(snapshot.AccountReadError)) return;
+            bool invalidated = false;
+            foreach (string slot in displayDraft.Keys.ToArray())
+            {
+                SettingsAccount account = snapshot.Accounts.Find(item => item.Slot == slot);
+                var edited = displayDraft[slot];
+                if (account == null || DisplayIdentity(account) != edited.Key)
+                {
+                    displayDraft.Remove(slot);
+                    invalidated = true;
+                }
+                else if (snapshot.Accounts.Count == 1 || edited.Value == account.Visible) displayDraft.Remove(slot);
+            }
+            if (desktopDraftSlot != null && desktopDraftSlot != "auto" &&
+                DisplayIdentity(snapshot.Accounts.Find(account => account.Slot == desktopDraftSlot)) != desktopDraftIdentity)
+            {
+                desktopDraftSlot = desktopDraftIdentity = null;
+                invalidated = true;
+            }
+            if (desktopDraftSlot == (snapshot.DesktopSlot ?? "auto")) desktopDraftSlot = desktopDraftIdentity = null;
+            if (invalidated)
+            {
+                displayFeedback = "账号已更改，已清除该账号的未保存选择。";
+                displayFeedbackWarning = true;
+            }
+        }
+
+        private void SetDisplayFeedback(string text, bool warning = false)
+        {
+            displayFeedback = text;
+            displayFeedbackWarning = warning;
+            UpdateDisplayFeedback();
+            ResizeCards();
+            if (error.Visible) RevealContentFocus(error);
+        }
+
+        private void UpdateDisplayFeedback()
+        {
+            if (saveDisplayButton != null)
+                saveDisplayButton.Enabled = actions.SaveDisplay != null && !snapshot.AccountsLoading &&
+                    String.IsNullOrEmpty(snapshot.AccountReadError) && (displayDraft.Count > 0 || desktopDraftSlot != null);
+            string next = T(displayFeedback);
             bool show = !String.IsNullOrEmpty(next);
-            if (error.Text == next && error.Visible == show) return;
             error.Text = next;
             error.Visible = show;
-            error.Margin = new Padding(0, 0, 0, show ? LayoutGap : 0);
-            ResizeCards();
+            error.Tag = displayFeedbackWarning;
+            UiTheme.Apply(error);
         }
+
         private void SaveDisplay(object sender, EventArgs e)
         {
-            List<string> selected = new List<string>();
-            foreach (CheckBox toggle in displayToggles) if (toggle.Checked) selected.Add((string)toggle.Tag);
-            if (selected.Count == 0) { SetDisplayError(T("请至少选择一个显示账号。")); return; }
-            if (actions.SaveDisplay == null || !actions.SaveDisplay(selected.ToArray(), desktopSlots[desktop.SelectedIndex]))
-            { SetDisplayError(T("保存失败，请重试。")); return; }
-            SetDisplayError(null);
+            string[] selected = displayToggles.Where(toggle => toggle.Checked).Select(toggle => (string)toggle.Tag).ToArray();
+            if (selected.Length == 0) { SetDisplayFeedback("请至少选择一个显示账号。", true); return; }
+            string selectedDesktop = desktopSlots[desktop.SelectedIndex];
+            if (actions.SaveDisplay == null || !actions.SaveDisplay(selected, selectedDesktop))
+            { SetDisplayFeedback("保存失败，请重试。", true); return; }
+            foreach (SettingsAccount account in snapshot.Accounts) account.Visible = selected.Contains(account.Slot);
+            snapshot.DesktopSlot = selectedDesktop;
+            displayDraft.Clear();
+            desktopDraftSlot = desktopDraftIdentity = null;
+            SetDisplayFeedback("已保存。");
         }
         private FlowLayoutPanel ChoiceRow(string name, string[] labels, int selected, Action<int> choose, string[] descriptions = null, string accountSlot = null, bool firstIsDanger = false)
         {
@@ -1128,6 +1639,7 @@ namespace QuotaTrayApp
 
         private int ChoiceWidth()
         {
+            if (choiceWidth > 0) return choiceWidth;
             int width = S(88);
             int pad = S(16);
             using (Font zhFont = UiTheme.UiFont(Font.SizeInPoints, Font.Style, "zh"))
@@ -1141,7 +1653,7 @@ namespace QuotaTrayApp
                         width = Math.Max(width, TextRenderer.MeasureText(translation, sansFont).Width + pad);
                 }
             }
-            return width;
+            return choiceWidth = width;
         }
 
         private FlowLayoutPanel LevelChoices(string name, int level, Action<int> set, string accountSlot = null)
@@ -1529,6 +2041,29 @@ namespace QuotaTrayApp
             return row;
         }
 
+        private Label PreferenceError(string name)
+        {
+            Label feedback = HelpText("保存失败，请重试。", name);
+            feedback.Visible = false;
+            return feedback;
+        }
+
+        private static bool TryPreference(string value, Func<string, bool> save, Action<string> legacySave)
+        {
+            if (save != null) return save(value);
+            if (legacySave == null) return false;
+            legacySave(value);
+            return true;
+        }
+
+        private void ShowPreferenceError(Label feedback, bool failed)
+        {
+            if (feedback.IsDisposed || feedback.Visible == failed) return;
+            feedback.Visible = failed;
+            if (failed) ((UiLabel)feedback).NotifyTextChanged();
+            ResizeCards();
+        }
+
         private void GeneralPage()
         {
             GroupBox card = Card(); FlowLayoutPanel inner = Inner(card);
@@ -1536,19 +2071,40 @@ namespace QuotaTrayApp
             UiComboBox language = new UiComboBox(); language.Name = "language";  language.Width = ShortSelectWidth;
             string[] values = { "auto", "zh", "ja", "en" }; language.Items.AddRange(new string[] { T("自动"), "中文", "日本語", "English" });
             int index = Array.IndexOf(values, snapshot.Language ?? "auto"); language.SelectedIndex = index < 0 ? 0 : index;
-            language.SelectedIndexChanged += delegate { if (actions.SetLanguage != null) actions.SetLanguage(values[language.SelectedIndex]); };
             inner.Controls.Add(language);
+            Label languageError = PreferenceError("language-error");
+            inner.Controls.Add(languageError);
+            bool changingLanguage = false;
+            language.SelectedIndexChanged += delegate
+            {
+                if (changingLanguage || language.SelectedIndex < 0) return;
+                string requested = values[language.SelectedIndex];
+                bool saved = TryPreference(requested, actions.TrySetLanguage, actions.SetLanguage);
+                if (saved) snapshot.Language = requested;
+                else
+                {
+                    changingLanguage = true;
+                    try { language.SelectedIndex = Math.Max(0, Array.IndexOf(values, snapshot.Language ?? "auto")); }
+                    finally { changingLanguage = false; }
+                }
+                ShowPreferenceError(languageError, !saved);
+            };
             FlowLayoutPanel row = Row();
             CheckBox startup = new UiCheckBox(); startup.Name = "auto-start"; startup.Text = T("开机启动"); startup.AutoSize = true; startup.Checked = snapshot.AutoStart;
             startup.Margin = new Padding(0, S(3), 0, S(3));
             bool changingStartup = false;
+            Label startupError = PreferenceError("auto-start-error");
             startup.CheckedChanged += delegate {
                 if (changingStartup) return;
                 bool requested = startup.Checked;
-                if (actions.SetAutoStart == null || !actions.SetAutoStart(requested))
+                bool saved = actions.SetAutoStart != null && actions.SetAutoStart(requested);
+                if (saved) snapshot.AutoStart = requested;
+                else
                 { changingStartup = true; startup.Checked = !requested; changingStartup = false; }
+                ShowPreferenceError(startupError, !saved);
             };
             row.Controls.Add(startup); inner.Controls.Add(row);
+            inner.Controls.Add(startupError);
             card = Card(); inner = Inner(card); inner.Controls.Add(TextLine("程序与快捷方式", true));
             FlowLayoutPanel buttons = ActionRow();
             UiButton shortcut = (UiButton)Button("创建桌面快捷方式", false, delegate { Call(actions.CreateShortcut); });
@@ -1581,11 +2137,13 @@ namespace QuotaTrayApp
                     Margin = new Padding(0)
                 };
                 bool changingAutoUpdate = false;
+                Label autoUpdateError = PreferenceError("auto-update-error");
                 autoUpdate.CheckedChanged += delegate
                 {
                     if (changingAutoUpdate) return;
                     bool requested = autoUpdate.Checked;
-                    if (actions.SetAutoUpdate != null && actions.SetAutoUpdate(requested))
+                    bool saved = actions.SetAutoUpdate != null && actions.SetAutoUpdate(requested);
+                    if (saved)
                         snapshot.AutoUpdate = requested;
                     else
                     {
@@ -1593,19 +2151,18 @@ namespace QuotaTrayApp
                         autoUpdate.Checked = !requested;
                         changingAutoUpdate = false;
                     }
+                    ShowPreferenceError(autoUpdateError, !saved);
                 };
                 updateRow.Controls.Add(checkUpdateButton);
                 updateRow.Controls.Add(autoUpdate);
                 inner.Controls.Add(updateRow);
-                updateMessage = TextLine("", false);
-                updateMessage.Name = "update-status";
-                Font statusFont = new Font(Font.FontFamily, 9f);
-                updateMessage.Font = statusFont;
-                updateMessage.Disposed += delegate { statusFont.Dispose(); };
-                updateMessage.Margin = new Padding(CardPaddingSize, S(2), 0, LayoutGap);
+                inner.Controls.Add(autoUpdateError);
+                updateMessage = HelpText("", "update-status");
+                updateMessage.Margin = new Padding(0, S(5), 0, 0);
                 updateMessage.AccessibleRole = AccessibleRole.StaticText;
-                content.Controls.Add(updateMessage);
+                inner.Controls.Add(updateMessage);
             }
+            card.Margin = Padding.Empty;
         }
 
         private void PositionVersionFooter()
@@ -1644,6 +2201,7 @@ namespace QuotaTrayApp
                 tips.SetToolTip(updateButton, hasVersion ? String.Format(T("可更新到 {0}"), next.Version) : "");
                 PositionVersionFooter();
             }
+            if (page != "general") return;
             if (checkUpdateButton != null) checkUpdateButton.Enabled = !busy;
             if (updateMessage == null) return;
             string text = "";
@@ -1671,15 +2229,11 @@ namespace QuotaTrayApp
             UiTheme.Apply(updateMessage);
             ResizeCards();
         }
-        private void EqualizeActions(FlowLayoutPanel row)
+        private void EqualizeActions(FlowLayoutPanel row, int horizontalPadding = 32)
         {
-            EqualizeActions(row.Controls.Cast<Button>().ToList());
-        }
-
-        private void EqualizeActions(IList<Button> buttons)
-        {
+            var buttons = row.Controls.Cast<Button>().ToList();
             int width = S(100);
-            int textPad = S(32), iconPad = S(58);
+            int textPad = S(horizontalPadding), iconPad = S(58);
             foreach (UiButton button in buttons)
                 width = Math.Max(width, TextRenderer.MeasureText(button.Text, Font).Width + (String.IsNullOrEmpty(button.IconKind) ? textPad : iconPad));
             int wrapGap = S(6);
@@ -1764,6 +2318,8 @@ namespace QuotaTrayApp
             if (disposing)
             {
                 if (wheelFilter != null) Application.RemoveMessageFilter(wheelFilter);
+                foreach (var saved in inactivePages.Values) saved.Dispose();
+                inactivePages.Clear();
                 scrollTimer.Dispose();
                 tips.Dispose();
                 themeTimer.Dispose();
@@ -2056,6 +2612,10 @@ namespace QuotaTrayApp
         internal static int DarkCardGlassAlpha = 136, LightCardGlassAlpha = 62;
 
         internal static Color GlassMuted { get { return Dark ? Muted : Color.FromArgb(28, 36, 46); } }
+        internal static Color SettingsCaptionInk
+        {
+            get { return Dark ? Color.FromArgb(82, 135, 116) : Color.FromArgb(54, 89, 77); }
+        }
         internal static Color SidebarGlassTint { get { return Dark ? Color.FromArgb(DarkSidebarGlassAlpha, 34, 36, 40) : Color.FromArgb(LightSidebarGlassAlpha, 247, 249, 250); } }
         internal static Color ContentGlassTint { get { return Dark ? Color.FromArgb(DarkContentGlassAlpha, 31, 31, 31) : Color.FromArgb(LightContentGlassAlpha, 245, 248, 249); } }
         internal static Color CardGlassColor(Color surface) { return Color.FromArgb(Dark ? DarkCardGlassAlpha : LightCardGlassAlpha, surface); }
@@ -2283,13 +2843,16 @@ namespace QuotaTrayApp
             }
             else root.BackColor = root.Parent == null ? Background : root.Parent.BackColor;
             if (root.Name == "page-caption" && root.FindForm() is QuotaSettingsForm)
-                root.ForeColor = Dark ? Color.FromArgb(82, 135, 116) : Color.FromArgb(54, 89, 77);
-            else if (root.Name == "page-caption" || root.Name == "global-level-help" || root.Name == "global-level-error" || root.Name == "min-visible-accounts")
+                root.ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : SettingsCaptionInk;
+            else if (root.Name == "page-caption" || root.Name == "theme-help" || root.Name == "global-level-help" || root.Name == "global-level-error" || root.Name == "min-visible-accounts")
                 root.ForeColor = glass ? GlassMuted : Muted;
             if (root.Name == "account-number") root.ForeColor = AccountColor(root.Tag as string);
             if (root.Name == "account-status-warning" || root.Name == "notify-sound-error") root.ForeColor = WarningText;
             if (IsVersionText(root)) root.ForeColor = Dark ? Color.FromArgb(142, 146, 149) : Color.FromArgb(92, 102, 108);
-            if (root.Name == "quota-error") root.ForeColor = WarningText;
+            if (root.Name == "quota-error" || root.Name == "display-error")
+                root.ForeColor = Object.Equals(root.Tag, true) ? WarningText : (glass ? GlassMuted : Muted);
+            if (root.Name == "theme-error" || root.Name == "language-error" || root.Name == "auto-start-error" || root.Name == "auto-update-error")
+                root.ForeColor = WarningText;
             if (root.Name == "update-status")
                 root.ForeColor = root.Tag is bool && (bool)root.Tag ? UpdateBlue : (glass ? GlassMuted : Muted);
             if (root.Name == "account-refresh-status" && root.Tag is AccountRefreshPhase)
@@ -2689,6 +3252,8 @@ namespace QuotaTrayApp
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             Cursor = Cursors.Hand;
+            TabStop = false;
+            AccessibleRole = AccessibleRole.ScrollBar;
         }
 
         internal void UpdateMetrics(int viewHeight, int totalHeight, double currentScroll, double bounceOffset, int maximum)
@@ -2722,8 +3287,8 @@ namespace QuotaTrayApp
             int y = padY + (int)Math.Round(travel * frac);
             if (overscroll < -0.5) y = padY;
             else if (overscroll > 0.5) y = padY + trackH - thumbH;
-            int w = UiTheme.S(hover || dragging ? 6 : 4, s);
-            int x = Width - w - UiTheme.S(2, s);
+            int w = UiTheme.S(hover || dragging || Focused ? 8 : 6, s);
+            int x = (Width - w) / 2;
             return new Rectangle(Math.Max(0, x), y, w, Math.Min(trackH, thumbH));
         }
 
@@ -2777,6 +3342,8 @@ namespace QuotaTrayApp
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
@@ -2812,18 +3379,22 @@ namespace QuotaTrayApp
             if (total <= viewport) return;
             Rectangle thumb = ThumbBounds();
             if (thumb.Width < 2 || thumb.Height < 4) return;
-            Color fill;
+            bool active = dragging || Focused;
+            Color track = UiTheme.Dark ? Color.FromArgb(54, 64, 61) : Color.FromArgb(224, 232, 229);
+            Color fill = UiTheme.Dark ? Color.FromArgb(165, 184, 176) : Color.FromArgb(93, 115, 106);
+            if (active || hover) fill = active ? UiTheme.Accent : UiTheme.TextColor;
             if (SystemInformation.HighContrast)
-                fill = dragging ? SystemColors.Highlight : SystemColors.ControlDark;
-            else if (UiTheme.Dark)
-                fill = dragging ? Color.FromArgb(204, UiTheme.Blend(Color.FromArgb(215, 226, 222), UiTheme.Accent, 72))
-                    : Color.FromArgb(hover ? 154 : 92, 206, 218, 214);
-            else
-                fill = dragging ? Color.FromArgb(182, UiTheme.Blend(Color.FromArgb(46, 62, 56), UiTheme.Accent, 76))
-                    : Color.FromArgb(hover ? 128 : 74, 42, 56, 52);
+            {
+                track = SystemColors.Window;
+                fill = active ? SystemColors.Highlight : SystemColors.WindowText;
+            }
 
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            int pad = UiTheme.S(2, UiTheme.DpiScaleOf(this));
+            using (GraphicsPath rail = UiTheme.Round(new RectangleF(thumb.X, pad, thumb.Width, Height - 2 * pad), thumb.Width / 2f))
+            using (Brush brush = new SolidBrush(track))
+                e.Graphics.FillPath(brush, rail);
             using (GraphicsPath pill = UiTheme.Round(new RectangleF(thumb.X, thumb.Y, thumb.Width, thumb.Height), thumb.Width / 2f))
             using (Brush brush = new SolidBrush(fill))
                 e.Graphics.FillPath(brush, pill);
@@ -2851,11 +3422,22 @@ namespace QuotaTrayApp
             if (UiTheme.IsGlass(this)) Invalidate();
         }
     }
-    internal sealed class UiLabel : Label
+    internal sealed partial class UiLabel : Label
     {
+        internal bool WrapText { get; set; }
+
         internal void NotifyTextChanged()
         {
             if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
+        }
+
+        internal void EnableNameEditing()
+        {
+            SetStyle(ControlStyles.Selectable | ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, true);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+            GotFocus += delegate { Invalidate(); };
+            LostFocus += delegate { Invalidate(); };
         }
 
         internal UiLabel()
@@ -2876,6 +3458,9 @@ namespace QuotaTrayApp
         }
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (PaintAccountNameEditor(e)) return;
+            if (TabStop && Focused && UiInput.Keyboard)
+                ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle, ForeColor, BackColor);
             if (!UiTheme.IsGlass(this)) { base.OnPaint(e); return; }
             PixelOffsetMode previousOffset = e.Graphics.PixelOffsetMode;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.Default;
@@ -2887,7 +3472,7 @@ namespace QuotaTrayApp
                 using (Brush brush = new SolidBrush(color))
                 {
                     fmt.HotkeyPrefix = UseMnemonic ? HotkeyPrefix.Show : HotkeyPrefix.None;
-                    if (!AutoSize && Text.IndexOf('\n') < 0) fmt.FormatFlags |= StringFormatFlags.NoWrap;
+                    if (!AutoSize && !WrapText && Text.IndexOf('\n') < 0) fmt.FormatFlags |= StringFormatFlags.NoWrap;
                     if (AutoEllipsis) fmt.Trimming = StringTrimming.EllipsisCharacter;
                     if (TextAlign == ContentAlignment.MiddleLeft || TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.MiddleRight)
                         fmt.LineAlignment = StringAlignment.Center;
@@ -3126,8 +3711,10 @@ namespace QuotaTrayApp
             Color knobBottom = UiTheme.Dark ? Color.FromArgb(219, 224, 229) : Color.FromArgb(236, 240, 244);
             using (LinearGradientBrush brush = new LinearGradientBrush(knob, Color.White, knobBottom, 90))
                 e.Graphics.FillEllipse(brush, knob);
+            TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+            if (Parent != null && Parent.Name == "display-account") flags |= TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
             UiTheme.DrawText(this, e.Graphics, Text, Font, new Rectangle(textLeft, 0, Width - textLeft, Height),
-                Enabled ? UiTheme.TextColor : UiTheme.Muted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                Enabled ? UiTheme.TextColor : UiTheme.Muted, flags);
             if (Focused && UiInput.Keyboard) UiTheme.Focus(e.Graphics, ClientRectangle);
         }
         private static Color BlendArgb(Color a, Color b, float t)
@@ -3140,16 +3727,14 @@ namespace QuotaTrayApp
     }
     internal sealed class UiPillSlider : Control
     {
-        private const int SettleMilliseconds = 95;
-        private const double DetentHold = 6.6, DetentReach = 16.5, ReleaseReach = 9.9;
+        // Distances in DIPs. A slightly wider exit band keeps a captured tick stable.
+        private const double SnapDistance = 5.5, BreakawayDistance = 7.5;
         private readonly int[] stops;
         private readonly string[] labels;
-        private readonly Timer settle = new Timer { Interval = 15 };
-        private readonly System.Diagnostics.Stopwatch elapsed = new System.Diagnostics.Stopwatch();
-        private double rawValue, position, animationStart;
+        private double position;
         private float grabOffset;
-        private int value;
-        private bool hover, dragging;
+        private int value, lastPointerX;
+        private bool hover, dragging, snapped;
         internal event EventHandler ValueChanged, DragCompleted;
 
         internal UiPillSlider(int[] stops, string[] labels)
@@ -3160,13 +3745,6 @@ namespace QuotaTrayApp
             TabStop = true;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-            settle.Tick += delegate
-            {
-                double t = Math.Min(1.0, elapsed.Elapsed.TotalMilliseconds / SettleMilliseconds);
-                position = value + (animationStart - value) * Math.Pow(1 - t, 3);
-                Invalidate();
-                if (t >= 1) settle.Stop();
-            };
         }
 
         internal int Value
@@ -3175,11 +3753,7 @@ namespace QuotaTrayApp
             set
             {
                 int next = Math.Max(0, Math.Min(100, value));
-                if (!dragging)
-                {
-                    settle.Stop();
-                    position = next;
-                }
+                if (!dragging) position = next;
                 Invalidate();
                 if (next == this.value) return;
                 this.value = next;
@@ -3202,12 +3776,15 @@ namespace QuotaTrayApp
             if (e.Button == MouseButtons.Left && Enabled)
             {
                 Focus();
-                settle.Stop();
                 float distance = e.X - ValueX(position);
-                grabOffset = Math.Abs(distance) <= D(9) && Math.Abs(e.Y - D(18)) <= D(13) ? distance : 0;
+                bool onThumb = Math.Abs(distance) <= D(9) && Math.Abs(e.Y - D(18)) <= D(13);
+                grabOffset = onThumb ? distance : 0;
+                lastPointerX = e.X;
                 dragging = true;
                 Capture = true;
-                MoveThumb(e.X);
+                // Re-grabbing the thumb preserves precise values, including 49% and 51%.
+                if (!onThumb) MoveThumb(e.X, true);
+                Invalidate();
             }
             base.OnMouseDown(e);
         }
@@ -3238,30 +3815,29 @@ namespace QuotaTrayApp
                 if (Math.Abs(stop - target) < Math.Abs(closest - target)) closest = stop;
             return closest;
         }
-        private void MoveThumb(int pointerX)
+        private void MoveThumb(int pointerX, bool trackPress = false)
         {
+            if (!trackPress && pointerX == lastPointerX) return;
+            lastPointerX = pointerX;
             float start = ValueX(0), span = ValueX(100) - start;
-            rawValue = Math.Max(0, Math.Min(100, (pointerX - grabOffset - start) * 100.0 / span));
-            int stop = ClosestStop(rawValue);
-            double distance = Math.Abs(rawValue - stop) * span / (100 * UiTheme.DpiScaleOf(this));
-            // Blend smoothly from a short hold at the mark to unrestricted pointer movement.
-            double t = Math.Max(0, Math.Min(1, (distance - DetentHold) / (DetentReach - DetentHold)));
-            position = stop + (rawValue - stop) * t * t * (3 - 2 * t);
+            double target = Math.Max(0, Math.Min(100, (pointerX - grabOffset - start) * 100.0 / span));
+            int stop = ClosestStop(target);
+            double distance = Math.Abs(target - stop);
+            double dip = distance * span / (100 * UiTheme.DpiScaleOf(this));
+
+            // Approach a mark to engage it. Starting on a mark and dragging away stays 1:1.
+            // A large move can skip marks entirely, or land directly on a different one.
+            if (snapped && position == stop && dip <= BreakawayDistance) return;
+            snapped = dip <= SnapDistance && (trackPress || distance < Math.Abs(position - stop));
+            position = snapped ? stop : target;
             Value = (int)Math.Round(position);
         }
         private void FinishDrag()
         {
-            int stop = ClosestStop(rawValue);
-            if (Math.Abs(ValueX(rawValue) - ValueX(stop)) <= ReleaseReach * UiTheme.DpiScaleOf(this)) Value = stop;
-            dragging = false;
+            // Commit exactly the percentage already displayed. No second snap on mouse-up.
+            dragging = snapped = false;
+            position = value;
             Capture = false;
-            if (Math.Abs(position - value) > .1 && SystemInformation.IsMenuAnimationEnabled)
-            {
-                animationStart = position;
-                elapsed.Restart();
-                settle.Start();
-            }
-            else position = value;
             Invalidate();
             if (DragCompleted != null) DragCompleted(this, EventArgs.Empty);
         }
@@ -3310,7 +3886,7 @@ namespace QuotaTrayApp
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { dragging = false; settle.Dispose(); }
+            if (disposing) dragging = false;
             base.Dispose(disposing);
         }
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -3362,7 +3938,7 @@ namespace QuotaTrayApp
                 RectangleF shadow = thumb;
                 shadow.Offset(0, UiTheme.S(1, scale));
                 UiTheme.PaintGlassSurface(e.Graphics, shadow, Tint(74, Color.Black), Tint(24, Color.Black), null, radius);
-                int light = dragging && Math.Abs(position - ClosestStop(position)) < .05 ? 63 : hover || dragging ? 38 : 25;
+                int light = snapped ? 82 : hover || dragging ? 38 : 25;
                 Color front = UiTheme.Blend(dark ? Color.FromArgb(131, 171, 158) : Color.FromArgb(238, 249, 245), Color.White, light);
                 Color baseColor = dark ? Color.FromArgb(39, 75, 64) : Color.FromArgb(144, 193, 174);
                 if (!Enabled)
@@ -3415,8 +3991,9 @@ namespace QuotaTrayApp
                 float x = ValueX(stops[i]);
                 bool selected = Enabled && Value == stops[i];
                 Color ink = selected ? active : normal;
-                using (var pen = new Pen(Color.FromArgb(selected ? 225 : 146, ink)))
-                    graphics.DrawLine(pen, x, top, x, bottom);
+                bool caught = snapped && selected;
+                using (var pen = new Pen(Color.FromArgb(selected ? 225 : 146, ink), caught ? D(2) : 1))
+                    graphics.DrawLine(pen, x, caught ? top - D(2) : top, x, bottom);
                 UiTheme.DrawText(this, graphics, labels[i], Font, ScaleCaptionBounds(i), ink,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
@@ -3426,13 +4003,13 @@ namespace QuotaTrayApp
     internal sealed class QuotaMeter : Control
     {
         private WindowInfo quota;
-        private string title, reset, resetClock;
+        private string title, reset, resetClock, staleMarker, lastRead;
         private bool superseded, historical;
         private QuotaActivity activity;
-        internal bool HasSecondDetailLine { get { return activity != null || (historical && !String.IsNullOrEmpty(resetClock)); } }
+        internal bool HasSecondDetailLine { get { return HeightForWidth(Width) > UiTheme.S(60, UiTheme.DpiScaleOf(this)); } }
         private Font largeFont, activityFont;
         private FontFamily largeFontFamily;
-        internal static bool Valid(WindowInfo w) { return w!=null && !Double.IsNaN(w.used) && !Double.IsInfinity(w.used) && w.used>=0 && w.used<=100 && w.windowMins>0; }
+        internal static bool Valid(WindowInfo w) { return w!=null && !Double.IsNaN(w.used) && !Double.IsInfinity(w.used) && w.used>=0 && w.used<=100 && w.windowMins>0 && !Double.IsInfinity(w.windowMins); }
         // 设置页空间够用，倒计时后面补一条具体日期时间，免得机主要自己算到哪天几点。
         internal static string ResetClock(double unixSec)
         {
@@ -3458,17 +4035,53 @@ namespace QuotaTrayApp
             if (!Valid(window)) window = null;
             bool nextHistorical = stale && !keepColor;
             bool nextSuperseded = window != null && superseded;
-            string nextReset = stale ? staleStatus ?? "" : window == null ? L.T("暂无") : TrayContext.MultiTooltipCountdown(window.resetsAt);
-            string nextClock = stale ? staleTime ?? "" : window == null ? "" : ResetClock(window.resetsAt);
-            if (title == label && reset == nextReset && resetClock == nextClock && this.superseded == nextSuperseded && historical == nextHistorical && activity == recent &&
+            string nextMarker = stale && window != null ? staleStatus ?? L.T("上次额度") : null;
+            // The last successful read and the window's reset are separate timestamps.
+            string nextReset = window == null ? L.T("暂无") : TrayContext.MultiTooltipCountdown(window.resetsAt);
+            string nextClock = window == null ? "" : ResetClock(window.resetsAt);
+            string nextText = label + (nextMarker == null ? "" : " · " + nextMarker) +
+                " · " + (window == null ? L.T("暂无") : TrayContext.QuotaRemainingText(window.used));
+            if (Text == nextText && title == label && staleMarker == nextMarker && reset == nextReset && resetClock == nextClock &&
+                this.superseded == nextSuperseded && historical == nextHistorical && activity == recent && lastRead == staleTime &&
                 (quota == null ? window == null : window != null && quota.used == window.used)) return;
             quota = window; title = label; reset = nextReset; resetClock = nextClock; this.superseded = nextSuperseded;
+            staleMarker = nextMarker;
+            lastRead = staleTime;
             historical = nextHistorical;
             activity = recent;
-            Text = title + " · " + (quota == null ? L.T("暂无") : TrayContext.QuotaRemainingText(quota.used));
-            AccessibleName = String.IsNullOrEmpty(resetClock) ? Text : Text + " · " + reset + " · " + resetClock;
+            Text = nextText;
+            AccessibleName = Text + (String.IsNullOrEmpty(reset) || quota == null ? "" : " · " + reset) +
+                (String.IsNullOrEmpty(resetClock) ? "" : " · " + resetClock) +
+                (String.IsNullOrEmpty(lastRead) ? "" : " · " + lastRead);
             AccessibleDescription = recent == null ? null : QuotaActivityVisual.Describe(recent);
             Invalidate();
+        }
+
+        private const TextFormatFlags DetailFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+
+        private int DetailWidth(Graphics graphics, string value)
+        {
+            if (String.IsNullOrEmpty(value)) return 0;
+            int width = TextRenderer.MeasureText(graphics, value, Font, Size.Empty, DetailFlags).Width;
+            if (UiTheme.IsGlass(this))
+                using (var format = new StringFormat(StringFormat.GenericTypographic))
+                    width = Math.Max(width, (int)Math.Ceiling(graphics.MeasureString(value, Font, PointF.Empty, format).Width));
+            return width + UiTheme.S(2, UiTheme.DpiScaleOf(this));
+        }
+
+        private bool SplitResetDetails(int width, int resetWidth, int clockWidth)
+        {
+            return resetWidth > 0 && clockWidth > 0 && resetWidth + clockWidth + UiTheme.S(8, UiTheme.DpiScaleOf(this)) > width;
+        }
+
+        internal int HeightForWidth(int width)
+        {
+            float scale = UiTheme.DpiScaleOf(this);
+            int lines = 1 + (activity == null ? 0 : 1);
+            if (!String.IsNullOrEmpty(resetClock) && !String.IsNullOrEmpty(reset))
+                using (Graphics graphics = CreateGraphics())
+                    if (SplitResetDetails(width, DetailWidth(graphics, reset), DetailWidth(graphics, resetClock))) lines++;
+            return UiTheme.S(60 + (lines - 1) * 21, scale);
         }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -3477,9 +4090,19 @@ namespace QuotaTrayApp
             int remaining=quota==null ? 0 : QuotaWindow.Remaining(quota.used);
             Color color = quota == null || historical ? UiTheme.Muted : superseded ? (UiTheme.Dark ? Color.FromArgb(102, 110, 122) : Color.FromArgb(158, 168, 178)) : UiTheme.QuotaColor(remaining);
             Color mutedInk = superseded ? (UiTheme.Dark ? Color.FromArgb(128, 136, 148) : Color.FromArgb(106, 114, 124)) : (UiTheme.IsGlass(this) ? UiTheme.GlassMuted : UiTheme.Muted);
-            int amountWidth = Math.Min(UiTheme.S(68, s), Width / 3);
-            UiTheme.DrawText(this,e.Graphics,title,Font,new Rectangle(0,0,Width - amountWidth,UiTheme.S(26,s)),mutedInk,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            int amountWidth = Math.Min(UiTheme.S(String.IsNullOrEmpty(staleMarker) ? 68 : 60, s), Width / 3);
+            Rectangle titleRow = new Rectangle(0, 0, Width - amountWidth, UiTheme.S(26, s));
+            if (!String.IsNullOrEmpty(staleMarker))
+            {
+                int gap = UiTheme.S(6, s);
+                int markerWidth = Math.Min(DetailWidth(e.Graphics, staleMarker), titleRow.Width / 2);
+                Rectangle marker = new Rectangle(titleRow.Right - markerWidth, 0, markerWidth, titleRow.Height);
+                UiTheme.DrawText(this, e.Graphics, staleMarker, Font, marker, UiTheme.TextColor,
+                    DetailFlags | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                titleRow.Width = Math.Max(1, marker.Left - gap);
+            }
+            UiTheme.DrawText(this, e.Graphics, title, Font, titleRow, mutedInk,
+                DetailFlags | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             string amount = quota == null ? "—" : QuotaWindow.RoundsToZeroRemaining(quota.used) ? "<1%" : remaining + "%";
             if (largeFont == null || !Equals(largeFontFamily, Font.FontFamily))
             {
@@ -3508,25 +4131,23 @@ namespace QuotaTrayApp
             Rectangle track=new Rectangle(0,UiTheme.S(29,s),Width,Math.Max(4,UiTheme.S(5,s))); UiTheme.QuotaGradient(e.Graphics,track,UiTheme.Input);
             if(quota!=null) { int filled=(int)Math.Round(track.Width*remaining/100.0); if(filled>1) UiTheme.QuotaGradient(e.Graphics,new Rectangle(track.X,track.Y,filled,track.Height),color); }
             Rectangle resetRow = new Rectangle(0, UiTheme.S(37, s), Width, UiTheme.S(20, s));
-            int clockWidth = 0;
-            if (!historical && !String.IsNullOrEmpty(resetClock))
-                clockWidth = TextRenderer.MeasureText(e.Graphics, resetClock, Font, new Size(Width, resetRow.Height),
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
-            int clockLeft = Math.Max(0, resetRow.Width - clockWidth);
-            int countWidth = clockWidth > 0 ? Math.Max(1, clockLeft - UiTheme.S(8, s)) : resetRow.Width;
-            UiTheme.DrawText(this, e.Graphics, reset, Font, new Rectangle(resetRow.Left, resetRow.Top, countWidth, resetRow.Height), mutedInk,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            int clockWidth = DetailWidth(e.Graphics, resetClock);
+            bool split = SplitResetDetails(Width, DetailWidth(e.Graphics, reset), clockWidth);
+            int clockLeft = String.IsNullOrEmpty(reset) ? 0 : Math.Max(0, Width - clockWidth);
+            if (!split && clockWidth > 0) resetRow.Width = Math.Max(1, clockLeft - UiTheme.S(8, s));
+            TextFormatFlags resetFlags = DetailFlags | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+            UiTheme.DrawText(this, e.Graphics, reset, Font, resetRow, mutedInk, resetFlags);
             if (clockWidth > 0)
-                UiTheme.DrawText(this, e.Graphics, resetClock, Font, new Rectangle(clockLeft, resetRow.Top, clockWidth, resetRow.Height), mutedInk,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            if (historical && !String.IsNullOrEmpty(resetClock))
-                UiTheme.DrawText(this, e.Graphics, resetClock, Font, new Rectangle(0, UiTheme.S(58, s), Width, UiTheme.S(20, s)), mutedInk,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-            else if (activity != null)
+            {
+                Rectangle clockRow = split ? new Rectangle(0, UiTheme.S(58, s), Width, resetRow.Height) :
+                    new Rectangle(clockLeft, resetRow.Top, Width - clockLeft, resetRow.Height);
+                UiTheme.DrawText(this, e.Graphics, resetClock, Font, clockRow, mutedInk, resetFlags);
+            }
+            if (activity != null)
             {
                 if (activityFont == null) activityFont = QuotaActivityVisual.CreateDetailFont(Font);
                 Func<int, int> scale = delegate(int value) { return UiTheme.S(value, s); };
-                var rateRow = new Rectangle(0, scale(58), Width, scale(20));
+                var rateRow = new Rectangle(0, scale(split ? 79 : 58), Width, scale(20));
                 int iconLeft = rateRow.Right - scale(QuotaActivityVisual.GlyphWidth);
                 QuotaActivityVisual.DrawBars(e.Graphics, iconLeft, rateRow.Top + rateRow.Height / 2, scale, activity.Bars);
                 rateRow.Width = Math.Max(1, iconLeft - scale(7));
@@ -3680,15 +4301,26 @@ namespace QuotaTrayApp
             if (reading == null || reading.Elapsed <= TimeSpan.Zero) return L.T("等待额度对比");
             double seconds = reading.Elapsed.TotalSeconds;
             int delta = (int)Math.Round(reading.UsedPoints, MidpointRounding.AwayFromZero);
+            bool unchanged = reading.UsedPoints <= 0;
+            bool underOne = !unchanged && reading.UsedPoints < 1;
             if (seconds >= 86400)
             {
                 int days = (int)Math.Round(reading.Elapsed.TotalDays, MidpointRounding.AwayFromZero);
-                return reading.UsedPoints <= 1e-6 ? L.F("近 {0} 天额度未变化", days) : L.F("近 {0} 天消耗 {1}%", days, delta);
+                if (underOne) return DescribeUnderOne(L.Lang == "en" ? days + "d" : L.F("{0} 天", days));
+                return unchanged ? L.F("近 {0} 天额度未变化", days) : L.F("近 {0} 天消耗 {1}%", days, delta);
             }
             string duration = seconds >= 3600 ? L.F("{0} 小时", (int)Math.Round(reading.Elapsed.TotalHours, MidpointRounding.AwayFromZero)) :
                 seconds >= 60 ? L.F("{0} 分钟", (int)Math.Round(reading.Elapsed.TotalMinutes, MidpointRounding.AwayFromZero)) :
                 L.F("{0} 秒", Math.Max(1, (int)Math.Round(seconds, MidpointRounding.AwayFromZero)));
-            return reading.UsedPoints <= 1e-6 ? L.F("近 {0} 额度未变化", duration) : L.F("近 {0}消耗 {1}%", duration, delta);
+            if (underOne) return DescribeUnderOne(duration);
+            return unchanged ? L.F("近 {0} 额度未变化", duration) : L.F("近 {0}消耗 {1}%", duration, delta);
+        }
+
+        private static string DescribeUnderOne(string duration)
+        {
+            if (L.Lang == "en") return "Used less than 1% in " + duration;
+            if (L.Lang == "ja") return "直近" + duration + "の消費は1%未満";
+            return "近 " + duration + "消耗不足 1%";
         }
 
         internal static void DrawBars(Graphics g, int x, int centerY, Func<int, int> scale, int level)
@@ -4453,6 +5085,11 @@ namespace QuotaTrayApp
             using (var edge = new Pen(reflection)) graphics.DrawPath(edge, outline);
         }
 
+        internal static Color ComboPopupTint
+        {
+            get { return UiTheme.Dark ? Color.FromArgb(231, 30, 34, 40) : Color.FromArgb(234, 246, 249, 251); }
+        }
+
         internal static void PaintPopup(Graphics graphics, RectangleF body, Bitmap backdrop, int radius, Func<int, int> scale, int lightShadow, bool tray)
         {
             bool sharedDark = tray && UiTheme.Dark;
@@ -4466,7 +5103,7 @@ namespace QuotaTrayApp
                     graphics.FillPath(brush, path);
             }
             if (backdrop == null) { UiTheme.Fill(graphics, Rectangle.Round(body), UiTheme.Surface, UiTheme.Border); return; }
-            Color? tint = !tray && UiTheme.Dark ? Color.FromArgb(77, 29, 33, 42) : (Color?)null;
+            Color? tint = tray ? (Color?)null : ComboPopupTint;
             Paint(graphics, body, backdrop, radius, tint);
             if (tray) DrawGlassEdge(graphics, RectangleF.Inflate(body, -1, -1), radius - 1);
             else
@@ -4536,7 +5173,6 @@ namespace QuotaTrayApp
         private readonly string[] labels; private readonly bool menu; private readonly Action<int> choose;
         private readonly UiLiveBackdrop backdrop;
         private readonly int dangerIndex;
-        private readonly string status;
         private readonly System.Windows.Forms.Timer animation=new System.Windows.Forms.Timer();
         private int active; private DateTime started; private Rectangle destination; private bool ready;
         private float progress;
@@ -4553,15 +5189,13 @@ namespace QuotaTrayApp
         [StructLayout(LayoutKind.Sequential)] private struct WindowRect { public int Left, Top, Right, Bottom; }
         internal int AnimationFrames;
         [DllImport("user32.dll")] private static extern bool SystemParametersInfo(int action,int param,out bool value,int flags);
-        internal UiPopup(string[] labels,int selected,bool menu,Font font,Action<int> choose,int dangerIndex=-1,string status=null)
+        internal UiPopup(string[] labels,int selected,bool menu,Font font,Action<int> choose,int dangerIndex=-1)
         {
             this.labels=labels;this.active=menu ? -1 : Math.Max(0,selected);this.menu=menu;this.choose=choose;
             this.dangerIndex=dangerIndex;
-            this.status=status;
             backdrop = new UiLiveBackdrop(BackdropBounds, delegate { RenderSurface(false); }, menu);
             Font=font; FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false; TopMost=menu; StartPosition=FormStartPosition.Manual;AutoScaleMode=AutoScaleMode.None;
             AccessibleRole=menu?AccessibleRole.MenuPopup:AccessibleRole.List;Text=menu?L.T("设置"):"";
-            AccessibleDescription = status;
             animation.Interval=15;animation.Tick+=delegate {progress=Math.Min(1,(float)(DateTime.UtcNow-started).TotalMilliseconds/160);RenderSurface();if(progress>=1)animation.Stop();};
         }
         // A settings dropdown uses its owner's focus and Z-order. The tray menu takes focus itself.
@@ -4593,8 +5227,7 @@ namespace QuotaTrayApp
             return new Rectangle(x,y,size.Width,size.Height);
         }
         private int ScalePixel(int pixels) { return (int)Math.Round(pixels * dpi / 96.0); }
-        private int StatusHeight { get { return String.IsNullOrEmpty(status) ? 0 : ScalePixel(28); } }
-        private int RowTop { get { return shadow + ScalePixel(6) + StatusHeight; } }
+        private int RowTop { get { return shadow + ScalePixel(6); } }
 
         internal Rectangle Open(Control owner, Func<Rectangle> getAnchor, int bodyWidth, bool tray)
         {
@@ -4619,7 +5252,7 @@ namespace QuotaTrayApp
                 shadow = ScalePixel(Shadow);
                 rowHeight = ScalePixel(RowHeight);
                 int width = Math.Max(ScalePixel(144), tray ? ScalePixel(bodyWidth) : anchor.Width);
-                Size = new Size(width + 2 * shadow, labels.Length * rowHeight + ScalePixel(12) + 2 * shadow + StatusHeight);
+                Size = new Size(width + 2 * shadow, labels.Length * rowHeight + ScalePixel(12) + 2 * shadow);
                 Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
                 destination = Placement(Size, anchor, work, tray, shadow, ScalePixel(6));
                 Bounds = destination;
@@ -4681,10 +5314,6 @@ namespace QuotaTrayApp
                     format.LineAlignment = StringAlignment.Center;
                     format.Trimming = StringTrimming.EllipsisCharacter;
                     format.FormatFlags |= StringFormatFlags.NoWrap;
-                    if (StatusHeight > 0)
-                        using (var muted = new SolidBrush(menu && UiTheme.Dark ? UiBackdrop.PopupTextColor : mutedInk))
-                            g.DrawString(status, textFont, muted, new Rectangle(body.Left + ScalePixel(12),
-                                body.Top + ScalePixel(4), body.Width - ScalePixel(24), StatusHeight), format);
                     for (int i = 0; i < labels.Length; i++)
                     {
                         Rectangle row = RowBounds(i);
@@ -4868,6 +5497,7 @@ namespace QuotaTrayApp
         private string fallbackTip = "";
         private bool visible;
         private bool added;
+        private bool iconUpdatePending;
         private DateTime retryAfterUtc;
         private bool useCustom = true;
         private bool version4;
@@ -4934,23 +5564,31 @@ namespace QuotaTrayApp
 
         internal void RetryRegistration(DateTime nowUtc)
         {
-            if (visible && !added && nowUtc >= retryAfterUtc) RegisterClean();
+            if (!visible || nowUtc < retryAfterUtc) return;
+            if (!added) RegisterClean();
+            else if (iconUpdatePending) UpdateShellIcon();
         }
 
         internal void SetIcon(Icon nextIcon)
         {
-            if (nextIcon == null) return;
+            if (nextIcon == null || ReferenceEquals(nextIcon, currentIcon)) return;
             currentIcon = nextIcon;
             if (!added || Handle == IntPtr.Zero) return;
+            if (!iconUpdatePending) UpdateShellIcon();
+        }
+
+        private void UpdateShellIcon()
+        {
             var modify = new NotifyIconData
             {
                 Size = (uint)Marshal.SizeOf(typeof(NotifyIconData)),
                 Window = Handle,
                 Id = id,
                 Flags = IconUpdateFlags,
-                Icon = nextIcon.Handle
+                Icon = currentIcon.Handle
             };
-            notifyShell(ModifyIcon, ref modify);
+            iconUpdatePending = !notifyShell(ModifyIcon, ref modify);
+            if (iconUpdatePending) retryAfterUtc = DateTime.UtcNow.AddSeconds(1);
         }
 
         internal void SetFallbackTip(string tip)
@@ -5028,12 +5666,14 @@ namespace QuotaTrayApp
                 Tip = useCustom ? null : ClampTip(fallbackTip, 127)
             };
             added = notifyShell(AddIcon, ref data);
+            iconUpdatePending = false;
             retryAfterUtc = DateTime.UtcNow.AddSeconds(1);
             version4 = added && useCustom && ApplyVersion(CustomTooltipVersion);
         }
 
         private void RemoveFromShell()
         {
+            iconUpdatePending = false;
             version4 = false;
             if (!added || Handle == IntPtr.Zero) { added = false; return; }
             var del = new NotifyIconData { Size = (uint)Marshal.SizeOf(typeof(NotifyIconData)), Window = Handle, Id = id };
@@ -5708,7 +6348,7 @@ namespace QuotaTrayApp
         private bool menuOpen;
         // 菜单开着的时候托盘悬停提示要让位，不然两个窗口会互相顶掉。
         internal bool PopupVisible { get { return menuOpen && popup != null && !popup.IsDisposed; } }
-        internal string StatusText;
+        internal const int BodyWidth = 156;
         internal Rectangle LastAnchor,LastPopupBounds;
         internal int AnimationFrames {get{return popup==null?0:popup.AnimationFrames;}}
         internal void ShowFor(NotifyIcon icon){target=icon;nativeTarget=null;Show(Cursor.Position);}
@@ -5742,18 +6382,26 @@ namespace QuotaTrayApp
         }
         protected override void OnOpening(System.ComponentModel.CancelEventArgs e)
         {
-            base.OnOpening(e);if(e.Cancel)return;e.Cancel=true;
+            base.OnOpening(e);
+            if (e.Cancel) return;
+            e.Cancel = true;
+            OpenPopup(IconAnchor);
+        }
+
+        internal UiPopup OpenPopup(Func<Rectangle> anchor)
+        {
             UiTheme.RefreshSystem();
-            if(popup!=null&&!popup.IsDisposed)popup.Close();
-            var items=new List<ToolStripItem>();foreach(ToolStripItem item in Items)if(item.Available&&item.Enabled)items.Add(item);
-            if(items.Count==0)return;
-            string[] labels=items.ConvertAll<string>(delegate(ToolStripItem item){return item.Text;}).ToArray();
-            int exit = items.FindIndex(delegate(ToolStripItem item) { return item.Name == "tray-exit"; });
-            popup=new UiPopup(labels,0,true,Font,delegate(int index){items[index].PerformClick();},exit,StatusText);
-            LastAnchor=popup.Open(null,IconAnchor,String.IsNullOrEmpty(StatusText)?156:196,true);
-            LastPopupBounds=popup.Bounds;
-            menuOpen=true;
-            popup.FormClosed+=delegate{menuOpen=false;};
+            if (popup != null && !popup.IsDisposed) popup.Close();
+            var items = Items.Cast<ToolStripItem>().Where(item => item.Available && item.Enabled).ToList();
+            if (items.Count == 0) return null;
+            string[] labels = items.Select(item => item.Text).ToArray();
+            int exit = items.FindIndex(item => item.Name == "tray-exit");
+            popup = new UiPopup(labels, 0, true, Font, index => items[index].PerformClick(), exit);
+            LastAnchor = popup.Open(null, anchor, BodyWidth, true);
+            LastPopupBounds = popup.Bounds;
+            menuOpen = true;
+            popup.FormClosed += delegate { menuOpen = false; };
+            return popup;
         }
         protected override void Dispose(bool disposing){if(disposing&&popup!=null)popup.Dispose();base.Dispose(disposing);}
     }

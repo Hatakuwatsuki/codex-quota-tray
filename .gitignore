@@ -17,3 +17,6 @@ release-notified.txt
 
 # 打包产物
 *.zip
+quota-history/
+quota-activity-state.json
+quota-reminder-state.json
