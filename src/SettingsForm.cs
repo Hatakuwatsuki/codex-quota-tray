@@ -164,7 +164,10 @@ namespace QuotaTrayApp
             { "更新", new string[] { "更新", "Update" } },
             { "正在检查更新…", new string[] { "更新を確認中…", "Checking for updates…" } },
             { "已是最新版本", new string[] { "最新バージョンです", "You’re up to date" } },
+            { "安装补丁", new string[] { "パッチを適用", "Install patch" } },
+            { "有可用补丁", new string[] { "パッチがあります", "Patch available" } },
             { "可更新到 {0}", new string[] { "{0} に更新できます", "Version {0} is available" } },
+            { "正在下载补丁…", new string[] { "パッチをダウンロード中…", "Downloading patch…" } },
             { "正在下载 {0}…", new string[] { "{0} をダウンロード中…", "Downloading {0}…" } },
             { "正在重启并应用更新…", new string[] { "再起動して更新を適用中…", "Restarting to apply the update…" } },
             { "检查失败，请重试。", new string[] { "更新を確認できませんでした。再試行してください。", "Could not check for updates. Try again." } },
@@ -2237,16 +2240,18 @@ namespace QuotaTrayApp
             currentNoticeTimer.Stop();
             bool busy = next != null && next.Busy;
             bool hasVersion = next != null && next.Version != null;
+            bool patch = hasVersion && next.Version.ToString(4) == VersionCaption();
+            string availableText = !hasVersion ? "" : patch ? T("有可用补丁") : String.Format(T("可更新到 {0}"), next.Version);
             if (updateButton != null)
             {
                 versionLabel.Text = VersionCaption();
                 versionLabel.Visible = !hasVersion;
                 versionRange.Visible = hasVersion;
                 if (hasVersion) versionRange.SetVersions(versionLabel.Text, next.Version.ToString(4));
-                updateButton.Text = T("更新");
+                updateButton.Text = T(patch ? "安装补丁" : "更新");
                 updateButton.Visible = hasVersion;
                 updateButton.Enabled = hasVersion && !busy;
-                tips.SetToolTip(updateButton, hasVersion ? String.Format(T("可更新到 {0}"), next.Version) : "");
+                tips.SetToolTip(updateButton, availableText);
                 PositionVersionFooter();
             }
             if (page != "general") return;
@@ -2265,8 +2270,10 @@ namespace QuotaTrayApp
                         currentNoticeTimer.Start();
                     }
                     break;
-                case UpdatePhase.Available: text = String.Format(T("可更新到 {0}"), next.Version); break;
-                case UpdatePhase.Downloading: text = String.Format(T("正在下载 {0}…"), next.Version); break;
+                case UpdatePhase.Available: text = availableText; break;
+                case UpdatePhase.Downloading:
+                    text = patch ? T("正在下载补丁…") : String.Format(T("正在下载 {0}…"), next.Version);
+                    break;
                 case UpdatePhase.Installing: text = T("正在重启并应用更新…"); break;
                 case UpdatePhase.CheckFailed: text = T("检查失败，请重试。"); break;
                 case UpdatePhase.InstallFailed: text = T("更新失败，请重试。"); break;
@@ -2326,7 +2333,7 @@ namespace QuotaTrayApp
             {
                 current = oldVersion;
                 next = newVersion;
-                AccessibleName = current + " → " + next;
+                AccessibleName = current == next ? current : current + " → " + next;
                 Invalidate();
             }
 
@@ -2347,6 +2354,12 @@ namespace QuotaTrayApp
                 {
                     format.LineAlignment = StringAlignment.Center;
                     format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+                    if (current == next)
+                    {
+                        format.Alignment = StringAlignment.Center;
+                        graphics.DrawString(current, Font, newInk, ClientRectangle, format);
+                        return;
+                    }
                     float oldWidth = graphics.MeasureString(current, Font, PointF.Empty, format).Width;
                     float newWidth = graphics.MeasureString(next, Font, PointF.Empty, format).Width;
                     float gap = Math.Max(2f, Height * .16f);
@@ -2718,6 +2731,7 @@ namespace QuotaTrayApp
 
         internal ReleaseUpdateDialog()
         {
+            Font = UiTheme.UiFont(10.5f);
             Text = L.T("正在更新");
             TitlePrimary = Text;
             ShowIcon = true;
@@ -2762,7 +2776,7 @@ namespace QuotaTrayApp
 
         internal void SetDownloading(Version version, int progress)
         {
-            detail.Text = L.F("正在下载 {0}…", version);
+            detail.Text = version.ToString() == Program.ProductVersion ? L.T("正在下载补丁…") : L.F("正在下载 {0}…", version);
             track.Percent = progress;
             percent.Text = progress + "%";
         }
@@ -2777,7 +2791,8 @@ namespace QuotaTrayApp
         internal void SetComplete(Version version, Action start)
         {
             restart = start;
-            ShowResult(L.T("更新已完成"), L.F("已更新到 {0}", version));
+            ShowResult(L.T("更新已完成"), version.ToString() == Program.ProductVersion ?
+                L.T("补丁已安装") : L.F("已更新到 {0}", version));
         }
 
         internal void SetFailure(string message)

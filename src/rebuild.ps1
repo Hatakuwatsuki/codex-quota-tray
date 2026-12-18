@@ -2,6 +2,7 @@
 param(
     [string]$OutName = 'CodexQuotaTray.exe',
     [switch]$UpdateShortcut,
+    [switch]$PublicRelease,
     [string]$FeedbackPublicKey,
     [switch]$ToastPreview,
     [switch]$Cli
@@ -12,6 +13,9 @@ $project = Split-Path -Parent $dir
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $build = Join-Path $project 'build'
 [IO.Directory]::CreateDirectory($build) | Out-Null
+if ($PublicRelease -and ($Cli -or $ToastPreview -or $UpdateShortcut)) {
+    throw '正式发行标记仅用于单独生成的托盘发行附件。'
+}
 if ($Cli) {
     if ($UpdateShortcut -or $ToastPreview) { throw 'CLI 编译不能同时更新桌面快捷方式或生成弹窗样本。' }
     if (!$PSBoundParameters.ContainsKey('OutName')) { $OutName = 'CodexQuotaTray-cli.exe' }
@@ -70,6 +74,21 @@ $soundResources = foreach ($name in @('notify.wav','notify-5h-empty.wav','notify
     if (-not (Test-Path -LiteralPath $wav -PathType Leaf)) { throw "缺少提示音：$wav" }
     "/resource:$wav,$name"
 }
-& $csc /nologo /target:winexe "/out:$out" "/win32icon:$icon" "/resource:$accounts,accounts.js" @soundResources @previewFlags /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll @sources
-if ($LASTEXITCODE -ne 0) { throw '编译失败，旧程序未更新。' }
+# Only builds intended for publication participate in same-version replacement.
+# Keep Windows file/product/assembly versions identical. The UTC stamp orders
+# two official EXEs independently of download time or copied file timestamps.
+$stampFile = $null
+try {
+    if ($PublicRelease -or (!$ToastPreview -and $OutName -cmatch '^CodexQuotaTray-\d+\.\d+\.\d+\.\d+\.exe$')) {
+        $stampFile = Join-Path $build ("release-" + [Guid]::NewGuid().ToString('N') + '.cs')
+        $utc = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+        [IO.File]::WriteAllText($stampFile, ('[assembly: System.Reflection.AssemblyDescription("Codex Quota Tray | Release UTC ' + $utc + '")]'))
+        $sources += $stampFile
+        $previewFlags += '/define:QUOTA_PUBLIC_RELEASE'
+    }
+    & $csc /nologo /target:winexe "/out:$out" "/win32icon:$icon" "/resource:$accounts,accounts.js" @soundResources @previewFlags /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll @sources
+    if ($LASTEXITCODE -ne 0) { throw '编译失败，旧程序未更新。' }
+} finally {
+    if ($stampFile) { Remove-Item -LiteralPath $stampFile -ErrorAction SilentlyContinue }
+}
 Write-Host "编译完成：$out"

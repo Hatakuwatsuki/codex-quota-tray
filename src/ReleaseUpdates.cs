@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Globalization;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -41,7 +42,7 @@ namespace QuotaTrayApp
 
                         Version previous = ReadVersion(target);
                         if (previous == null) throw new IOException("The target executable changed during update.");
-                        bool patch = incoming == previous && IsOriginalBuild(target, previous);
+                        bool patch = incoming == previous && CanPatch(target, source, previous);
                         if (incoming < previous || (incoming == previous && !patch))
                         {
                             StartTarget(target, "--settings");
@@ -68,15 +69,43 @@ namespace QuotaTrayApp
             }
         }
 
-        // A manual download can replace only the initial public 1.9.76.0 binary.
-        // Automatic updates, locally built copies and newer versions keep their normal rules.
+        // The two public binaries shipped before release stamps existed. Recognize
+        // only these exact bytes when bootstrapping via a manual download.
         internal static bool IsOriginalBuild(string path, Version version)
         {
             if (version != new Version(1, 9, 76, 0) || ReadVersion(path) != version) return false;
             using (var file = File.OpenRead(path))
             using (var sha = SHA256.Create())
-                return file.Length == 4055552 && BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "") ==
-                    "D734147033F1CF685B43CFF758F97B3023BB5C804621AE90A76B41D8B6EAD76B";
+            {
+                string digest = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
+                return IsOriginalDigest(digest);
+            }
+        }
+
+        internal static bool IsOriginalDigest(string digest)
+        {
+            return String.Equals(digest, "D734147033F1CF685B43CFF758F97B3023BB5C804621AE90A76B41D8B6EAD76B", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(digest, "76528AB6E17A9B36017E3B88CDC42070C4E91939D0BD11DDC4B75B819908A4CD", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static DateTime ReleaseTime(string file)
+        {
+            const string prefix = "Codex Quota Tray | Release UTC ";
+            if (String.IsNullOrEmpty(file) || !File.Exists(file)) return DateTime.MinValue;
+            string value = FileVersionInfo.GetVersionInfo(file).Comments;
+            DateTime time;
+            return value != null && value.StartsWith(prefix, StringComparison.Ordinal) &&
+                DateTime.TryParseExact(value.Substring(prefix.Length), "o", CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out time) && time.Kind == DateTimeKind.Utc
+                ? time : DateTime.MinValue;
+        }
+
+        internal static bool CanPatch(string target, string source, Version version)
+        {
+            if (ReadVersion(target) != version || ReadVersion(source) != version) return false;
+            DateTime previous = ReleaseTime(target);
+            return ReleaseTime(source) > previous &&
+                (previous != DateTime.MinValue || IsOriginalBuild(target, version));
         }
 
         internal static bool IsReleaseName(string name, Version version)
@@ -300,6 +329,7 @@ namespace QuotaTrayApp
             Action beforeRestart, Action onRollback = null, string silentToken = null)
         {
             if (expected == null) throw new ArgumentNullException("expected");
+            if (expected.Version < previous) throw new InvalidDataException("Cannot install an older version.");
             using (var guard = new Mutex(false, "CodexQuotaTrayPortableUpgrade"))
             {
                 try
@@ -319,7 +349,7 @@ namespace QuotaTrayApp
                     }
                     using (Process running = FindRunning(target, targetPid: targetPid))
                         return Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }),
-                            beforeRestart, expected, onRollback, silentToken);
+                            beforeRestart, expected, onRollback, silentToken, expected.Version == previous);
                 }
                 finally { guard.ReleaseMutex(); }
             }
@@ -346,10 +376,12 @@ namespace QuotaTrayApp
                         if (incoming != expected.Version)
                             throw new InvalidDataException("The staged EXE version does not match the release.");
                     }
-                    if (sameVersionPatch && (incoming != previous || !IsOriginalBuild(target, previous)))
+                    if (sameVersionPatch && (incoming != previous || !CanPatch(target, pending, previous) ||
+                        (expected != null && !ReleaseUpdates.SameAsRunningBuild(target))))
                         throw new IOException("The original installation changed before patching.");
                     if (!StopTarget(process, previous, exitSignal, silentToken, ref requestedExit)) return false;
-                    if (ReadVersion(target) != previous || (sameVersionPatch && !IsOriginalBuild(target, previous)))
+                    if (ReadVersion(target) != previous || (sameVersionPatch && (!CanPatch(target, pending, previous) ||
+                        (expected != null && !ReleaseUpdates.SameAsRunningBuild(target)))))
                         throw new IOException("The target executable changed during update.");
                 }
                 File.Replace(pending, target, backup);
@@ -567,6 +599,10 @@ namespace QuotaTrayApp
     internal sealed class ReleaseUpdates
     {
         internal const string Repository = "Hatakuwatsuki/codex-quota-tray";
+        private const string Releases = "https://github.com/" + Repository + "/releases/";
+        private const string PageCheckVariable = "CODEX_QUOTA_TRAY_RELEASE_PAGE";
+        private const string WaitVariable = "CODEX_QUOTA_TRAY_UPDATE_WAIT";
+        private static long apiNotBeforeTicks;
         internal const string HelperName = "QuotaDisplayUpdate.exe";
         internal const string UpdatedMarkerName = "release-updated.txt";
         internal static readonly TimeSpan AutomaticInterval = TimeSpan.FromHours(1);
@@ -584,6 +620,7 @@ namespace QuotaTrayApp
         private DateTime lastCheck;
         private ReleaseAsset asset;
         private Version lastNotified;
+        private string lastNotifiedDigest;
         private readonly Func<DateTime> utcNow;
         private DateTime retryAt, serverNotBefore;
         private int networkFailures;
@@ -606,12 +643,35 @@ namespace QuotaTrayApp
             cache = Path.Combine(root, ".release-update");
             notice = Path.Combine(root, "release-notified.txt");
             current = typeof(ReleaseUpdates).Assembly.GetName().Version;
-            try { if (File.Exists(notice)) Version.TryParse(File.ReadAllText(notice).Trim(), out lastNotified); }
+            try
+            {
+                if (File.Exists(notice))
+                {
+                    string[] lines = File.ReadAllLines(notice);
+                    if (lines.Length > 0) Version.TryParse(lines[0].Trim(), out lastNotified);
+                    if (lines.Length == 2 && IsDigest(lines[1])) lastNotifiedDigest = lines[1];
+                }
+            }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
 
-        internal UpdateStatus State { get { lock (gate) return state; } }
+        // Settings offers an install button whenever a version is present. Keep the
+        // actual candidate, but suppress that action until the server permits it.
+        private static readonly UpdateStatus WaitingToInstall = new UpdateStatus(UpdatePhase.InstallFailed);
+        private static readonly UpdateStatus WaitingToCheck = new UpdateStatus(UpdatePhase.CheckFailed);
+        internal UpdateStatus State
+        {
+            get
+            {
+                lock (gate)
+                {
+                    if (state.Version == null || utcNow() >= serverNotBefore) return state;
+                    if (state.Phase == UpdatePhase.CheckFailed) return WaitingToCheck;
+                    return state.Phase == UpdatePhase.InstallFailed ? WaitingToInstall : state;
+                }
+            }
+        }
 
         internal static bool IsCheckDue(bool busy, bool manual, DateTime last, DateTime now)
         {
@@ -656,6 +716,12 @@ namespace QuotaTrayApp
             return limit > now ? limit : DateTime.MinValue;
         }
 
+        private static DateTime ServerDeadline(int code, WebHeaderCollection headers, DateTime now)
+        {
+            DateTime until = RetryLimit(headers, now);
+            return (code == 403 || code == 429) && until <= now ? now.AddMinutes(1) : until;
+        }
+
         // Called under gate. A failed download must go through a fresh release
         // check before another attempt, including when the version is unchanged.
         private void ScheduleRetry(Exception error)
@@ -667,8 +733,8 @@ namespace QuotaTrayApp
             {
                 if (response != null)
                 {
-                    serverNotBefore = RetryLimit(response.Headers, now);
                     int code = (int)response.StatusCode;
+                    serverNotBefore = ServerDeadline(code, response.Headers, now);
                     if (code < 500 && code != 403 && code != 408 && code != 429 && serverNotBefore <= now) return;
                 }
             }
@@ -732,13 +798,17 @@ namespace QuotaTrayApp
         internal Version TakeNotification()
         {
             Version found;
+            string digest;
             lock (gate)
             {
                 if (state.Phase != UpdatePhase.Available || asset == null ||
-                    (lastNotified != null && asset.Version <= lastNotified)) return null;
+                    (lastNotified != null && (asset.Version < lastNotified ||
+                    (asset.Version == lastNotified && String.Equals(asset.Digest, lastNotifiedDigest,
+                        StringComparison.OrdinalIgnoreCase))))) return null;
                 lastNotified = found = asset.Version;
+                lastNotifiedDigest = digest = asset.Digest;
             }
-            try { File.WriteAllText(notice, found.ToString()); }
+            try { File.WriteAllLines(notice, new[] { found.ToString(), digest }); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             return found;
@@ -746,12 +816,21 @@ namespace QuotaTrayApp
 
         internal static Version ConsumeUpdatedVersion(string root, Version runningVersion)
         {
+            bool patch;
+            return ConsumeUpdatedVersion(root, runningVersion, out patch);
+        }
+
+        internal static Version ConsumeUpdatedVersion(string root, Version runningVersion, out bool patch)
+        {
+            patch = false;
             if (String.IsNullOrEmpty(root)) return null;
             string mark = Path.Combine(root, UpdatedMarkerName);
             if (!File.Exists(mark)) return null;
             try
             {
                 string raw = File.ReadAllText(mark).Trim();
+                patch = raw.StartsWith("patch ", StringComparison.Ordinal);
+                if (patch) raw = raw.Substring(6);
                 File.Delete(mark);
                 Version parsed;
                 return Version.TryParse(raw, out parsed) && parsed == runningVersion ? parsed : null;
@@ -769,12 +848,45 @@ namespace QuotaTrayApp
                 !MatchesRelease(staged, available);
         }
 
+        // Read our own EXE only on the background check. The helper is a byte
+        // copy of this binary; a changed installation must not be overwritten.
+        private static readonly string RunningFile = typeof(ReleaseUpdates).Assembly.Location;
+        private static readonly Lazy<DateTime> BuildTime = new Lazy<DateTime>(() => PortableUpgrade.ReleaseTime(RunningFile));
+        private static readonly Lazy<string> RunningDigest = new Lazy<string>(delegate
+        {
+            using (var file = File.OpenRead(RunningFile)) return ComputeDigest(file);
+        });
+
+        internal static bool SameAsRunningBuild(string target)
+        {
+            using (var file = File.OpenRead(target))
+                return String.Equals(ComputeDigest(file), RunningDigest.Value, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool AcceptVersion(Version current, Version offered)
+        {
+            return offered > current || (offered == current &&
+                current == typeof(ReleaseUpdates).Assembly.GetName().Version && BuildTime.Value != DateTime.MinValue);
+        }
+
+        // The HTML fallback can serve a cached asset without its upload time.
+        // Ignore a stale digest only after verifying the actual package bytes.
+        private static volatile string staleDigest;
+
+        private static bool DifferentBuild(Version current, Version offered, string digest)
+        {
+            return offered != current || (!PortableUpgrade.IsOriginalDigest(digest) &&
+                !String.Equals(staleDigest, digest, StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(RunningDigest.Value, digest, StringComparison.OrdinalIgnoreCase));
+        }
+
         internal static bool CanRunAutoInstall(bool autoEnabled, bool uiBusy, UpdateStatus status,
             Version currentVersion, ReleaseAsset available, ReleaseAsset staged, string file, bool downloading, bool installed)
         {
             return autoEnabled && !uiBusy && !downloading && !installed && status != null &&
                 status.Phase == UpdatePhase.Available && MatchesRelease(staged, available) &&
-                currentVersion != null && staged.Version > currentVersion && status.Version == available.Version &&
+                currentVersion != null && AcceptVersion(currentVersion, staged.Version) &&
+                DifferentBuild(currentVersion, staged.Version, staged.Digest) && status.Version == available.Version &&
                 !String.IsNullOrEmpty(file) && File.Exists(file);
         }
 
@@ -922,12 +1034,26 @@ namespace QuotaTrayApp
                 }
             }
 
+            private void VerifyPackage(string path)
+            {
+                using (var bytes = File.OpenRead(path))
+                {
+                    VerifyAsset(bytes, Asset);
+                    if (Asset.Version == typeof(ReleaseUpdates).Assembly.GetName().Version &&
+                        !PortableUpgrade.CanPatch(RunningFile, path, Asset.Version))
+                    {
+                        staleDigest = Asset.Digest;
+                        throw new InvalidDataException("The downloaded patch is not newer than this build.");
+                    }
+                }
+            }
+
             private bool CanReuse()
             {
                 try
                 {
                     if (!IsRegularFile(PackageFile)) return false;
-                    using (var bytes = File.OpenRead(PackageFile)) VerifyAsset(bytes, Asset);
+                    VerifyPackage(PackageFile);
                     return true;
                 }
                 catch (InvalidDataException) { return false; }
@@ -938,7 +1064,7 @@ namespace QuotaTrayApp
             internal void Complete()
             {
                 if (!IsRegularFile(PartialFile)) throw new IOException("The staged download is missing or redirected.");
-                using (var bytes = File.OpenRead(PartialFile)) VerifyAsset(bytes, Asset);
+                VerifyPackage(PartialFile);
                 File.Move(PartialFile, PackageFile);
             }
 
@@ -1003,6 +1129,12 @@ namespace QuotaTrayApp
                     lock (gate)
                     {
                         autoDownloading = false;
+                        if (selected.Version == current && String.Equals(staleDigest, selected.Digest, StringComparison.OrdinalIgnoreCase))
+                        {
+                            asset = null;
+                            state = new UpdateStatus(UpdatePhase.Current);
+                            return;
+                        }
                         ScheduleRetry(error);
                         state = new UpdateStatus(UpdatePhase.InstallFailed, selected.Version);
                     }
@@ -1110,7 +1242,8 @@ namespace QuotaTrayApp
                 return;
             Version previous = Path.IsPathRooted(target) ? PortableUpgrade.ReadVersion(target) : null;
             if (Path.GetFileName(helper) != HelperName || previous == null ||
-                previous != typeof(ReleaseUpdates).Assembly.GetName().Version || nextVersion <= previous)
+                previous != typeof(ReleaseUpdates).Assembly.GetName().Version || !AcceptVersion(previous, nextVersion) ||
+                !DifferentBuild(previous, nextVersion, digest))
                 return;
             string directory = Path.GetDirectoryName(helper);
             string rootDir = Path.GetDirectoryName(directory);
@@ -1126,7 +1259,7 @@ namespace QuotaTrayApp
                 bool installed = PortableUpgrade.ApplyVerified(fullFile, target, previous, expected, delegate
                 {
                     marked = true;
-                    try { File.WriteAllText(updatedMark, nextVersion.ToString()); }
+                    try { File.WriteAllText(updatedMark, (nextVersion == previous ? "patch " : "") + nextVersion); }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
                 }, delegate
@@ -1150,7 +1283,7 @@ namespace QuotaTrayApp
             ReleaseAsset selected;
             lock (gate)
             {
-                if (state.Busy || asset == null) return;
+                if (state.Busy || asset == null || utcNow() < serverNotBefore) return;
                 selected = asset;
                 state = new UpdateStatus(UpdatePhase.Downloading, selected.Version);
             }
@@ -1163,11 +1296,34 @@ namespace QuotaTrayApp
                         throw new IOException("The update cache is a redirected directory.");
                     string helper = Path.Combine(cache, HelperName);
                     File.Copy(executable, helper, true);
-                    using (Process next = Process.Start(new ProcessStartInfo(helper, "--update-window \"" + executable + "\"")
-                        { WorkingDirectory = cache, UseShellExecute = false }))
+                    var start = new ProcessStartInfo(helper, "--update-window \"" + executable + "\"")
+                        { WorkingDirectory = cache, UseShellExecute = false };
+                    // The manual helper rechecks in a separate process. Do not spend another API request.
+                    start.EnvironmentVariables[PageCheckVariable] = ApiPaused() ? "1" : "0";
+                    // One per invocation. The helper writes an absolute UTC deadline before
+                    // showing the error, so time spent reading it counts toward the wait.
+                    string channel = @"Local\CqtWait-" + Guid.NewGuid().ToString("N");
+                    start.EnvironmentVariables[WaitVariable] = channel;
+                    using (var wait = MemoryMappedFile.CreateNew(channel, sizeof(long)))
+                    using (Process next = Process.Start(start))
                     {
                         if (next == null) throw new IOException("Could not start the update.");
                         next.WaitForExit();
+                        using (var view = wait.CreateViewAccessor(0, sizeof(long), MemoryMappedFileAccess.Read))
+                        {
+                            DateTime until = new DateTime(view.ReadInt64(0), DateTimeKind.Utc);
+                            if (until != DateTime.MinValue)
+                            {
+                                lock (gate)
+                                {
+                                    if (until > serverNotBefore && until > utcNow())
+                                        retryAt = serverNotBefore = until;
+                                    state = new UpdateStatus(UpdatePhase.InstallFailed, selected.Version);
+                                }
+                                if (log != null) log("GitHub 更新：服务器要求等待至 " + until.ToString("o"));
+                                return;
+                            }
+                        }
                         // A successful handoff has already closed this process.
                         throw new IOException("The update closed before the running copy was replaced.");
                     }
@@ -1178,6 +1334,26 @@ namespace QuotaTrayApp
                     lock (gate) state = new UpdateStatus(UpdatePhase.InstallFailed, selected.Version);
                 }
             });
+        }
+
+        internal static string ManualWaitMessage(int code, WebHeaderCollection headers, DateTime now)
+        {
+            DateTime until = ServerDeadline(code, headers, now);
+            if (until <= now) return null;
+            string channel = Environment.GetEnvironmentVariable(WaitVariable);
+            if (channel != null && channel.StartsWith(@"Local\CqtWait-", StringComparison.Ordinal))
+            {
+                try
+                {
+                    using (var wait = MemoryMappedFile.OpenExisting(channel, MemoryMappedFileRights.Write))
+                    using (var view = wait.CreateViewAccessor(0, sizeof(long), MemoryMappedFileAccess.Write))
+                        view.Write(0, until.Ticks);
+                }
+                catch (FileNotFoundException) { } // The parent has already exited.
+            }
+            string time = until.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            return "HTTP " + code + "\r\n" + (L.Lang == "en" ? "Try again after " + time + "." :
+                L.Lang == "ja" ? time + " 以降に再試行してください。" : "请在 " + time + " 后重试。");
         }
 
         private void Report(Exception error)
@@ -1212,7 +1388,8 @@ namespace QuotaTrayApp
                     {
                         try
                         {
-                            ReleaseAsset selected = CheckLatest(previous);
+                            ReleaseAsset selected = Environment.GetEnvironmentVariable(PageCheckVariable) == "1"
+                                ? CheckReleasePage(previous) : CheckLatest(previous);
                             if (selected == null) throw new IOException(L.T("未找到可以应用的更新。"));
                             dialog.Post(delegate { dialog.SetDownloading(selected.Version, 0); });
                             StagedUpdate pending = StagedUpdate.Acquire(directory, selected, delegate(ReleaseAsset asset, string path)
@@ -1230,7 +1407,12 @@ namespace QuotaTrayApp
                         }
                         catch (Exception error)
                         {
-                            dialog.Post(delegate { dialog.SetFailure(error.Message); });
+                            var web = error as WebException;
+                            string message = null;
+                            using (var response = web == null ? null : web.Response as HttpWebResponse)
+                                if (response != null)
+                                    message = ManualWaitMessage((int)response.StatusCode, response.Headers, DateTime.UtcNow);
+                            dialog.Post(delegate { dialog.SetFailure(message ?? error.Message); });
                         }
                     });
                 };
@@ -1238,42 +1420,157 @@ namespace QuotaTrayApp
             }
         }
 
+        private static bool ApiPaused()
+        {
+            return DateTime.UtcNow.Ticks < Interlocked.Read(ref apiNotBeforeTicks);
+        }
+
+        internal static bool IsApiQuotaExhausted(HttpStatusCode status, WebHeaderCollection headers, DateTime now)
+        {
+            return status == HttpStatusCode.Forbidden && headers["Retry-After"] == null &&
+                headers["X-RateLimit-Resource"] == "core" && RetryLimit(headers, now) > now;
+        }
+
         internal static ReleaseAsset CheckLatest(Version current)
         {
+            if (ApiPaused()) return CheckReleasePage(current);
             Uri url = new Uri("https://api.github.com/repos/" + Repository + "/releases/latest");
             HttpWebRequest request = Request(url);
             request.Accept = "application/vnd.github+json";
-            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-            using (Stream stream = response.GetResponseStream())
-            using (var json = new MemoryStream())
+            HttpWebResponse response;
+            try { response = GetReleaseResponse(request); }
+            catch (WebException error)
             {
-                CopyBounded(stream, json, MaxMetadataSize);
-                return ParseRelease(Encoding.UTF8.GetString(json.ToArray()), current);
+                var denied = error.Response as HttpWebResponse;
+                DateTime now = DateTime.UtcNow;
+                if (denied == null || !IsApiQuotaExhausted(denied.StatusCode, denied.Headers, now)) throw;
+                // Only the REST core quota is exhausted. Retry-After and other denials go to ScheduleRetry.
+                Interlocked.Exchange(ref apiNotBeforeTicks, RetryLimit(denied.Headers, now).Ticks);
+                denied.Close();
+                return CheckReleasePage(current);
             }
+            using (response)
+            {
+                if (response.Headers["X-RateLimit-Remaining"] == "0")
+                    Interlocked.Exchange(ref apiNotBeforeTicks, RetryLimit(response.Headers, DateTime.UtcNow).Ticks);
+                return ParseRelease(ReadMetadata(response), current);
+            }
+        }
+
+        private static string ReadMetadata(HttpWebResponse response)
+        {
+            if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Unexpected release response.");
+            using (Stream stream = response.GetResponseStream())
+            using (var data = new MemoryStream())
+            {
+                CopyBounded(stream, data, MaxMetadataSize);
+                return new UTF8Encoding(false, true).GetString(data.ToArray());
+            }
+        }
+
+        internal static Version LatestRedirect(HttpStatusCode status, string location)
+        {
+            const string prefix = Releases + "tag/";
+            if (status != HttpStatusCode.Found || location == null || !location.StartsWith(prefix, StringComparison.Ordinal))
+                throw new InvalidDataException("Unexpected latest release redirect.");
+            return ReleaseVersion(location.Substring(prefix.Length));
+        }
+
+        internal static ReleaseAsset CheckReleasePage(Version current)
+        {
+            Version version;
+            var request = Request(new Uri(Releases + "latest"));
+            using (HttpWebResponse response = GetReleaseResponse(request))
+                version = LatestRedirect(response.StatusCode, response.Headers[HttpResponseHeader.Location]);
+            if (!AcceptVersion(current, version)) return null;
+
+            string tag = "v" + version;
+            string name = "CodexQuotaTray-" + version + ".exe";
+            Uri url = new Uri(Releases + "download/" + tag + "/" + name);
+            request = Request(new Uri(Releases + "expanded_assets/" + tag));
+            request.Accept = "text/html";
+            string digest;
+            using (HttpWebResponse response = GetReleaseResponse(request))
+                digest = PageDigest(ReadMetadata(response), url);
+            if (!DifferentBuild(current, version, digest)) return null;
+            // The page rounds MB. Ask the same allowlisted download chain for the exact byte count.
+            using (HttpWebResponse head = OpenDownload(url, 0, 0, true))
+            {
+                if (head.StatusCode != HttpStatusCode.OK || !IsAssetHost(head.ResponseUri) ||
+                    !ValidAssetSize(head.ContentLength) || !String.IsNullOrEmpty(head.ContentEncoding))
+                    throw new InvalidDataException("Unexpected release asset length.");
+                return new ReleaseAsset { Version = version, Url = url, Size = head.ContentLength, Digest = digest };
+            }
+        }
+
+        internal static string PageDigest(string html, Uri expected)
+        {
+            // Match the exact download and its checksum inside one complete asset row only.
+            string href = "href=\"" + expected.AbsolutePath + "\"";
+            string digest = null;
+            int start = -1;
+            Match list = Regex.Match(html, @"<ul\b[^<>]*>");
+            int end = html.IndexOf("</ul>", StringComparison.Ordinal);
+            if (!list.Success || end < list.Index + list.Length)
+                throw new InvalidDataException("Missing release asset list.");
+            foreach (Match tag in Regex.Matches(html, @"</?li\b[^<>]*>"))
+            {
+                bool closing = tag.Value == "</li>";
+                if (tag.Index < list.Index || tag.Index >= end || closing != (start >= 0))
+                    throw new InvalidDataException("Malformed release asset list.");
+                if (!closing) { start = tag.Index + tag.Length; continue; }
+                string row = html.Substring(start, tag.Index - start);
+                start = -1;
+                if (!row.Contains(href)) continue;
+                MatchCollection links = Regex.Matches(row, @"<a\s[^<>]*>");
+                MatchCollection hashes = Regex.Matches(row, @"<span\b[^<>]*>sha256:([^<]*)</span>");
+                MatchCollection copies = Regex.Matches(row, @"<clipboard-copy\s[^<>]*>");
+                if (digest != null || links.Count != 1 || !links[0].Value.Contains(" " + href) ||
+                    Regex.Matches(links[0].Value, @"\shref\s*=").Count != 1 || hashes.Count != 1 || copies.Count != 1)
+                    throw new InvalidDataException("Ambiguous release asset.");
+                digest = hashes[0].Groups[1].Value;
+                if (!IsDigest(digest) || !copies[0].Value.Contains(" value=\"sha256:" + digest + "\""))
+                    throw new InvalidDataException("Inconsistent release digest.");
+            }
+            if (start >= 0 || digest == null)
+                throw new InvalidDataException("Missing release asset or digest.");
+            return digest;
+        }
+
+        private static Version ReleaseVersion(string tag)
+        {
+            Version version;
+            if (String.IsNullOrEmpty(tag) || tag[0] != 'v' ||
+                !Version.TryParse(tag.Substring(1), out version) || version.Revision < 0 || tag != "v" + version)
+                throw new InvalidDataException("The public release has an unexpected version tag.");
+            return version;
         }
 
         internal static ReleaseAsset ParseRelease(string json, Version current)
         {
             ReleaseDto release = new JavaScriptSerializer().Deserialize<ReleaseDto>(json);
-            Version version;
-            if (release == null || release.draft || release.prerelease ||
-                String.IsNullOrEmpty(release.tag_name) || release.tag_name[0] != 'v' ||
-                !Version.TryParse(release.tag_name.Substring(1), out version) || version.Revision < 0 ||
-                release.tag_name != "v" + version)
-                throw new InvalidDataException("The public release has an unexpected version tag.");
-            if (version <= current) return null;
+            if (release == null || release.draft || release.prerelease)
+                throw new InvalidDataException("Unexpected public release.");
+            Version version = ReleaseVersion(release.tag_name);
+            if (!AcceptVersion(current, version)) return null;
 
             string name = "CodexQuotaTray-" + version + ".exe";
-            Uri expected = new Uri("https://github.com/" + Repository + "/releases/download/" + release.tag_name + "/" + name);
+            Uri expected = new Uri(Releases + "download/" + release.tag_name + "/" + name);
             foreach (AssetDto file in release.assets ?? new AssetDto[0])
             {
                 if (file == null || file.name != name) continue;
-                if (file.state != "uploaded" || file.size <= 0 || file.size > MaxAssetSize ||
+                if (file.state != "uploaded" || !ValidAssetSize(file.size) ||
                     !String.Equals(file.browser_download_url, expected.AbsoluteUri, StringComparison.OrdinalIgnoreCase) ||
                     file.digest == null || !file.digest.StartsWith("sha256:", StringComparison.Ordinal) ||
                     !IsDigest(file.digest.Substring(7)))
                     break;
-                return new ReleaseAsset { Version = version, Url = expected, Size = file.size, Digest = file.digest.Substring(7) };
+                string digest = file.digest.Substring(7);
+                if (!DifferentBuild(current, version, digest)) return null;
+                DateTime uploaded;
+                if (version == current && DateTime.TryParse(file.created_at, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out uploaded) &&
+                    uploaded.AddSeconds(1) <= BuildTime.Value) return null;
+                return new ReleaseAsset { Version = version, Url = expected, Size = file.size, Digest = digest };
             }
             throw new InvalidDataException("The public release does not contain a verifiable EXE.");
         }
@@ -1345,23 +1642,30 @@ namespace QuotaTrayApp
                 return BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
         }
 
+        internal static bool ValidAssetSize(long size)
+        {
+            return size > 0 && size <= MaxAssetSize;
+        }
+
         private static bool IsDigest(string digest)
         {
             return digest != null && Regex.IsMatch(digest, @"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
         }
 
-        private static HttpWebResponse OpenDownload(Uri url, long start, long total)
+        private static HttpWebResponse OpenDownload(Uri url, long start, long total, bool head = false)
         {
             for (int hop = 0; hop < 5; hop++)
             {
                 var request = Request(url);
+                if (head) request.Method = "HEAD";
                 if (start > 0) request.AddRange((int)start);
                 HttpWebResponse response;
-                try { response = (HttpWebResponse)request.GetResponse(); }
+                try { response = GetReleaseResponse(request); }
                 catch (WebException error)
                 {
                     var rejected = error.Response as HttpWebResponse;
-                    if (start == 0 || rejected == null || (int)rejected.StatusCode != 416) throw;
+                    if (start == 0 || rejected == null || (int)rejected.StatusCode != 416 ||
+                        rejected.Headers["Retry-After"] != null) throw;
                     rejected.Close();
                     start = 0;
                     continue;
@@ -1395,6 +1699,15 @@ namespace QuotaTrayApp
         {
             return url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort && String.IsNullOrEmpty(url.UserInfo) &&
                 (url.Host == "release-assets.githubusercontent.com" || url.Host == "objects.githubusercontent.com");
+        }
+
+        private static HttpWebResponse GetReleaseResponse(HttpWebRequest request)
+        {
+            var response = (HttpWebResponse)request.GetResponse();
+            // A redirect can also specify a delay. Leave the response for ScheduleRetry.
+            if (response.Headers["Retry-After"] != null && RetryLimit(response.Headers, DateTime.UtcNow) != DateTime.MinValue)
+                throw new WebException("GitHub requested a delay.", null, WebExceptionStatus.ProtocolError, response);
+            return response;
         }
 
         private static HttpWebRequest Request(Uri url)
@@ -1438,6 +1751,7 @@ namespace QuotaTrayApp
             public string name { get; set; }
             public string state { get; set; }
             public string browser_download_url { get; set; }
+            public string created_at { get; set; }
             public string digest { get; set; }
             public long size { get; set; }
         }

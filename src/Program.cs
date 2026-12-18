@@ -26,7 +26,9 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Quota Tray")]
 [assembly: AssemblyProduct("Codex Quota Tray")]
+#if !QUOTA_PUBLIC_RELEASE
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
+#endif
 [assembly: AssemblyVersion(QuotaTrayApp.Program.ProductVersion)]
 [assembly: AssemblyInformationalVersion(QuotaTrayApp.Program.ProductVersion)]
 
@@ -34,7 +36,7 @@ namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.76.0";
+        internal const string ProductVersion = "1.9.76.1";
 
         // A launch shortcut has its own cached ICO. If Explorer groups our windows
         // under that shortcut it can keep the launch image despite later WM_SETICONs.
@@ -518,11 +520,14 @@ namespace QuotaTrayApp
             }
             // ---------- 菜单与窗口 ----------
             En["额度显示器"] = "Quota Tray";
+            En["有可用补丁"] = "Patch available";
+            En["补丁已安装"] = "Patch installed";
             En["有新版本"] = "Update available";
             En["最新版本 {0}"] = "Latest version {0}";
             En["正在更新"] = "Updating";
             En["正在检查更新…"] = "Checking for updates…";
             En["未找到可以应用的更新。"] = "No update is available to install.";
+            En["正在下载补丁…"] = "Downloading patch…";
             En["正在下载 {0}…"] = "Downloading {0}…";
             En["正在替换程序文件…"] = "Replacing application files…";
             En["更新已完成"] = "Update completed";
@@ -545,11 +550,14 @@ namespace QuotaTrayApp
             En["自动"] = "Auto";
 
             Ja["额度显示器"] = "クォータトレイ";
+            Ja["有可用补丁"] = "パッチがあります";
+            Ja["补丁已安装"] = "パッチを適用しました";
             Ja["有新版本"] = "新しいバージョンがあります";
             Ja["最新版本 {0}"] = "最新バージョン {0}";
             Ja["正在更新"] = "更新中";
             Ja["正在检查更新…"] = "更新を確認中…";
             Ja["未找到可以应用的更新。"] = "適用できる更新がありません。";
+            Ja["正在下载补丁…"] = "パッチをダウンロード中…";
             Ja["正在下载 {0}…"] = "{0} をダウンロード中…";
             Ja["正在替换程序文件…"] = "プログラムファイルを置き換え中…";
             Ja["更新已完成"] = "更新が完了しました";
@@ -3131,9 +3139,10 @@ namespace QuotaTrayApp
         private void ShowDisplaySettings() { ShowSettingsPage("display"); }
         private void ConsumeUpdatedNotice()
         {
-            Version updated = ReleaseUpdates.ConsumeUpdatedVersion(root, Assembly.GetExecutingAssembly().GetName().Version);
+            bool patch;
+            Version updated = ReleaseUpdates.ConsumeUpdatedVersion(root, Assembly.GetExecutingAssembly().GetName().Version, out patch);
             if (updated == null) return;
-            accountToasts.Enqueue(null, L.T("额度显示器"), L.F("已更新到 {0}", Program.ProductVersion), NoSound, updateNotice: true);
+            accountToasts.Enqueue(null, L.T("额度显示器"), patch ? L.T("补丁已安装") : L.F("已更新到 {0}", Program.ProductVersion), NoSound, updateNotice: true);
         }
         private bool IsUiBusyForUpdate()
         {
@@ -3159,7 +3168,11 @@ namespace QuotaTrayApp
             {
                 Version found = releaseUpdates.TakeNotification();
                 if (found == null) return;
-                try { ShowBalloon(L.T("有新版本"), L.F("最新版本 {0}", found)); }
+                try
+                {
+                    if (found.ToString() == Program.ProductVersion) ShowBalloon(L.T("额度显示器"), L.T("有可用补丁"));
+                    else ShowBalloon(L.T("有新版本"), L.F("最新版本 {0}", found));
+                }
                 catch (Exception error) { Log("版本通知失败：" + error.Message); }
             }
         }
