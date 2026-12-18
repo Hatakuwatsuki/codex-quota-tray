@@ -44,6 +44,8 @@ namespace QuotaTrayApp
                 case "取消": return Pick(text, "Cancel", "キャンセル");
                 case "Codex 查询程序…": return Pick(text, "Codex program…", "Codex プログラム…");
                 case "刷新当前账号": return Pick(text, "Refresh current account", "現在のアカウントを更新");
+                case "重试读取": return Pick(text, "Retry", "再読み込み");
+                case "问题反馈": return Pick(text, "Feedback", "フィードバック");
                 case "识别当前登录": return Pick(text, "Detect current sign-in", "現在のログインを確認");
                 case "取消操作": return Pick(text, "Cancel action", "操作を中止");
                 case "Codex 当前登录": return Pick(text, "Current Codex login", "Codex の現在のログイン");
@@ -228,7 +230,9 @@ namespace QuotaTrayApp
         private readonly SettingsAccount[] latestQuota = new SettingsAccount[5];
         private readonly string script, reportPath;
         private string codexExe;
-        internal event EventHandler LocateRequested;
+        internal event EventHandler LocateRequested, RetryBindingsRequested, FeedbackRequested;
+        internal FeedbackJournal Feedback;
+        private string bindingReadError;
         internal event EventHandler BindingChanged, CandidatesChanged;
         internal event Action<string> BindingInvalidated;
         private readonly Label modeLabel;
@@ -268,7 +272,12 @@ namespace QuotaTrayApp
         internal static bool HasBindingStore()
         {
             string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-            return !String.IsNullOrEmpty(local) && File.Exists(Path.Combine(local, "CodexQuotaTray", "accounts", "accounts.json"));
+            // Inaccessible storage is not an empty account list.
+            if (String.IsNullOrEmpty(local)) return true;
+            try { File.GetAttributes(Path.Combine(local, "CodexQuotaTray", "accounts", "accounts.json")); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (Exception) { return true; }
         }
 
         internal AccountConnectionForm(string node, string codex, string dataDir, IEnumerable<SettingsAccount> knownAccounts = null,
@@ -355,7 +364,18 @@ namespace QuotaTrayApp
             discoverButton.Text = AccountText.T("识别当前登录");
             discoverButton.SetBounds(GuideLeft, 0, 1, ControlHeight);
             discoverButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
-            discoverButton.Click += delegate { if (NoBindingOrCandidate()) Run("bind-current", 0); else Run("discover", -1); };
+            discoverButton.Click += delegate {
+                if (!waitingForBindings) { if (NoBindingOrCandidate()) Run("bind-current", 0); else Run("discover", -1); return; }
+                if (busy || bindingReadError == null) return;
+                bindingReadError = null;
+                status.Text = "";
+                if (sharedBindings && RetryBindingsRequested != null)
+                {
+                    SyncBindings(null, null);
+                    RetryBindingsRequested(this, EventArgs.Empty);
+                }
+                else { waitingForBindings = false; Run("list", -1); }
+            };
             Controls.Add(discoverButton);
             status = new UiLabel();
             status.SetBounds(GuideLeft, 0, 1, 1);
@@ -375,7 +395,10 @@ namespace QuotaTrayApp
             cancelWork.SetBounds(GuideLeft, 0, 1, ControlHeight);
             cancelWork.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             ((UiButton)cancelWork).Danger = true;
-            cancelWork.Click += delegate { RequestCancellation(); };
+            cancelWork.Click += delegate {
+                if (busy) RequestCancellation();
+                else if (waitingForBindings && FeedbackRequested != null) FeedbackRequested(this, EventArgs.Empty);
+            };
             Controls.Add(cancelWork);
             SizeChanged += delegate { if (!adjustingLayout) QueueLayout(); };
             Load += delegate {
@@ -524,11 +547,15 @@ namespace QuotaTrayApp
                     if (slot.connected) RightAlignAction(unbindButtons[i], card, buttonY);
                 }
             }
-            SetVisibleIfChanged(cancelWork, busy && !listingAccounts);
-            cancelWork.Enabled = busy && !listingAccounts && !cancellationRequested;
-            SetTextIfChanged(discoverButton, AccountText.T(NoBindingOrCandidate() ? "识别当前登录" : "刷新当前账号"));
-            accountList.Enabled = !waitingForBindings;
-            discoverButton.Enabled = !busy && !waitingForBindings;
+            bool retry = waitingForBindings && bindingReadError != null && !busy;
+            bool feedback = retry && FeedbackRequested != null;
+            if (((UiButton)cancelWork).Danger == feedback) ((UiButton)cancelWork).Danger = !feedback;
+            SetTextIfChanged(cancelWork, AccountText.T(feedback ? "问题反馈" : "取消操作"));
+            SetVisibleIfChanged(cancelWork, feedback || (busy && !listingAccounts));
+            cancelWork.Enabled = feedback || (busy && !listingAccounts && !cancellationRequested);
+            SetTextIfChanged(discoverButton, AccountText.T(retry ? "重试读取" : NoBindingOrCandidate() ? "识别当前登录" : "刷新当前账号"));
+            accountList.Enabled = !waitingForBindings && !listingAccounts;
+            discoverButton.Enabled = !busy && (!waitingForBindings || retry);
             locateButton.Enabled = !busy;
             LayoutFooter(y - LayoutGap);
             // 卡片左右各留 CardInset；出现竖向滚动条时把滚动条宽度扣掉，
@@ -659,11 +686,12 @@ namespace QuotaTrayApp
         {
             sharedBindings = true;
             if (busy || BindingListDirty) return;
+            bindingReadError = discoveryError;
             if (snapshot == null)
             {
                 waitingForBindings = true;
                 modeLabel.Name = "account-binding-mode";
-                modeLabel.ForeColor = UiTheme.TextColor;
+                modeLabel.ForeColor = discoveryError == null ? UiTheme.TextColor : UiTheme.WarningText;
                 modeLabel.Text = L.T(discoveryError ?? "正在读取本地绑定…");
                 UpdateButtons();
                 return;
@@ -679,7 +707,7 @@ namespace QuotaTrayApp
         {
             if (waitingForBindings || listingAccounts)
             {
-                modeLabel.Text = L.T("正在读取本地绑定…");
+                modeLabel.Text = L.T(bindingReadError ?? "正在读取本地绑定…");
                 return;
             }
             bool connected = false, usesCurrentLogin = false;
@@ -806,6 +834,7 @@ namespace QuotaTrayApp
                 if (command == "confirm" && operationStarted && !result.ok &&
                     (result.code == "cancelled" || result.code == "timeout" || result.code == "client_error"))
                     result = RecoverConfirmation(result, slot, expected, previousConfirmation);
+                if (Feedback != null) Feedback.Record(command, slot, result.ok, result.code);
                 Post(delegate
                 {
                     busy = false;
@@ -856,14 +885,23 @@ namespace QuotaTrayApp
                         if (command == "discover") { discoveredIdentity = null; UpdateReadingMode(); }
                         if (command == "list")
                         {
-                            modeLabel.Text = AccountText.T("账号列表读取失败，请重新打开窗口。");
+                            waitingForBindings = true;
+                            bindingReadError = "无法读取本地绑定，请手动刷新。";
+                            UpdateReadingMode();
+                        }
+                        else if (BindingListDirty)
+                        {
+                            afterListMessage = status.Text;
+                            ReconcileCandidates();
+                            return;
                         }
                         UpdateButtons();
                         return;
                     }
                     if (command == "list")
                     {
-                        BindingListDirty = false;
+                        BindingListDirty = waitingForBindings = false;
+                        bindingReadError = null;
                         ApplyList(result.accounts);
                     }
                     else if (command == "discover")

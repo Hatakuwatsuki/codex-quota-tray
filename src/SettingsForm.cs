@@ -27,6 +27,9 @@ namespace QuotaTrayApp
     internal sealed partial class SettingsActions
     {
         internal Func<SettingsSnapshot> Read;
+        internal Func<string,string> FeedbackReport;
+        internal Func<Func<string,string>> FeedbackSnapshot;
+        internal Func<string,string> SubmitFeedback;
         internal Action ConnectAccounts, RefreshAll, LocateCodex, CreateShortcut, Exit;
         internal Func<string[], string, bool> SaveDisplay;
         internal Func<bool> RetryFailedAccounts;
@@ -140,6 +143,22 @@ namespace QuotaTrayApp
             { "独立设置每个账号的提醒", new string[] { "アカウントごとの通知を設定", "Set alerts for each account" } },
             { "语言与系统", new string[] { "言語とシステム", "Language & system" } },
             { "程序与快捷方式", new string[] { "アプリとショートカット", "App & shortcuts" } },
+            { "问题反馈", new string[] { "問題の報告", "Report a problem" } },
+            { "请勿填写密码、验证码或密钥。", new string[] { "パスワード、認証コード、API キーは入力しないでください。", "Leave out passwords, verification codes and API keys." } },
+            { "文件仅保存在本机。请核对预览，确认后自行分享。", new string[] { "この PC にのみ保存します。内容を確認し、ご自身で共有してください。", "The file stays on this PC. Review it before sharing it yourself." } },
+            { "问题描述（最多 2000 字，留空仅附日志）", new string[] { "問題の説明（2000 文字まで、空欄の場合はログのみ）", "Description (2000 characters max, leave blank for logs only)" } },
+            { "已达 2000 字上限，请核对预览。", new string[] { "2000 文字に達しました。プレビューをご確認ください。", "2000-character limit reached. Please check the preview." } },
+            { "脱敏后全文预览", new string[] { "個人情報を伏せた全文プレビュー", "Full preview after redaction" } },
+            { "保存为文本…", new string[] { "テキストで保存…", "Save as text…" } },
+            { "发送反馈", new string[] { "報告を送信", "Send feedback" } },
+            { "点击“发送反馈”将报告发给开发者。离线时保存在本机，自动重试。", new string[] { "開発者に送信します。オフラインなら保存し、自動で再送します。", "Send to the developer. Offline reports queue and retry." } },
+            { "也可以只保存文件，核对后自行分享。", new string[] { "ファイルを保存し、内容を確認してご自身で共有することもできます。", "You can also save a file to review and share yourself." } },
+            { "无法提交反馈，请稍后重试。", new string[] { "送信できません。後でもう一度お試しください。", "Could not submit feedback. Try again later." } },
+            { "已提交此反馈。", new string[] { "この内容は送信手続き済みです。", "This feedback has already been submitted." } },
+            { "关闭窗口", new string[] { "閉じる", "Close" } },
+            { "文本文件", new string[] { "テキスト ファイル", "Text files" } },
+            { "无法生成预览，请重试。", new string[] { "プレビューを作成できません。再試行してください。", "Preview unavailable. Try again." } },
+            { "保存失败，请换个位置重试。", new string[] { "保存できません。別の場所をお試しください。", "Could not save. Try another location." } },
             { "软件更新", new string[] { "アプリの更新", "App updates" } },
             { "检查更新", new string[] { "更新を確認", "Check for updates" } },
             { "更新", new string[] { "更新", "Update" } },
@@ -165,6 +184,8 @@ namespace QuotaTrayApp
             { "5小时：剩25%、10%提醒；7天：剩15%、5%提醒。", new string[] { "5時間：残り25%、10%で通知。7日間：残り15%、5%で通知。", "5-hour: alert at 25% and 10% remaining. 7-day: alert at 15% and 5% remaining." } },
             { "5小时：剩75%、25%、10%提醒；7天：剩75%、50%、25%、10%提醒。", new string[] { "5時間：残り75%、25%、10%で通知。7日間：残り75%、50%、25%、10%で通知。", "5-hour: alert at 75%, 25%, and 10% remaining. 7-day: alert at 75%, 50%, 25%, and 10% remaining." } },
             { "5小时：剩75%、50%、25%、10%提醒；7天：每消耗10%提醒一次，耗尽单独提醒。", new string[] { "5時間：残り75%、50%、25%、10%で通知。7日間：10%消費ごとに通知、使い切った時は別途通知。", "5-hour: alert at 75%, 50%, 25%, and 10% remaining. 7-day: alert for each 10% used, plus a separate alert when exhausted." } },
+            { "本地绑定正在使用中，请稍后重试。", new string[] { "連携情報を使用中です。後でもう一度お試しください。", "Bindings are busy. Please retry shortly." } },
+            { "本地绑定文件无法读取，请检查文件权限后重试。", new string[] { "連携情報のアクセス権を確認して再試行してください。", "Cannot read bindings. Check file access and retry." } },
             { "正在读取账号…", new string[] { "アカウントを読み込み中…", "Loading accounts…" } },
             { "未绑定任何账号", new string[] { "連携済みアカウントなし", "No linked accounts" } },
             { "未识别到 Codex", new string[] { "Codex が見つかりません", "Codex not found" } },
@@ -236,8 +257,12 @@ namespace QuotaTrayApp
         };
         private string T(string text)
         {
+            return Translate(text, CurrentLanguage);
+        }
+        internal string CurrentLanguage { get { return snapshot == null ? "zh" : snapshot.Language; } }
+        internal static string Translate(string text, string lang)
+        {
             if (text == null) return "";
-            string lang = snapshot == null ? "zh" : snapshot.Language;
             if (String.IsNullOrEmpty(lang) || lang == "auto") lang = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
             string[] values;
             if (!Translations.TryGetValue(text, out values)) return text;
@@ -674,6 +699,18 @@ namespace QuotaTrayApp
                         if (row != null)
                         {
                             row.MaximumSize = new Size(innerWidth, 0);
+                            if (row.Name == "general-actions")
+                            {
+                                // Let long shortcut labels use more space before wrapping the row.
+                                Control shortcut = row.Controls[0], feedback = row.Controls[1], exit = row.Controls[2];
+                                const TextFormatFlags labelFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+                                int compact = Math.Max(TextRenderer.MeasureText(exit.Text, Font, Size.Empty, labelFlags).Width,
+                                    TextRenderer.MeasureText(feedback.Text, Font, Size.Empty, labelFlags).Width) + S(42);
+                                int captionWidth = TextRenderer.MeasureText(shortcut.Text, Font, Size.Empty, labelFlags).Width;
+                                shortcut.Width = Math.Min(captionWidth + S(58), Math.Max(captionWidth + S(42), innerWidth - 2 * (compact + LayoutGap)));
+                                int remaining = (innerWidth - shortcut.Width - 2 * LayoutGap) / 2;
+                                exit.Width = feedback.Width = Math.Min(shortcut.Width, Math.Max(remaining, compact));
+                            }
                             if (row.Name == "global-level-actions")
                             {
                                 Control options = row.Controls["default-level"];
@@ -2111,7 +2148,23 @@ namespace QuotaTrayApp
             shortcut.IconKind = "shortcut"; shortcut.CenterIconGroup = true;
             UiButton exit = (UiButton)Button("退出程序", false, delegate { Call(actions.Exit); });
             exit.Danger = true; exit.IconKind = "exit"; exit.CenterIconGroup = true;
-            buttons.Controls.Add(shortcut); buttons.Controls.Add(exit);
+            buttons.Controls.Add(shortcut);
+            if (actions.FeedbackSnapshot != null || actions.FeedbackReport != null)
+            {
+                UiButton feedback = (UiButton)Button("问题反馈", false, delegate
+                {
+                    Func<string,string> render;
+                    try { render = actions.FeedbackSnapshot != null ? actions.FeedbackSnapshot() : actions.FeedbackReport; }
+                    catch (Exception) { render = null; }
+                    FeedbackForm.ShowFor(this, render, actions.SubmitFeedback);
+                });
+                feedback.IconKind = "feedback";
+                feedback.CenterIconGroup = true;
+                feedback.Name = "feedback";
+                buttons.Name = "general-actions";
+                buttons.Controls.Add(feedback);
+            }
+            buttons.Controls.Add(exit);
             EqualizeActions(buttons);
             inner.Controls.Add(buttons);
             if (actions.CheckUpdate != null)
@@ -2332,6 +2385,225 @@ namespace QuotaTrayApp
 
 namespace QuotaTrayApp
 {
+    internal sealed class FeedbackForm : UiWindow
+    {
+        private readonly string language;
+        private readonly Func<string,string> report, submit;
+        private readonly Dictionary<string,string> submitted = new Dictionary<string,string>(StringComparer.Ordinal);
+        private readonly UiLabel notice = new UiLabel(), status = new UiLabel();
+        private readonly AlphaTextBox description = new AlphaTextBox(), preview = new AlphaTextBox();
+        private readonly UiButton save = new UiButton(), close = new UiButton();
+        private readonly UiButton send;
+        private string body;
+        private bool submitting;
+
+        internal static void ShowFor(IWin32Window owner, Func<string,string> report, Func<string,string> submit = null)
+        {
+            var settings = owner as QuotaSettingsForm;
+            using (var form = new FeedbackForm(report, submit, settings == null ? L.Lang : settings.CurrentLanguage))
+                form.ShowDialog(owner);
+        }
+
+        private string T(string text) { return QuotaSettingsForm.Translate(text, language); }
+
+        internal FeedbackForm(Func<string,string> report, Func<string,string> submit, string language)
+        {
+            this.report = report;
+            this.submit = submit;
+            this.language = language;
+            Name = "feedback-form";
+            Text = TitlePrimary = T("问题反馈");
+            StartPosition = FormStartPosition.CenterParent;
+            MinimizeBox = ShowInTaskbar = false;
+            Font = UiTheme.UiFont(10.5f, FontStyle.Regular, language);
+            Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
+            MinimumSize = new Size(Math.Min(area.Width, S(560)), Math.Min(area.Height, S(508)));
+            ClientSize = new Size(Math.Min(area.Width, S(640)), Math.Min(area.Height, S(580)));
+
+            notice.Name = "feedback-notice";
+            notice.WrapText = status.WrapText = true;
+            notice.UseMnemonic = status.UseMnemonic = false;
+            notice.Text = T("请勿填写密码、验证码或密钥。") + (submit == null
+                ? "\n" + T("文件仅保存在本机。请核对预览，确认后自行分享。")
+                : "\n" + T("点击“发送反馈”将报告发给开发者。离线时保存在本机，自动重试。") + "\n" + T("也可以只保存文件，核对后自行分享。"));
+            Controls.Add(notice);
+            AddEditor(description, "feedback-description", T("问题描述（最多 2000 字，留空仅附日志）"), 0);
+            description.MaxLength = 2000;
+            AddEditor(preview, "feedback-preview", T("脱敏后全文预览"), 1);
+            status.Name = "feedback-status";
+            status.AccessibleRole = AccessibleRole.StatusBar;
+            status.TextAlign = ContentAlignment.MiddleLeft;
+            Controls.Add(status);
+            save.Name = "feedback-save";
+            save.Text = T("保存为文本…");
+            save.Accent = submit == null;
+            save.TabIndex = 2;
+            save.Click += delegate { SaveReport(ChoosePath); };
+            Controls.Add(save);
+            if (submit != null)
+            {
+                send = new UiButton { Name = "feedback-send", Text = T("发送反馈"), Accent = true, TabIndex = 3 };
+                send.Click += delegate { SubmitReport(); };
+                Controls.Add(send);
+            }
+            close.Name = "feedback-close";
+            close.Text = T("关闭窗口");
+            close.TabIndex = 4;
+            close.Click += delegate { Close(); };
+            Controls.Add(close);
+            CancelButton = close;
+            SizeChanged += delegate { Arrange(); };
+            description.TextChanged += delegate { UpdatePreview(); };
+            Shown += delegate { Arrange(); description.Focus(); };
+            UiTheme.Hook(this);
+            UpdatePreview();
+        }
+
+        private sealed class EditorCard : UiCard
+        {
+            protected override Color BorderColor { get { return ContainsFocus ? UiTheme.Accent : base.BorderColor; } }
+        }
+
+        private void AddEditor(TextBox editor, string name, string caption, int order)
+        {
+            var card = new EditorCard { Text = caption, TabIndex = order };
+            editor.Name = name;
+            editor.AccessibleName = caption;
+            editor.Multiline = editor.AcceptsReturn = true;
+            editor.ReadOnly = editor == preview;
+            editor.MaxLength = 0;
+            editor.BorderStyle = BorderStyle.None;
+            editor.ScrollBars = ScrollBars.Vertical;
+            editor.HandleCreated += delegate { UiTheme.Apply(editor); };
+            editor.GotFocus += delegate { card.Invalidate(); };
+            editor.LostFocus += delegate { card.Invalidate(); };
+            editor.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyData == (Keys.Control | Keys.A)) { editor.SelectAll(); e.SuppressKeyPress = true; }
+            };
+            card.Controls.Add(editor);
+            Controls.Add(card);
+        }
+
+        private void Arrange()
+        {
+            int pad = S(16), gap = S(10), width = ClientSize.Width - 2 * pad;
+            int y = ScaledCaptionHeight + S(4);
+            int height = notice.GetPreferredSize(new Size(width - S(8), 0)).Height + S(4);
+            notice.SetBounds(pad, y, width, height);
+            y += height + gap;
+            int bottom = ClientSize.Height - pad - S(33);
+            int buttonWidth = Math.Min(S(154), (width - 2 * gap) / 3);
+            int x = ClientSize.Width - pad - buttonWidth;
+            close.SetBounds(x, bottom, buttonWidth, S(33));
+            if (send != null) send.SetBounds(x -= buttonWidth + gap, bottom, buttonWidth, S(33));
+            save.SetBounds(x - buttonWidth - gap, bottom, buttonWidth, S(33));
+            int statusHeight = String.IsNullOrEmpty(status.Text) ? 0 :
+                Math.Min(S(70), status.GetPreferredSize(new Size(width - S(8), 0)).Height + S(6));
+            status.SetBounds(pad, bottom - gap - statusHeight, width, statusHeight);
+            int available = status.Top - y - gap * 2;
+            int first = Math.Max(S(118), Math.Min(S(140), available / 3));
+            PlaceEditor(description, pad, y, width, first);
+            PlaceEditor(preview, pad, y + first + gap, width, available - first);
+        }
+
+        private void PlaceEditor(TextBox editor, int left, int top, int width, int height)
+        {
+            editor.Parent.SetBounds(left, top, width, height);
+            int room = Math.Max(1, height - S(54));
+            int line = TextRenderer.MeasureText("Ag", editor.Font, Size.Empty, TextFormatFlags.NoPadding).Height;
+            // The native edit control's line advance can differ from the measured glyph height at fractional DPI.
+            if (editor.IsHandleCreated && editor.TextLength > 1)
+            {
+                int second = editor.GetFirstCharIndexFromLine(1);
+                if (second > 0 && second < editor.TextLength)
+                {
+                    int step = editor.GetPositionFromCharIndex(second).Y - editor.GetPositionFromCharIndex(0).Y;
+                    if (step > line / 2 && step < line * 2) line = step;
+                }
+            }
+            int lines = Math.Max(1, room / line);
+            editor.SetBounds(S(14), S(42), width - 2 * S(14), Math.Min(room, lines * line));
+        }
+
+        private void Status(string text, bool error)
+        {
+            status.Text = text;
+            status.Tag = error;
+            UiTheme.Apply(status);
+            status.NotifyTextChanged();
+            Arrange();
+        }
+
+        private void UpdatePreview()
+        {
+            body = null;
+            try
+            {
+                string result = report == null ? null : report(description.Text);
+                // A native EDIT control would silently hide anything after a NUL.
+                if (!String.IsNullOrWhiteSpace(result) && result.IndexOf('\0') < 0)
+                {
+                    preview.Text = result;
+                    if (preview.Text == result) body = result;
+                }
+            }
+            catch (Exception) { /* Never fall back to raw input or expose exception details. */ }
+            if (body == null) preview.Clear();
+            save.Enabled = body != null;
+            string previous = null;
+            if (send != null)
+                send.Enabled = !submitting && body != null && !submitted.TryGetValue(body, out previous);
+            bool atLimit = description.TextLength >= description.MaxLength && previous == null;
+            Status(body == null ? T("无法生成预览，请重试。") :
+                atLimit ? T("已达 2000 字上限，请核对预览。") : previous, body == null || atLimit);
+        }
+
+        private string ChoosePath()
+        {
+            using (var dialog = new SaveFileDialog {
+                Title = T("保存为文本…"), Filter = T("文本文件") + " (*.txt)|*.txt",
+                FileName = "feedback-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt",
+                DefaultExt = "txt", AddExtension = true, OverwritePrompt = true, RestoreDirectory = true })
+                return dialog.ShowDialog(this) == DialogResult.OK ? dialog.FileName : null;
+        }
+
+        internal void SaveReport(Func<string> choosePath)
+        {
+            string snapshot = body;
+            if (snapshot == null) return;
+            try
+            {
+                string path = choosePath();
+                if (String.IsNullOrEmpty(path)) return;
+                System.IO.File.WriteAllText(path, snapshot, new System.Text.UTF8Encoding(false, true));
+                Status(T("已保存。"), false);
+            }
+            catch (Exception) { Status(T("保存失败，请换个位置重试。"), true); }
+        }
+
+        private void SubmitReport()
+        {
+            string snapshot = body;
+            if (submitting || snapshot == null || submitted.ContainsKey(snapshot)) return;
+            submitting = true;
+            send.Enabled = false;
+            try
+            {
+                string message = submit(snapshot);
+                if (String.IsNullOrWhiteSpace(message)) message = T("已提交此反馈。");
+                submitted.Add(snapshot, message);
+                if (body == snapshot) Status(message, false);
+            }
+            catch (Exception) { Status(T("无法提交反馈，请稍后重试。"), true); }
+            finally
+            {
+                submitting = false;
+                send.Enabled = body != null && !submitted.ContainsKey(body);
+            }
+        }
+    }
+
     internal sealed class ReleaseUpdateDialog : UiWindow
     {
         private readonly Label detail;
@@ -2675,6 +2947,12 @@ namespace QuotaTrayApp
                 if (c is UiCard) return (UiCard)c;
             return null;
         }
+        static Color ContentTintFor(Control control)
+        {
+            return !Dark && control != null && control.FindForm() is FeedbackForm
+                ? Color.FromArgb(170, ContentGlassTint) : ContentGlassTint;
+        }
+
         internal static void PaintUnderlay(Control control, Graphics g, Rectangle rect, Color? opaqueFallback = null)
         {
             if (rect.Width <= 0 || rect.Height <= 0) return;
@@ -2690,7 +2968,7 @@ namespace QuotaTrayApp
                 using (Brush b = new SolidBrush(SidebarGlassTint)) g.FillRectangle(b, rect);
                 return;
             }
-            using (Brush content = new SolidBrush(ContentGlassTint)) g.FillRectangle(content, rect);
+            using (Brush content = new SolidBrush(ContentTintFor(control))) g.FillRectangle(content, rect);
             UiCard card = FindCardParent(control);
             if (card != null)
             {
@@ -2722,7 +3000,7 @@ namespace QuotaTrayApp
             }
             else
             {
-                using (Brush right = new SolidBrush(ContentGlassTint)) g.FillRectangle(right, full);
+                using (Brush right = new SolidBrush(ContentTintFor(window))) g.FillRectangle(right, full);
             }
         }
         internal static void DrawText(Control control, Graphics g, string text, Font font, Rectangle bounds, Color color, TextFormatFlags flags)
@@ -2849,7 +3127,7 @@ namespace QuotaTrayApp
             if (root.Name == "account-number") root.ForeColor = AccountColor(root.Tag as string);
             if (root.Name == "account-status-warning" || root.Name == "notify-sound-error") root.ForeColor = WarningText;
             if (IsVersionText(root)) root.ForeColor = Dark ? Color.FromArgb(142, 146, 149) : Color.FromArgb(92, 102, 108);
-            if (root.Name == "quota-error" || root.Name == "display-error")
+            if (root.Name == "quota-error" || root.Name == "display-error" || root.Name == "feedback-status")
                 root.ForeColor = Object.Equals(root.Tag, true) ? WarningText : (glass ? GlassMuted : Muted);
             if (root.Name == "theme-error" || root.Name == "language-error" || root.Name == "auto-start-error" || root.Name == "auto-update-error")
                 root.ForeColor = WarningText;
@@ -2869,7 +3147,7 @@ namespace QuotaTrayApp
             if (root.Name == "reset-credits-line")
                 root.ForeColor = root.Tag is bool && (bool)root.Tag ? WarningText : Accent;
             foreach (Control child in root.Controls) Apply(child);
-            if (root.IsHandleCreated && (root is ScrollableControl))
+            if (root.IsHandleCreated && (root is ScrollableControl || (root is TextBox && root.FindForm() is FeedbackForm)))
             {
                 try { SetWindowTheme(root.Handle,Dark ? "DarkMode_Explorer" : "Explorer",null); } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
             }
@@ -4377,6 +4655,17 @@ namespace QuotaTrayApp
                     g.DrawLine(p, r.X + S(10, sc), r.Y + S(3, sc), r.X + S(14, sc), r.Y + S(3, sc));
                     g.DrawLine(p, r.X + S(14, sc), r.Y + S(3, sc), r.X + S(14, sc), r.Y + S(7, sc));
                     g.DrawLine(p, r.X + S(14, sc), r.Y + S(3, sc), r.X + S(10, sc), r.Y + S(7, sc));
+                }
+                else if (kind == "feedback")
+                {
+                    p.LineJoin = LineJoin.Round;
+                    float x = r.X, y = r.Y;
+                    g.DrawPolygon(p, new[] {
+                        new PointF(x + sc, y + 2*sc), new PointF(x + 15*sc, y + 2*sc),
+                        new PointF(x + 15*sc, y + 11*sc), new PointF(x + 8*sc, y + 11*sc),
+                        new PointF(x + 4*sc, y + 14*sc), new PointF(x + 4*sc, y + 11*sc),
+                        new PointF(x + sc, y + 11*sc) });
+                    g.DrawLine(p, x + 4*sc, y + 6.5f*sc, x + 12*sc, y + 6.5f*sc);
                 }
                 else if (kind == "codex")
                 {

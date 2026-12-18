@@ -705,11 +705,11 @@ namespace QuotaTrayApp
         {
             return AccountEmailMask.Safe(value);
         }
-        private static string SafeCode(string value)
+        internal static string SafeCode(string value)
         {
             switch (value)
             {
-                case "timeout": case "cancelled": case "identity_mismatch": case "not_connected": case "keyring_unavailable":
+                case "duplicate_account": case "no_candidate": case "timeout": case "cancelled": case "identity_mismatch": case "not_connected": case "keyring_unavailable":
                 case "busy": case "account_busy": case "store_busy": case "no_quota_data": case "server_error": case "invalid_response":
                 case "node_start_failed": case "codex_launch_failed": case "codex_transport_closed": case "rate_limited": case "auth_failed":
                 case "query_runtime_unavailable": case "identity_unavailable": case "storage_error": case "unsafe_path": case "missing_environment":
@@ -830,6 +830,7 @@ namespace QuotaTrayApp
                 {
                     TimeSpan ignored;
                     ConnectionReply reply = Execute("list", "", false, out ignored);
+                    if (host != null && host.Feedback != null) host.Feedback.Record("list", "", reply.ok, reply.code);
                     lock (gate)
                     {
                         if (stopped || gen != generation) continue;
@@ -837,7 +838,7 @@ namespace QuotaTrayApp
                         if (retrySeconds > 0)
                         {
                             if (manualRefresh != null && manualRefresh.WaitingForBindings) FinishRefresh(SafeCode(reply.code));
-                            if (listRetries == 0 && (reply.code == "query_runtime_unavailable" || reply.code == "node_start_failed"))
+                            if (listRetries == 0)
                                 results.Enqueue(new WorkResult { command = "list", reply = reply, generation = gen });
                             listRetries++;
                             listRetryAt = pollClock.Elapsed.Add(TimeSpan.FromSeconds(retrySeconds));
@@ -852,6 +853,7 @@ namespace QuotaTrayApp
                 {
                     TimeSpan started;
                     ConnectionReply reply = Execute("query", account.slot, includeDetails, out started);
+                    if (host != null && host.Feedback != null) host.Feedback.Record("query", account.slot, reply.ok, reply.code);
                     TimeSpan finished = pollClock.Elapsed;
                     DateTime completedUtc = DateTime.UtcNow;
                     if (reply.ok)
@@ -1394,7 +1396,7 @@ namespace QuotaTrayApp
                 lock (gate) if (manualRefresh != null && manualRefresh.WaitingForBindings)
                     FinishRefresh(SafeCode(result == null ? null : result.code));
                 host.ReportMultiDiscoveryFailure(result != null &&
-                    (result.code == "query_runtime_unavailable" || result.code == "node_start_failed"));
+                    (result.code == "query_runtime_unavailable" || result.code == "node_start_failed"), result == null ? null : result.code);
                 return false;
             }
             var incoming = new Dictionary<string, ConnectedSlot>();

@@ -2,6 +2,7 @@
 param(
     [string]$OutName = 'CodexQuotaTray.exe',
     [switch]$UpdateShortcut,
+    [string]$FeedbackPublicKey,
     [switch]$ToastPreview,
     [switch]$Cli
 )
@@ -36,6 +37,17 @@ if ($UpdateShortcut) {
 if ($OutName -ne [IO.Path]::GetFileName($OutName) -and !$ToastPreview) { throw '输出文件必须位于 build 目录。' }
 $out = Join-Path $build $OutName
 $previewFlags = @()
+if (!$FeedbackPublicKey) {
+    $defaultKey = Join-Path $build 'feedback-public.txt'
+    if (Test-Path -LiteralPath $defaultKey -PathType Leaf) { $FeedbackPublicKey = $defaultKey }
+}
+if ($FeedbackPublicKey) {
+    $config = @(Get-Content -LiteralPath $FeedbackPublicKey)
+    if ($config.Count -ne 2 -or $config[0] -cnotmatch '^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$' -or $config[1] -cnotmatch '^[a-zA-Z0-9+/]{512}$') {
+        throw '反馈收件配置无效，仅可嵌入域名和公钥。'
+    }
+    $previewFlags += "/resource:$FeedbackPublicKey,feedback-public.txt"
+}
 if ($ToastPreview) {
     if ($UpdateShortcut) { throw '通知样本不能替换桌面额度显示器。' }
     $previewRoot = (Join-Path $build 'preview') + [IO.Path]::DirectorySeparatorChar
@@ -43,10 +55,10 @@ if ($ToastPreview) {
     $out = [IO.Path]::GetFullPath($out)
     if (!$out.StartsWith($previewRoot, [StringComparison]::OrdinalIgnoreCase)) { throw '通知样本必须输出到 build\preview。' }
     [IO.Directory]::CreateDirectory((Split-Path -Parent $out)) | Out-Null
-    $previewFlags = @('/define:QUOTA_TOAST_PREVIEW')
+    $previewFlags += '/define:QUOTA_TOAST_PREVIEW'
 }
 if (-not (Test-Path -LiteralPath $csc)) { throw '找不到.NET Framework 4编译器。' }
-$sourceNames = @('Program.cs','Accounts.cs','MultiAccounts.cs','SettingsForm.cs','QuotaPreferences.cs','ToastSound.cs','ReleaseUpdates.cs','QuotaInsights.cs','AccountNames.cs')
+$sourceNames = @('Program.cs','Accounts.cs','MultiAccounts.cs','SettingsForm.cs','QuotaPreferences.cs','ToastSound.cs','ReleaseUpdates.cs','QuotaInsights.cs','AccountNames.cs','Feedback.cs','FeedbackDelivery.cs')
 $sources = @($sourceNames | ForEach-Object { Join-Path $dir $_ })
 foreach ($file in $sources) { if (-not (Test-Path -LiteralPath $file)) { throw "缺少源码：$file" } }
 $icon = Join-Path $dir 'icon.ico'

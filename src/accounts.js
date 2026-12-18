@@ -103,35 +103,47 @@ function assertNoPlaintext(home) {
   try { fs.lstatSync(file); fail('auth_failed'); }
   catch(e) { if (e instanceof SafeError) throw e; if (e.code !== 'ENOENT') fail('unsafe_path'); }
 }
-function readState(root) {
+function readSnapshot(root) {
   const file = path.join(root,'accounts.json'); assertPath(file);
-  let raw;
-  try { raw = fs.readFileSync(file,'utf8'); } catch(e) { if (e.code === 'ENOENT') return {version:1,accounts:{}}; fail('storage_error'); }
+  let data;
+  try { data = fs.readFileSync(file); } catch(e) { if (e.code === 'ENOENT') return null; fail('storage_error'); }
+  if (data.length > 32768) fail('storage_error');
+  const raw = data.toString('utf8');
+  if (!Buffer.from(raw).equals(data)) fail('storage_error');
+  return raw;
+}
+function parseState(raw) {
+  if (raw === null) return {version:1,accounts:{}};
   if (Buffer.byteLength(raw) > 32768) fail('storage_error');
   let state; try { state = JSON.parse(raw); } catch (_) { fail('storage_error'); }
-  if (!state || state.version !== 1 || !state.accounts || typeof state.accounts !== 'object') fail('storage_error');
+  if (!state || state.version !== 1 || !state.accounts || typeof state.accounts !== 'object' ||
+      Array.isArray(state.accounts) || Object.keys(state.accounts).some(key => !SLOTS.includes(key))) fail('storage_error');
   const out = {version:1,accounts:{}};
   for (const slot of SLOTS) {
-    const x = state.accounts[slot]; if (!x) continue;
-    if (typeof x.connected !== 'boolean' || !validIdentity(x.identity)) fail('storage_error');
+    const x = state.accounts[slot]; if (x === undefined) continue;
+    if (!x || typeof x.connected !== 'boolean' || !validIdentity(x.identity)) fail('storage_error');
     out.accounts[slot] = {connected:x.connected,identity:publicIdentity(x.identity)};
     readSource(x,out.accounts[slot],slot);
-    if (x.candidate) {
-      if (!validIdentity(x.candidate.identity)) fail('storage_error');
+    if (x.candidate !== undefined) {
+      if (!x.connected || !x.candidate || !validIdentity(x.candidate.identity)) fail('storage_error');
       out.accounts[slot].candidate = {identity:publicIdentity(x.candidate.identity)};
       readSource(x.candidate,out.accounts[slot].candidate,slot);
     }
-    if (x.connected && typeof x.confirmedAt === 'number' && Number.isSafeInteger(x.confirmedAt)) out.accounts[slot].confirmedAt = x.confirmedAt;
+    if (x.confirmedAt !== undefined) {
+      if (!x.connected || !Number.isSafeInteger(x.confirmedAt) || x.confirmedAt < 0) fail('storage_error');
+      out.accounts[slot].confirmedAt = x.confirmedAt;
+    }
   }
   return out;
 }
 // Persist only source location and masked identity; never read or copy credential files.
 function readSource(x,out,slot) {
   if (x.source === 'current') {
-    if (typeof x.currentHome !== 'string' || !path.isAbsolute(x.currentHome) || x.currentHome.length > 4096) fail('storage_error');
+    if (x.home !== undefined || typeof x.currentHome !== 'string' || !path.isAbsolute(x.currentHome) ||
+        x.currentHome.includes('\0') || x.currentHome.length > 4096) fail('storage_error');
     out.source = 'current'; out.currentHome = x.currentHome;
   } else {
-    if (x.source !== undefined && x.source !== 'independent') fail('storage_error');
+    if (x.currentHome !== undefined || (x.source !== undefined && x.source !== 'independent')) fail('storage_error');
     if (x.home !== undefined) {
       if (typeof x.home !== 'string' || !new RegExp('^home-' + slot + '-[a-f0-9]{32}$').test(x.home)) fail('storage_error');
       out.home = x.home;
@@ -151,72 +163,139 @@ function currentLocation(options) {
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) fail('auth_failed');
   return fs.realpathSync(resolved);
 }
-function saveState(root,state) {
+function saveState(root,state,lock) {
   const file = path.join(root,'accounts.json'); assertPath(file);
+  const raw = JSON.stringify(state);
+  parseState(raw); // Never commit a snapshot the next launch would reject.
   const tmp = path.join(root,'.accounts-' + crypto.randomBytes(16).toString('hex') + '.tmp');
-  fs.writeFileSync(tmp, JSON.stringify(state), {flag:'wx',mode:0o600});
-  try { assertPath(file); fs.renameSync(tmp,file); } catch(e) { try { fs.unlinkSync(tmp); } catch (_) {} throw e; }
+  const fd = fs.openSync(tmp,'wx',0o600);
+  try {
+    try { fs.writeFileSync(fd,raw); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    if (readLockOwner(lock.dir)?.nonce !== lock.nonce) fail('busy');
+    if (readSnapshot(root) !== lock.snapshot) fail('storage_error');
+    fs.renameSync(tmp,file);
+  } catch(e) { try { fs.unlinkSync(tmp); } catch (_) {} throw e; }
 }
-function deadProcess(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2147483647) return false;
-  try { process.kill(pid,0); return false; } catch(e) { return e.code === 'ESRCH'; }
+function validPid(pid) { return Number.isSafeInteger(pid) && pid > 0 && pid <= 2147483647; }
+function processStatus(pid) {
+  if (!validPid(pid)) return 'unknown';
+  try { process.kill(pid,0); return 'alive'; } catch(e) { return e.code === 'ESRCH' ? 'dead' : 'unknown'; }
 }
+const LOCAL_COMMANDS = ['list','cancel','unbind'];
+const RPC_COMMANDS = ['login','query','confirm','discover','bind-current'];
 function readLockOwner(dir) {
   const file = path.join(dir,'owner.json'); assertPath(dir); assertPath(file);
   try {
-    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > 4096) return null;
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > 4096) return null;
     const owner = JSON.parse(fs.readFileSync(file,'utf8'));
-    if (!owner || !['list','login','query','confirm','cancel','discover','bind-current'].includes(owner.command) ||
-        (['list','discover'].includes(owner.command) ? owner.slot !== undefined : !SLOTS.includes(owner.slot)) ||
-        typeof owner.nonce !== 'string' || !/^[a-f0-9]{48}$/.test(owner.nonce)) return null;
+    if (!owner || !validPid(owner.pid) || typeof owner.nonce !== 'string' || !/^[a-f0-9]{48}$/.test(owner.nonce) ||
+        (owner.childPid !== null && !validPid(owner.childPid))) return null;
+    const {command,slot,format,phase,childPid} = owner;
+    if (Object.keys(owner).some(key => !['command','slot','nonce','pid','childPid','format','phase'].includes(key))) return null;
+    if (path.basename(dir) === '.lock-recovery') {
+      if (command !== 'recover' || format !== 2) return null;
+    } else if (!LOCAL_COMMANDS.includes(command) && !RPC_COMMANDS.includes(command)) return null;
+    if (['list','discover','recover'].includes(command) ? slot !== undefined : !SLOTS.includes(slot)) return null;
+    if (format === undefined && phase === undefined) return LOCAL_COMMANDS.includes(command) && childPid !== null ? null : owner;
+    if (format !== 2 || !['prepared','starting','running'].includes(phase) ||
+        (phase === 'running') !== (childPid !== null) ||
+        (phase !== 'prepared' && !RPC_COMMANDS.includes(command))) return null;
     return owner;
   } catch (_) { return null; }
 }
-function recoverLock(root,dir) {
-  const guard = path.join(root,'.lock-recovery'); assertPath(guard);
-  try { fs.mkdirSync(guard); } catch (_) { fail('busy'); }
+// Only needed after a crash between marking spawn and publishing the child PID.
+// On Windows direct children retain their creator PID after the creator exits.
+// A failed or unavailable inventory is not evidence that the child is gone.
+function noRemainingChild(pid) {
+  const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT;
+  if (process.platform !== 'win32' || !systemRoot || !validPid(pid)) return false;
+  const powershell = path.join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  const script = '$ErrorActionPreference="Stop"; if(Get-CimInstance Win32_Process -Filter "ParentProcessId=' +
+    pid + '" -Property ProcessId) {exit 1}; [Console]::Write("clear")';
+  const result = childProcess.spawnSync(powershell,['-NoLogo','-NoProfile','-NonInteractive','-Command',script],
+    {encoding:'utf8',windowsHide:true,timeout:10000,maxBuffer:4096});
+  return !result.error && result.status === 0 && result.stdout === 'clear';
+}
+function abandoned(owner) {
+  if (!owner || processStatus(owner.pid) !== 'dead') return false;
+  if (owner.childPid !== null) return processStatus(owner.childPid) === 'dead';
+  if (owner.format === 2) return owner.phase === 'prepared' ||
+    (owner.phase === 'starting' && noRemainingChild(owner.pid));
+  // Legacy RPC owners with null childPid may already have spawned Codex.
+  return LOCAL_COMMANDS.includes(owner.command);
+}
+function isolateAbandoned(dir) {
+  const first = readLockOwner(dir);
+  if (!abandoned(first)) fail('busy');
+  const second = readLockOwner(dir);
+  if (JSON.stringify(first) !== JSON.stringify(second) || !abandoned(second)) fail('busy');
+  // The nonempty destination is permanent and unique per owner. A delayed
+  // contender cannot rename a successor over a previously isolated lock.
+  const isolated = path.join(path.dirname(dir),'.lock-stale-' + first.nonce);
+  assertPath(isolated);
+  try { fs.renameSync(dir,isolated); } catch (_) { fail('busy'); }
+}
+function removePrivateLock(dir) {
+  assertPath(dir);
+  for (const name of ['cancel','owner.json']) {
+    try { fs.unlinkSync(path.join(dir,name)); } catch (_) {}
+  }
+  try { fs.rmdirSync(dir); } catch (_) {}
+}
+function publishLock(dir,command,slot) {
+  assertPath(dir);
+  try { fs.lstatSync(dir); return null; } catch(e) { if (e.code !== 'ENOENT') throw e; }
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const owner = {command,slot,nonce,pid:process.pid,childPid:null,format:2,phase:'prepared'};
+  // Publish a populated directory in one step. Crashes during creation or
+  // cleanup can leave private debris, never an empty public lock.
+  const staging = dir + '-new-' + nonce;
+  fs.mkdirSync(staging);
+  let published = false;
   try {
-    const first = readLockOwner(dir);
-    if (!first || !deadProcess(first.pid) || !deadProcess(first.childPid)) fail('busy');
-    const second = readLockOwner(dir);
-    if (!second || first.nonce !== second.nonce || first.command !== second.command || first.slot !== second.slot || first.pid !== second.pid || first.childPid !== second.childPid ||
-        !deadProcess(second.pid) || !deadProcess(second.childPid)) fail('busy');
-    const isolated = path.join(root,'.lock-stale-' + crypto.randomBytes(24).toString('hex'));
-    assertPath(isolated);
-    try { fs.renameSync(dir,isolated); } catch (_) { fail('busy'); }
-    // Leave the isolated lock markers intact; never remove account data.
-  } finally { try { fs.rmdirSync(guard); } catch (_) {} }
+    fs.writeFileSync(path.join(staging,'owner.json'),JSON.stringify(owner),{flag:'wx',mode:0o600});
+    try { fs.renameSync(staging,dir); }
+    catch(e) {
+      if (fs.existsSync(dir) || ['EEXIST','ENOTEMPTY','EPERM','EACCES'].includes(e.code)) return null;
+      throw e;
+    }
+    published = true;
+    return {dir,nonce,owner};
+  } finally { if (!published) removePrivateLock(staging); }
 }
 function acquire(root,command,slot) {
-  const dir = path.join(root,'.lock'); assertPath(dir);
-  try { fs.mkdirSync(dir); } catch(e) {
-    if (e.code !== 'EEXIST') throw e;
-    recoverLock(root,dir);
-    try { fs.mkdirSync(dir); } catch (_) { fail('busy'); }
+  const dir = path.join(root,'.lock');
+  const lock = publishLock(dir,command,slot);
+  if (lock) return lock;
+  // Retain interop with the old recovery guard. Only our own identified,
+  // dead guards may be isolated, never an empty legacy guard.
+  const guardDir = path.join(root,'.lock-recovery');
+  let guard = publishLock(guardDir,'recover');
+  if (!guard) {
+    isolateAbandoned(guardDir);
+    guard = publishLock(guardDir,'recover');
+    if (!guard) fail('busy');
   }
-  const nonce = crypto.randomBytes(24).toString('hex');
-  const owner = {command,slot,nonce,pid:process.pid,childPid:null};
-  try { fs.writeFileSync(path.join(dir,'owner.json'),JSON.stringify(owner),{flag:'wx'}); }
-  catch(e) { try { fs.rmdirSync(dir); } catch(_) {} throw e; }
-  return {dir,nonce,owner};
+  try {
+    isolateAbandoned(dir);
+    return publishLock(dir,command,slot) || fail('busy');
+  } finally { release(guard); }
 }
-function recordChild(lock,pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2147483647) return;
+function updateOwner(lock,phase,childPid) {
   const file = path.join(lock.dir,'owner.json'), temp = path.join(lock.dir,'owner-' + lock.nonce + '.tmp');
   assertPath(file); assertPath(temp);
-  const current = readLockOwner(lock.dir);
-  if (!current || current.nonce !== lock.nonce) fail('busy');
-  lock.owner.childPid = pid;
-  fs.writeFileSync(temp,JSON.stringify(lock.owner),{flag:'wx'});
+  if (readLockOwner(lock.dir)?.nonce !== lock.nonce) fail('busy');
+  const owner = {...lock.owner,phase,childPid};
+  fs.writeFileSync(temp,JSON.stringify(owner),{flag:'wx',mode:0o600});
   try { fs.renameSync(temp,file); } catch(e) { try { fs.unlinkSync(temp); } catch (_) {} throw e; }
+  lock.owner = owner;
 }
 function release(lock) {
-  const owner = path.join(lock.dir,'owner.json'), cancel = path.join(lock.dir,'cancel');
-  assertPath(lock.dir); assertPath(owner); assertPath(cancel);
-  let value; try { value = JSON.parse(fs.readFileSync(owner,'utf8')); } catch (_) { return; }
-  if (value.nonce !== lock.nonce) return;
-  try { fs.unlinkSync(cancel); } catch(e) { if (e.code !== 'ENOENT') return; }
-  try { fs.unlinkSync(owner); fs.rmdirSync(lock.dir); } catch (_) {}
+  if (readLockOwner(lock.dir)?.nonce !== lock.nonce) return;
+  const retired = lock.dir + '-done-' + lock.nonce;
+  try { fs.renameSync(lock.dir,retired); } catch (_) { return; }
+  removePrivateLock(retired);
 }
 function cancelled(lock) {
   const file = path.join(lock.dir,'cancel'); assertPath(file);
@@ -363,9 +442,8 @@ function validateUrl(s) {
   return s;
 }
 async function requestCancel(root,slot) {
-  const dir = path.join(root,'.lock'), ownerFile = path.join(dir,'owner.json'); assertPath(dir); assertPath(ownerFile);
-  let owner; try { owner = JSON.parse(fs.readFileSync(ownerFile,'utf8')); } catch (_) { fail('busy'); }
-  if (!owner || owner.command !== 'login' || owner.slot !== slot || !/^[a-f0-9]{48}$/.test(owner.nonce || '')) fail('busy');
+  const dir = path.join(root,'.lock'), owner = readLockOwner(dir);
+  if (!owner || owner.command !== 'login' || owner.slot !== slot || processStatus(owner.pid) !== 'alive') fail('busy');
   const marker = path.join(dir,'cancel'); assertPath(marker);
   try { fs.writeFileSync(marker,owner.nonce,{flag:'wx'}); } catch(e) { if (e.code !== 'EEXIST') fail('busy'); }
   const end = Date.now() + 5000;
@@ -386,16 +464,16 @@ async function run(command,slot,options = {}) {
     const root = path.resolve(base);
     const checkedReparse = new Set();
     const initialPaths = [root,...SLOTS.map(s => path.join(root,'home-'+s)),path.join(root,'accounts.json'),path.join(root,'.lock')];
+    if (command !== 'list') initialPaths.push(path.join(root,'.lock-recovery'));
     if (SLOTS.includes(slot)) {
       initialPaths.push(path.join(root,'home-'+slot,'config.toml'),path.join(root,'home-'+slot,'auth.json'));
     }
     rejectWindowsReparse(initialPaths, checkedReparse);
-    ensureDirectory(root);
-    // For safety all state and all credentials operations are globally serialized.
-    try { lock = acquire(root,command,slot); }
-    catch(e) { if (!(e instanceof SafeError) || e.code !== 'busy' || command !== 'cancel') throw e; await requestCancel(root,slot); lock = acquire(root,command,slot); }
-    const state = readState(root), entry = state.accounts[slot];
     if (command === 'list') {
+      // A single open sees either the old or new complete snapshot across rename.
+      // Never create the store, recover a lock, or inspect credentials here.
+      assertPath(path.join(root,'.lock'));
+      const state = parseState(readSnapshot(root));
       emit({event:'result',ok:true,accounts:SLOTS.map(s => {
         const x = state.accounts[s], candidate = candidateOf(x), item = {slot:s,connected:!!(x && x.connected),pending:!!candidate};
         if (x && x.connected) {
@@ -414,6 +492,12 @@ async function run(command,slot,options = {}) {
         return item;
       })}); return;
     }
+    ensureDirectory(root);
+    // All writes and credential operations remain globally serialized.
+    try { lock = acquire(root,command,slot); }
+    catch(e) { if (!(e instanceof SafeError) || e.code !== 'busy' || command !== 'cancel') throw e; await requestCancel(root,slot); lock = acquire(root,command,slot); }
+    lock.snapshot = readSnapshot(root);
+    const state = parseState(lock.snapshot), entry = state.accounts[slot];
     // Check the identity displayed by the dialog under the same store lock as the write.
     const expected = options.expectedBinding || process.env.QUOTA_EXPECTED_BINDING;
     if (expected && ['confirm','cancel','unbind'].includes(command)) {
@@ -425,7 +509,7 @@ async function run(command,slot,options = {}) {
     if (command === 'cancel') {
       if (entry) {
         if (entry.connected) delete entry.candidate; else delete state.accounts[slot];
-        saveState(root,state);
+        saveState(root,state,lock);
       }
       emit({event:'result',ok:true,slot}); return;
     }
@@ -434,7 +518,7 @@ async function run(command,slot,options = {}) {
       // accidental unbind never destroys another account's saved sign-in.
       if (!entry || !entry.connected) fail('not_connected');
       delete state.accounts[slot];
-      saveState(root,state);
+      saveState(root,state,lock);
       emit({event:'result',ok:true,slot}); return;
     }
     if (command === 'query' && (!entry || !entry.connected)) fail('not_connected');
@@ -466,7 +550,7 @@ async function run(command,slot,options = {}) {
       else if (newHome || (selected && selected.home)) next.home = newHome || selected.home;
       if (entry && entry.connected) { delete next.connected; entry.candidate = next; }
       else state.accounts[slot] = next;
-      saveState(root,state);
+      saveState(root,state,lock);
       emit({event:'candidate',ok:true,slot,source:sourceOf(next),identity:publicIdentity(found)});
     };
     const exe = options.exe || process.env.CODEX_CLI_PATH;
@@ -474,8 +558,9 @@ async function run(command,slot,options = {}) {
     if (abort.signal.aborted) fail('cancelled');
     timer = setTimeout(() => abort.abort(new SafeError('timeout')), options.timeoutMs || (command === 'login' ? 180000 : 25000));
     watch = setInterval(() => { try { if (cancelled(lock)) abort.abort(new SafeError('cancelled')); } catch (_) { abort.abort(new SafeError('unsafe_path')); } },100);
+    updateOwner(lock,'starting',null);
     rpc = new Rpc(exe,home,options.spawn || childProcess.spawn,abort.signal,useCurrent);
-    recordChild(lock,rpc.proc.pid);
+    if (validPid(rpc.proc.pid)) updateOwner(lock,'running',rpc.proc.pid);
     phase = 'initialize';
     await rpc.init();
     if (command === 'discover' || command === 'bind-current') {
@@ -505,7 +590,7 @@ async function run(command,slot,options = {}) {
       if (abort.signal.aborted || cancelled(lock)) fail('cancelled');
       const confirmed = {connected:true,identity:before,confirmedAt:Math.max(Date.now(), (entry.confirmedAt || 0) + 1)};
       readSource(selected,confirmed,slot);
-      state.accounts[slot] = confirmed; saveState(root,state);
+      state.accounts[slot] = confirmed; saveState(root,state,lock);
       emit({event:'result',ok:true,slot,source:sourceOf(confirmed),identity:publicIdentity(before),confirmedAt:confirmed.confirmedAt}); return;
     }
     phase = 'rate_limits';

@@ -34,7 +34,7 @@ namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.75.0";
+        internal const string ProductVersion = "1.9.76.0";
 
         // A launch shortcut has its own cached ICO. If Explorer groups our windows
         // under that shortcut it can keep the launch image despite later WM_SETICONs.
@@ -168,6 +168,16 @@ namespace QuotaTrayApp
             if (args.Length < 2 || args[0] != "--demo-toast") return;
 #endif
             EnableDpiAwareness();
+            if (args != null && args.Length == 1 && args[0] == "--feedback")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                UiTheme.RefreshSystem();
+                L.AutoDetect();
+                UseLiveTaskbarIcon("Hatakuwatsuki.CodexQuotaTray.Feedback");
+                FeedbackForm.ShowFor(null, new FeedbackJournal(FeedbackJournal.Root).Preview());
+                return;
+            }
             if (args != null && args.Length == 1 && args[0] == "--check-account-paths")
             {
                 Environment.ExitCode = CheckAccountPaths();
@@ -412,6 +422,9 @@ namespace QuotaTrayApp
                 { "当前绑定的登录不可用，请重新绑定账号。", "The sign-in for this account is unavailable. Bind the account again.", "連携先にログインできません。アカウントを連携し直してください。" },
                 { "额度查询组件暂不可用，正在自动重试。", "The quota query helper is temporarily unavailable. Retrying automatically.", "利用枠の確認に必要なプログラムを利用できません。自動的に再試行します。" },
                 { "正在读取本地绑定…", "Reading local bindings…", "連携情報を読み込み中…" },
+                { "已保存，两端在线时自动发送。", "Queued. Sends when both devices are online.", "保存しました。両方がオンラインになると自動送信します。" },
+                { "本地绑定文件无法读取，请检查文件权限后重试。", "Cannot read bindings. Check file access and retry.", "連携情報のアクセス権を確認して再試行してください。" },
+                { "本地绑定正在使用中，请稍后重试。", "Bindings are busy. Please retry shortly.", "連携情報を使用中です。後でもう一度お試しください。" },
                 { "无法读取本地绑定，请手动刷新。", "Could not read local bindings. Refresh to retry.", "連携情報を読み取れません。手動で更新してください。" },
                 { "账号连接", "Account connections", "アカウント接続" },
                 { "托盘额度显示设置…", "Tray quota display settings…", "トレイ残量の表示設定…" },
@@ -3067,7 +3080,14 @@ namespace QuotaTrayApp
             // 开机/重启时先看上次的桌面图标还能不能直接用：
             // 数值没变就不重画、不改快捷方式、不通知 Shell，桌面一个像素都不动。
             LoadDesktopIconState();
-            if (!noDesktopTouch) RestartMultiAccounts();
+            if (!noDesktopTouch)
+            {
+                Feedback = new FeedbackJournal(FeedbackJournal.Root);
+                Feedback.Record("startup", "", true, null);
+                feedbackDelivery = new FeedbackDelivery(FeedbackJournal.Root);
+                feedbackDelivery.Start();
+                RestartMultiAccounts();
+            }
 
             uiTimer = new System.Windows.Forms.Timer();
             uiTimer.Interval = 1000;
@@ -3148,9 +3168,25 @@ namespace QuotaTrayApp
             RefreshConnectionForm();
         }
 
+        internal FeedbackJournal Feedback;
+        private FeedbackDelivery feedbackDelivery;
+        private Func<string,string> FeedbackSubmit()
+        {
+            if (feedbackDelivery == null || !feedbackDelivery.CanSubmit) return null;
+            return delegate(string body) {
+                feedbackDelivery.Enqueue(body);
+                return L.T("已保存，两端在线时自动发送。");
+            };
+        }
+
         private void RefreshConnectionForm()
         {
-            if (accountForm == null || accountForm.IsDisposed || multiAccounts == null) return;
+            if (accountForm == null || accountForm.IsDisposed) return;
+            if (multiAccounts == null)
+            {
+                if (multiDiscoveryError != null) accountForm.SyncBindings(null, multiDiscoveryError);
+                return;
+            }
             accountForm.SyncBindings(multiAccounts.BindingSnapshot, multiDiscoveryError);
             accountForm.SyncQuotaRefresh(multiAccounts.RefreshStatus, multiAccounts.SettingsAccounts());
         }
@@ -3164,6 +3200,11 @@ namespace QuotaTrayApp
                 return;
             }
             var actions = new SettingsActions { Insights = Insights };
+            if (Feedback != null)
+            {
+                actions.FeedbackSnapshot = Feedback.Preview;
+                actions.SubmitFeedback = FeedbackSubmit();
+            }
             actions.PreferencesChanged = delegate
             {
                 HideQuotaTip();
@@ -3287,6 +3328,21 @@ namespace QuotaTrayApp
                 BindTaskbarIcon(accountForm);
                 if (quotaSettingsForm != null && quotaSettingsForm.Visible) accountForm.Owner = quotaSettingsForm;
                 accountForm.InitialSetup = !settings.bindingSetupDone;
+                accountForm.Feedback = Feedback;
+                if (Feedback != null) accountForm.FeedbackRequested += delegate {
+                    FeedbackForm.ShowFor(accountForm, Feedback.Preview(), FeedbackSubmit());
+                };
+                accountForm.RetryBindingsRequested += delegate {
+                    multiDiscoveryError = null;
+                    accountDiscoveryPending = true;
+                    if (multiAccounts == null)
+                    {
+                        RestartMultiAccounts();
+                        if (multiAccounts == null && multiDiscoveryError == null)
+                            accountForm.SyncBindings(new ConnectedSlot[0], null);
+                    }
+                    else { multiAccounts.ReloadCandidates(); PublishAccountStatus(); }
+                };
                 RefreshConnectionForm();
                 accountForm.BindingInvalidated += delegate(string slot)
                 {
@@ -3367,10 +3423,13 @@ namespace QuotaTrayApp
             PublishAccountStatus();
         }
 
-        internal void ReportMultiDiscoveryFailure(bool runtimeUnavailable = false)
+        internal void ReportMultiDiscoveryFailure(bool runtimeUnavailable = false, string reason = null)
         {
             accountDiscoveryPending = false;
-            multiDiscoveryError = runtimeUnavailable ? "额度查询组件暂不可用，正在自动重试。" : "无法读取本地绑定，请手动刷新。";
+            multiDiscoveryError = runtimeUnavailable ? "额度查询组件暂不可用，正在自动重试。" :
+                reason == "storage_error" || reason == "unsafe_path" ? "本地绑定文件无法读取，请检查文件权限后重试。" :
+                reason == "busy" || reason == "account_busy" || reason == "store_busy" ? "本地绑定正在使用中，请稍后重试。" :
+                "无法读取本地绑定，请手动刷新。";
             PublishAccountStatus();
         }
 
@@ -5616,6 +5675,7 @@ namespace QuotaTrayApp
             if (disposing && !contextDisposed)
             {
                 contextDisposed = true;
+                if (feedbackDelivery != null) feedbackDelivery.Dispose();
                 StopDesktopUpdates();
                 try { if (accountForm != null && !accountForm.IsDisposed) accountForm.StopForExit(); } catch { }
                 try { if (multiAccounts != null) multiAccounts.Dispose(); } catch { }
