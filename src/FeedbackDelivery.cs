@@ -12,7 +12,8 @@ namespace QuotaTrayApp
 {
     internal sealed class FeedbackDelivery : IDisposable
     {
-        const int BodyLimit = 16384, IdSize = 16, OutLimit = 64, SignatureSize = 384;
+        internal const int BodyLimit = 16384;
+        const int IdSize = 16, OutLimit = 64, SignatureSize = 384;
         static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         static readonly byte[] Domain = Encoding.ASCII.GetBytes("QuotaFeedback/v1/");
         readonly object gate = new object();
@@ -24,6 +25,27 @@ namespace QuotaTrayApp
         bool pending;
         Thread sender;
         HttpWebRequest active;
+        internal Action<string,bool,string,long> RecordEvent;
+
+        // Keep this transport usable without the tray assembly. Never pass the report,
+        // a path, the endpoint, or the text of an exception to the journal.
+        void Report(string operation, Exception error, Stopwatch timer)
+        {
+            var record = RecordEvent;
+            if (record == null) return;
+            try
+            {
+                var network = error as WebException;
+                string code = network != null ? (network.Status == WebExceptionStatus.Timeout ? "timeout" :
+                    network.Status == WebExceptionStatus.ProtocolError ? "server_error" : "network_unavailable") :
+                    error is InvalidDataException || error is CryptographicException ? "verification_failed" :
+                    error is InvalidOperationException ? "busy" :
+                    error is ArgumentException ? "invalid_report" :
+                    operation == "send" || operation == "retry" ? "delivery_failed" : "storage_error";
+                record(operation, error == null, error == null ? null : code, timer.ElapsedMilliseconds);
+            }
+            catch (Exception) { } // Diagnostics must not affect delivery or retry.
+        }
 
         // Both fields come from the build, never from a downloaded or adjacent config.
         internal FeedbackDelivery(string root)
@@ -68,6 +90,13 @@ namespace QuotaTrayApp
 
         internal void Enqueue(string body)
         {
+            var timer = Stopwatch.StartNew();
+            try { EnqueueCore(body, timer); }
+            catch (Exception error) { Report("enqueue", error, timer); throw; }
+        }
+
+        void EnqueueCore(string body, Stopwatch timer)
+        {
             if (!CanSubmit) throw new InvalidOperationException();
             if (String.IsNullOrWhiteSpace(body) || body.Length > BodyLimit || Utf8.GetByteCount(body) > BodyLimit ||
                 Regex.IsMatch(body, @"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]"))
@@ -84,6 +113,7 @@ namespace QuotaTrayApp
                 Directory.CreateDirectory(parent);
                 Store(queue,Name(Hash(record)) + ".pending",record,OutLimit);
                 submitted.Restart();
+                Report("enqueue", null, timer);
                 pending = true;
                 Monitor.PulseAll(gate);
             }
@@ -206,8 +236,11 @@ namespace QuotaTrayApp
         void SendLoop()
         {
             int retry = 2000;
+            bool retrying = false;
             while (!stopped)
             {
+                var timer = Stopwatch.StartNew();
+                string operation = "queue";
                 try
                 {
                     if (Directory.Exists(queue))
@@ -221,25 +254,35 @@ namespace QuotaTrayApp
                             try
                             {
                                 record = ReadFile(path, IdSize + BodyLimit);
-                                if (record.Length <= IdSize || Path.GetFileName(path) != Name(Hash(record)) + ".pending") continue;
+                                if (record.Length <= IdSize || Path.GetFileName(path) != Name(Hash(record)) + ".pending")
+                                    throw new InvalidDataException();
                             }
-                            catch (IOException) { continue; }
-                            catch (UnauthorizedAccessException) { continue; }
+                            catch (InvalidDataException e) { Report("queue", e, timer); continue; }
+                            catch (IOException e) { Report("queue", e, timer); continue; }
+                            catch (UnauthorizedAccessException e) { Report("queue", e, timer); continue; }
+                            operation = retrying ? "retry" : "send";
+                            timer.Restart();
                             Send(record);
+                            Report(operation, null, timer);
+                            retrying = false;
+                            operation = "queue";
+                            timer.Restart();
                             CheckDirectory(queue);
                             if (Equal(record,ReadFile(path,record.Length))) File.Delete(path);
                             retry = 2000;
                             Pause(1000,false);
+                            timer.Restart();
                         }
                     }
                     Pause(30000,true);
                 }
                 catch (Exception error)
                 {
+                    if (stopped || error is ThreadAbortException) return;
+                    if (operation != "queue") retrying = true;
+                    Report(operation, error, timer);
 #if FEEDBACK_DELIVERY_TESTS
                     LastError = error;
-#else
-                    if (error is ThreadAbortException) return;
 #endif
                     Pause(retry,false);
                     retry = Math.Min(60000,retry * 2);

@@ -3082,9 +3082,10 @@ namespace QuotaTrayApp
             LoadDesktopIconState();
             if (!noDesktopTouch)
             {
-                Feedback = new FeedbackJournal(FeedbackJournal.Root);
+                Feedback = new FeedbackJournal(FeedbackJournal.Root, true);
                 Feedback.Record("startup", "", true, null);
                 feedbackDelivery = new FeedbackDelivery(FeedbackJournal.Root);
+                feedbackDelivery.RecordEvent = Feedback.RecordDelivery;
                 feedbackDelivery.Start();
                 RestartMultiAccounts();
             }

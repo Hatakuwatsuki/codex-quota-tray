@@ -225,9 +225,95 @@ function abandoned(owner) {
   // Legacy RPC owners with null childPid may already have spawned Codex.
   return LOCAL_COMMANDS.includes(owner.command);
 }
+// Legacy clients could crash between mkdir and publishing owner.json, or
+// between unlink and rmdir. A quiet interval merely filters new operations.
+// Reclaim only after checking the processes and re-reading the same objects.
+function lockSnapshot(dir) {
+  const names = fs.readdirSync(dir).sort();
+  if (names.length > 3 || names.some(n => !/^(?:owner\.json|cancel|owner-[a-f0-9]{48}\.tmp)$/.test(n))) return null;
+  const files = [dir,...names.map(n => path.join(dir,n))];
+  const stamp = [];
+  for (const file of files) {
+    const s = fs.lstatSync(assertPath(file),{bigint:true});
+    if (!(file === dir ? s.isDirectory() : s.isFile() && s.size <= 4096n && s.nlink === 1n) ||
+        !s.ino || !(s.birthtimeMs > 0n && s.mtimeMs > 0n) ||
+        s.birthtimeMs > Date.now()-3000 || s.mtimeMs > Date.now()-3000) return null;
+    stamp.push([path.basename(file),s.dev,s.ino,s.birthtimeNs,s.mtimeNs,s.ctimeNs,s.size].join(':'));
+  }
+  return {files,stamp:stamp.join('|')};
+}
+
+// Account workers run as node accounts.js. Their Codex child may outlive
+// them. Inspect only matching runtime names locally; emit no command lines.
+// Reading files with FileShare.None also protects a writer publishing a PID.
+const CHECK_IDLE = String.raw`
+$ErrorActionPreference='Stop'
+[Console]::InputEncoding=[Text.Encoding]::UTF8
+$data=ConvertFrom-Json ([Console]::In.ReadToEnd())
+if ([IO.DriveInfo]::new($data.drive).DriveType -ne 'Fixed') {exit 1}
+$filter=($data.names | ForEach-Object { "Name='$_'" }) -join ' OR '
+function AssertIdle {
+  $seen=$false
+  foreach ($p in (Get-CimInstance Win32_Process -Filter $filter -Property Name,ProcessId,CommandLine)) {
+    if ($p.ProcessId -eq $data.self) { $seen=$true; continue }
+    if (!$p.CommandLine -or $p.CommandLine -match '(?:^|[\\/"\s])accounts\.js"?\s+"?(?:query|login|confirm|bind-current|discover|cancel|unbind)(?:["\s]|$)' -or
+        ($p.CommandLine -match '\bapp-server\b' -and $p.CommandLine -match '--stdio' -and
+         $p.CommandLine -match 'model_provider|cli_auth_credentials_store')) {exit 1}
+  }
+  if (!$seen) {exit 1}
+}
+AssertIdle
+foreach ($file in $data.files) {
+  $stream=[IO.File]::Open($file,'Open','Read','None')
+  $stream.Dispose()
+}
+Start-Sleep -Milliseconds 150
+AssertIdle
+[Console]::Write('idle')
+`;
+function idleWorkers(files) {
+  const names = [...new Set(['node.exe','codex.exe',path.basename(process.execPath),
+    path.basename(process.env.CODEX_CLI_PATH || 'codex.exe')])];
+  if (names.some(n => !/^[a-z0-9_.-]+\.exe$/i.test(n))) return false;
+  const system = process.env.SystemRoot;
+  if (!system) return false;
+  const powershell = path.join(system,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  const input = JSON.stringify({self:process.pid,drive:files[0].slice(0,3),names,files:files.slice(1)});
+  const result = childProcess.spawnSync(powershell,['-NoLogo','-NoProfile','-NonInteractive','-Command',CHECK_IDLE],
+    {input,encoding:'utf8',windowsHide:true,timeout:8000,maxBuffer:4096});
+  return !result.error && result.status === 0 && result.stdout === 'idle';
+}
+function isolateUnowned(dir) {
+  if (process.platform !== 'win32' || !/^[a-z]:[\\]/i.test(dir)) return false;
+  try {
+    const first = lockSnapshot(dir);
+    if (!first) return false;
+    rejectWindowsReparse(first.files);
+    for (const file of first.files.slice(1)) {
+      // A truncated/legacy owner may still have trustworthy live PID hints.
+      const raw = fs.readFileSync(file,'utf8');
+      for (const match of raw.matchAll(/"(?:pid|childPid)"\s*:\s*"?(\d+)/gi)) {
+        if (processStatus(Number(match[1])) !== 'dead') return false;
+      }
+    }
+    if (!idleWorkers(first.files)) return false;
+    const id = crypto.createHash('sha256').update(first.stamp).digest('hex').slice(0,48);
+    const target = assertPath(path.join(path.dirname(dir),'.lock-stale-' + id));
+    if (fs.existsSync(target)) return false;
+    const second = lockSnapshot(dir);
+    if (!second || first.stamp !== second.stamp) return false;
+    fs.renameSync(dir,target);
+    return true;
+  } catch (_) { return false; }
+}
 function isolateAbandoned(dir) {
   const first = readLockOwner(dir);
-  if (!abandoned(first)) fail('busy');
+  if (!abandoned(first)) {
+    const legacy = first && first.format === undefined && first.childPid === null && RPC_COMMANDS.includes(first.command) &&
+      processStatus(first.pid) === 'dead' && noRemainingChild(first.pid);
+    if ((!first || legacy) && isolateUnowned(dir)) return;
+    fail('busy');
+  }
   const second = readLockOwner(dir);
   if (JSON.stringify(first) !== JSON.stringify(second) || !abandoned(second)) fail('busy');
   // The nonempty destination is permanent and unique per owner. A delayed
@@ -268,8 +354,7 @@ function acquire(root,command,slot) {
   const dir = path.join(root,'.lock');
   const lock = publishLock(dir,command,slot);
   if (lock) return lock;
-  // Retain interop with the old recovery guard. Only our own identified,
-  // dead guards may be isolated, never an empty legacy guard.
+  // A legacy recovery guard must pass the same checks as the primary lock.
   const guardDir = path.join(root,'.lock-recovery');
   let guard = publishLock(guardDir,'recover');
   if (!guard) {

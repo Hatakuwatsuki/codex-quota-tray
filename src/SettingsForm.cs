@@ -145,17 +145,17 @@ namespace QuotaTrayApp
             { "程序与快捷方式", new string[] { "アプリとショートカット", "App & shortcuts" } },
             { "问题反馈", new string[] { "問題の報告", "Report a problem" } },
             { "请勿填写密码、验证码或密钥。", new string[] { "パスワード、認証コード、API キーは入力しないでください。", "Leave out passwords, verification codes and API keys." } },
-            { "文件仅保存在本机。请核对预览，确认后自行分享。", new string[] { "この PC にのみ保存します。内容を確認し、ご自身で共有してください。", "The file stays on this PC. Review it before sharing it yourself." } },
-            { "问题描述（最多 2000 字，留空仅附日志）", new string[] { "問題の説明（2000 文字まで、空欄の場合はログのみ）", "Description (2000 characters max, leave blank for logs only)" } },
+            { "文件仅保存在本机。请核对预览，确认后自行分享。", new string[] { "この PC にのみ保存します。内容を確認し、ご自身で共有してください。", "Saved on this PC. Check before sharing." } },
+            { "问题描述", new string[] { "問題の説明", "Description" } },
+            { "选填", new string[] { "任意", "Optional" } },
             { "已达 2000 字上限，请核对预览。", new string[] { "2000 文字に達しました。プレビューをご確認ください。", "2000-character limit reached. Please check the preview." } },
-            { "脱敏后全文预览", new string[] { "個人情報を伏せた全文プレビュー", "Full preview after redaction" } },
+            { "报告预览", new string[] { "レポートのプレビュー", "Report preview" } },
+            { "已自动脱敏，请核对内容", new string[] { "個人情報のマスクを確認してください", "Review the redacted text" } },
             { "保存为文本…", new string[] { "テキストで保存…", "Save as text…" } },
             { "发送反馈", new string[] { "報告を送信", "Send feedback" } },
-            { "点击“发送反馈”将报告发给开发者。离线时保存在本机，自动重试。", new string[] { "開発者に送信します。オフラインなら保存し、自動で再送します。", "Send to the developer. Offline reports queue and retry." } },
-            { "也可以只保存文件，核对后自行分享。", new string[] { "ファイルを保存し、内容を確認してご自身で共有することもできます。", "You can also save a file to review and share yourself." } },
+            { "发给开发者，离线暂存并自动重试。", new string[] { "開発者に送信。オフライン時は自動再送。", "Send to the developer. Offline reports are saved and retried." } },
             { "无法提交反馈，请稍后重试。", new string[] { "送信できません。後でもう一度お試しください。", "Could not submit feedback. Try again later." } },
             { "已提交此反馈。", new string[] { "この内容は送信手続き済みです。", "This feedback has already been submitted." } },
-            { "关闭窗口", new string[] { "閉じる", "Close" } },
             { "文本文件", new string[] { "テキスト ファイル", "Text files" } },
             { "无法生成预览，请重试。", new string[] { "プレビューを作成できません。再試行してください。", "Preview unavailable. Try again." } },
             { "保存失败，请换个位置重试。", new string[] { "保存できません。別の場所をお試しください。", "Could not save. Try another location." } },
@@ -699,17 +699,23 @@ namespace QuotaTrayApp
                         if (row != null)
                         {
                             row.MaximumSize = new Size(innerWidth, 0);
-                            if (row.Name == "general-actions")
+                            if (row.Name == "general-actions" && row.Controls.Count == 2)
                             {
-                                // Let long shortcut labels use more space before wrapping the row.
-                                Control shortcut = row.Controls[0], feedback = row.Controls[1], exit = row.Controls[2];
-                                const TextFormatFlags labelFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
-                                int compact = Math.Max(TextRenderer.MeasureText(exit.Text, Font, Size.Empty, labelFlags).Width,
-                                    TextRenderer.MeasureText(feedback.Text, Font, Size.Empty, labelFlags).Width) + S(42);
-                                int captionWidth = TextRenderer.MeasureText(shortcut.Text, Font, Size.Empty, labelFlags).Width;
-                                shortcut.Width = Math.Min(captionWidth + S(58), Math.Max(captionWidth + S(42), innerWidth - 2 * (compact + LayoutGap)));
-                                int remaining = (innerWidth - shortcut.Width - 2 * LayoutGap) / 2;
-                                exit.Width = feedback.Width = Math.Min(shortcut.Width, Math.Max(remaining, compact));
+                                Control shortcut = row.Controls[0], exit = row.Controls[1];
+                                int minimum = TextRenderer.MeasureText(shortcut.Text, Font, Size.Empty,
+                                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width + S(44);
+                                int preferred = TextRenderer.MeasureText(shortcut.Text, Font).Width + S(58);
+                                shortcut.Width = Math.Max(minimum, Math.Min(preferred, (innerWidth - LayoutGap) / 2));
+                                int exitMin = TextRenderer.MeasureText(exit.Text, Font).Width + S(52);
+                                exit.Width = Math.Min(shortcut.Width, Math.Max(exitMin, innerWidth - LayoutGap - shortcut.Width));
+                            }
+                            if (row.Name == "update-actions" && row.Controls.ContainsKey("feedback"))
+                            {
+                                Control entry = row.Controls["feedback"], auto = row.Controls["auto-update"];
+                                int left = checkUpdateButton.Width + checkUpdateButton.Margin.Right + auto.GetPreferredSize(Size.Empty).Width;
+                                int gap = innerWidth - left - entry.Width;
+                                entry.Margin = gap >= LayoutGap ? new Padding(gap, 0, 0, 0)
+                                    : new Padding(Math.Max(0, innerWidth - entry.Width), LayoutGap, 0, 0);
                             }
                             if (row.Name == "global-level-actions")
                             {
@@ -2148,22 +2154,10 @@ namespace QuotaTrayApp
             shortcut.IconKind = "shortcut"; shortcut.CenterIconGroup = true;
             UiButton exit = (UiButton)Button("退出程序", false, delegate { Call(actions.Exit); });
             exit.Danger = true; exit.IconKind = "exit"; exit.CenterIconGroup = true;
+            buttons.Name = "general-actions";
             buttons.Controls.Add(shortcut);
-            if (actions.FeedbackSnapshot != null || actions.FeedbackReport != null)
-            {
-                UiButton feedback = (UiButton)Button("问题反馈", false, delegate
-                {
-                    Func<string,string> render;
-                    try { render = actions.FeedbackSnapshot != null ? actions.FeedbackSnapshot() : actions.FeedbackReport; }
-                    catch (Exception) { render = null; }
-                    FeedbackForm.ShowFor(this, render, actions.SubmitFeedback);
-                });
-                feedback.IconKind = "feedback";
-                feedback.CenterIconGroup = true;
-                feedback.Name = "feedback";
-                buttons.Name = "general-actions";
-                buttons.Controls.Add(feedback);
-            }
+            var feedback = FeedbackButton();
+            if (actions.CheckUpdate == null && feedback != null) buttons.Controls.Add(feedback);
             buttons.Controls.Add(exit);
             EqualizeActions(buttons);
             inner.Controls.Add(buttons);
@@ -2208,6 +2202,7 @@ namespace QuotaTrayApp
                 };
                 updateRow.Controls.Add(checkUpdateButton);
                 updateRow.Controls.Add(autoUpdate);
+                if (feedback != null) updateRow.Controls.Add(feedback);
                 inner.Controls.Add(updateRow);
                 inner.Controls.Add(autoUpdateError);
                 updateMessage = HelpText("", "update-status");
@@ -2282,6 +2277,23 @@ namespace QuotaTrayApp
             UiTheme.Apply(updateMessage);
             ResizeCards();
         }
+        private UiButton FeedbackButton()
+        {
+            if (actions.FeedbackSnapshot == null && actions.FeedbackReport == null) return null;
+            UiButton entry = (UiButton)Button("问题反馈", true, delegate
+            {
+                Func<string,string> render;
+                try { render = actions.FeedbackSnapshot != null ? actions.FeedbackSnapshot() : actions.FeedbackReport; }
+                catch (Exception) { render = null; }
+                FeedbackForm.ShowFor(this, render, actions.SubmitFeedback);
+            });
+            entry.Name = "feedback";
+            entry.IconKind = "feedback";
+            entry.CenterIconGroup = true;
+            entry.Width = Math.Max(S(112), TextRenderer.MeasureText(entry.Text, Font).Width + S(52));
+            return entry;
+        }
+
         private void EqualizeActions(FlowLayoutPanel row, int horizontalPadding = 32)
         {
             var buttons = row.Controls.Cast<Button>().ToList();
@@ -2391,8 +2403,8 @@ namespace QuotaTrayApp
         private readonly Func<string,string> report, submit;
         private readonly Dictionary<string,string> submitted = new Dictionary<string,string>(StringComparer.Ordinal);
         private readonly UiLabel notice = new UiLabel(), status = new UiLabel();
-        private readonly AlphaTextBox description = new AlphaTextBox(), preview = new AlphaTextBox();
-        private readonly UiButton save = new UiButton(), close = new UiButton();
+        private readonly ReportEditor description = new ReportEditor(), preview = new ReportEditor();
+        private readonly UiButton save = new UiButton();
         private readonly UiButton send;
         private string body;
         private bool submitting;
@@ -2423,13 +2435,15 @@ namespace QuotaTrayApp
             notice.Name = "feedback-notice";
             notice.WrapText = status.WrapText = true;
             notice.UseMnemonic = status.UseMnemonic = false;
-            notice.Text = T("请勿填写密码、验证码或密钥。") + (submit == null
-                ? "\n" + T("文件仅保存在本机。请核对预览，确认后自行分享。")
-                : "\n" + T("点击“发送反馈”将报告发给开发者。离线时保存在本机，自动重试。") + "\n" + T("也可以只保存文件，核对后自行分享。"));
+            notice.Text = submit == null ? T("文件仅保存在本机。请核对预览，确认后自行分享。")
+                : T("发给开发者，离线暂存并自动重试。");
+            notice.TextAlign = ContentAlignment.MiddleLeft;
             Controls.Add(notice);
-            AddEditor(description, "feedback-description", T("问题描述（最多 2000 字，留空仅附日志）"), 0);
+            AddEditor(description, "feedback-description", T("问题描述"), 0);
             description.MaxLength = 2000;
-            AddEditor(preview, "feedback-preview", T("脱敏后全文预览"), 1);
+            description.AccessibleDescription = T("选填") + " · " + T("请勿填写密码、验证码或密钥。");
+            AddEditor(preview, "feedback-preview", T("报告预览"), 1);
+            preview.Card.Note = T("已自动脱敏，请核对内容");
             status.Name = "feedback-status";
             status.AccessibleRole = AccessibleRole.StatusBar;
             status.TextAlign = ContentAlignment.MiddleLeft;
@@ -2446,84 +2460,172 @@ namespace QuotaTrayApp
                 send.Click += delegate { SubmitReport(); };
                 Controls.Add(send);
             }
-            close.Name = "feedback-close";
-            close.Text = T("关闭窗口");
-            close.TabIndex = 4;
-            close.Click += delegate { Close(); };
-            Controls.Add(close);
-            CancelButton = close;
-            SizeChanged += delegate { Arrange(); };
+            ClientSizeChanged += delegate { Arrange(); };
+            Layout += delegate { if (TitleBar.Width != ClientSize.Width) TitleBar.Width = ClientSize.Width; };
             description.TextChanged += delegate { UpdatePreview(); };
+            description.Hint = T("请勿填写密码、验证码或密钥。");
             Shown += delegate { Arrange(); description.Focus(); };
             UiTheme.Hook(this);
             UpdatePreview();
         }
 
-        private sealed class EditorCard : UiCard
+        protected override bool ProcessDialogKey(Keys keyData)
         {
-            protected override Color BorderColor { get { return ContainsFocus ? UiTheme.Accent : base.BorderColor; } }
+            if (keyData != Keys.Escape) return base.ProcessDialogKey(keyData);
+            Close();
+            return true;
         }
 
-        private void AddEditor(TextBox editor, string name, string caption, int order)
+        private sealed class EditorCard : UiCard
         {
-            var card = new EditorCard { Text = caption, TabIndex = order };
+            private string note;
+            internal string Note { set { if (note != value) { note = value; Invalidate(); } } }
+            protected override Color BorderColor { get { return ContainsFocus ? UiTheme.Accent : base.BorderColor; } }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                float scale = UiTheme.DpiScaleOf(this);
+                int inset = UiTheme.S(14, scale);
+                UiTheme.DrawText(this, e.Graphics, note, Font,
+                    new Rectangle(inset, inset, Width - 2 * inset, UiTheme.S(28, scale)),
+                    SystemInformation.HighContrast ? SystemColors.WindowText : UiTheme.Muted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+        }
+
+        // Keep EDIT in charge of selection, IME and wrapping. The shared rail mirrors its
+        // physical (wrapped) lines, including scrolling caused by typing or selection.
+        private sealed class ReportEditor : AlphaTextBox
+        {
+            [DllImport("user32.dll")] private static extern int SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+            private const int EM_GETLINECOUNT = 0xBA, EM_GETFIRSTVISIBLELINE = 0xCE, EM_LINESCROLL = 0xB6;
+            internal readonly EditorCard Card = new EditorCard();
+            internal readonly UiScrollBar Rail = new UiScrollBar();
+            internal string Hint;
+            private int rows = 1, wheel, lastTop = -1, lastTotal, lastRows;
+
+            internal ReportEditor()
+            {
+                Rail.Scrolled += value => ScrollLines((int)Math.Round(value) - Read(EM_GETFIRSTVISIBLELINE));
+                Rail.WheelDelta += Wheel;
+            }
+
+            private int Read(int msg) { return SendMessage(Handle, msg, IntPtr.Zero, IntPtr.Zero); }
+
+            private void ScrollLines(int lines)
+            {
+                if (lines == 0 || !IsHandleCreated) return;
+                SendMessage(Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)lines);
+                SyncRail();
+            }
+
+            private void Wheel(int delta)
+            {
+                int step = SystemInformation.MouseWheelScrollLines;
+                wheel += delta;
+                int ticks = wheel / 120;
+                wheel %= 120;
+                ScrollLines(-ticks * (step < 0 ? rows : Math.Min(step, rows)));
+            }
+
+            internal void Fit(int x, int y, int width, int room)
+            {
+                int line = TextRenderer.MeasureText("Ag", Font, Size.Empty, TextFormatFlags.NoPadding).Height;
+                if (IsHandleCreated && TextLength > 1)
+                {
+                    int second = GetFirstCharIndexFromLine(1);
+                    if (second > 0 && second < TextLength)
+                    {
+                        int advance = GetPositionFromCharIndex(second).Y - GetPositionFromCharIndex(0).Y;
+                        if (advance > line / 2 && advance < line * 2) line = advance;
+                    }
+                }
+                rows = Math.Max(1, room / line);
+                SetBounds(x, y, width, Math.Min(room, rows * line));
+                SyncRail();
+            }
+
+            private void SyncRail()
+            {
+                if (!IsHandleCreated || IsDisposed || Rail.IsDisposed) return;
+                int top = Read(EM_GETFIRSTVISIBLELINE), total = Read(EM_GETLINECOUNT);
+                if (top == lastTop && total == lastTotal && rows == lastRows) return;
+                lastTop = top; lastTotal = total; lastRows = rows;
+                Rail.Visible = total > rows;
+                Rail.UpdateMetrics(rows, total, top, 0, total - rows);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                const int WM_PAINT = 15, WM_PRINTCLIENT = 0x318, WM_MOUSEWHEEL = 0x20A;
+                if (m.Msg == WM_MOUSEWHEEL) { Wheel((short)(m.WParam.ToInt64() >> 16)); return; }
+                base.WndProc(ref m);
+                if (m.Msg != WM_PAINT && m.Msg != WM_PRINTCLIENT) return;
+                if (m.Msg == WM_PAINT) SyncRail();
+                if (TextLength != 0 || String.IsNullOrEmpty(Hint) || (m.Msg == WM_PRINTCLIENT && m.WParam == IntPtr.Zero)) return;
+                using (Graphics g = m.Msg == WM_PRINTCLIENT ? Graphics.FromHdc(m.WParam) : CreateGraphics())
+                    TextRenderer.DrawText(g, Hint, Font, ClientRectangle,
+                        SystemInformation.HighContrast ? SystemColors.GrayText : UiTheme.Muted,
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private void AddEditor(ReportEditor editor, string name, string caption, int order)
+        {
+            EditorCard card = editor.Card;
+            card.Text = caption;
+            card.TabIndex = order;
             editor.Name = name;
             editor.AccessibleName = caption;
             editor.Multiline = editor.AcceptsReturn = true;
             editor.ReadOnly = editor == preview;
             editor.MaxLength = 0;
             editor.BorderStyle = BorderStyle.None;
-            editor.ScrollBars = ScrollBars.Vertical;
-            editor.HandleCreated += delegate { UiTheme.Apply(editor); };
+            editor.ScrollBars = ScrollBars.None;
             editor.GotFocus += delegate { card.Invalidate(); };
             editor.LostFocus += delegate { card.Invalidate(); };
             editor.KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyData == (Keys.Control | Keys.A)) { editor.SelectAll(); e.SuppressKeyPress = true; }
             };
+            editor.Rail.Name = name + "-scroll";
+            editor.Rail.AccessibleName = caption;
             card.Controls.Add(editor);
+            card.Controls.Add(editor.Rail);
             Controls.Add(card);
         }
 
         private void Arrange()
         {
             int pad = S(16), gap = S(10), width = ClientSize.Width - 2 * pad;
-            int y = ScaledCaptionHeight + S(4);
-            int height = notice.GetPreferredSize(new Size(width - S(8), 0)).Height + S(4);
-            notice.SetBounds(pad, y, width, height);
-            y += height + gap;
-            int bottom = ClientSize.Height - pad - S(33);
-            int buttonWidth = Math.Min(S(154), (width - 2 * gap) / 3);
-            int x = ClientSize.Width - pad - buttonWidth;
-            close.SetBounds(x, bottom, buttonWidth, S(33));
-            if (send != null) send.SetBounds(x -= buttonWidth + gap, bottom, buttonWidth, S(33));
-            save.SetBounds(x - buttonWidth - gap, bottom, buttonWidth, S(33));
+            // The non-client resize pass can still report the previous frame width.
+            TitleBar.SetBounds(0, 0, ClientSize.Width, ScaledCaptionHeight);
+            int y = ScaledCaptionHeight + S(6);
+            int buttonWidth = language == "en" ? S(132) : S(120), buttonHeight = S(33);
+            int left = ClientSize.Width - pad - (send == null ? buttonWidth : 2 * buttonWidth + gap);
+            int noteWidth = left - pad - gap;
+            int noteHeight = notice.GetPreferredSize(new Size(noteWidth - S(8), 0)).Height + S(4);
+            int footerHeight = Math.Max(buttonHeight, noteHeight);
+            int footer = ClientSize.Height - pad - footerHeight;
+            int bottom = footer + (footerHeight - buttonHeight) / 2;
+            notice.SetBounds(pad, footer, noteWidth, footerHeight);
+            save.SetBounds(left, bottom, buttonWidth, buttonHeight);
+            if (send != null) send.SetBounds(left + buttonWidth + gap, bottom, buttonWidth, buttonHeight);
             int statusHeight = String.IsNullOrEmpty(status.Text) ? 0 :
                 Math.Min(S(70), status.GetPreferredSize(new Size(width - S(8), 0)).Height + S(6));
-            status.SetBounds(pad, bottom - gap - statusHeight, width, statusHeight);
-            int available = status.Top - y - gap * 2;
-            int first = Math.Max(S(118), Math.Min(S(140), available / 3));
+            status.SetBounds(pad, footer - gap - statusHeight, width, statusHeight);
+            int available = status.Top - y - gap - (statusHeight == 0 ? 0 : gap);
+            int first = Math.Max(S(118), Math.Min(S(144), available / 3));
             PlaceEditor(description, pad, y, width, first);
             PlaceEditor(preview, pad, y + first + gap, width, available - first);
         }
 
-        private void PlaceEditor(TextBox editor, int left, int top, int width, int height)
+        private void PlaceEditor(ReportEditor editor, int left, int top, int width, int height)
         {
-            editor.Parent.SetBounds(left, top, width, height);
-            int room = Math.Max(1, height - S(54));
-            int line = TextRenderer.MeasureText("Ag", editor.Font, Size.Empty, TextFormatFlags.NoPadding).Height;
-            // The native edit control's line advance can differ from the measured glyph height at fractional DPI.
-            if (editor.IsHandleCreated && editor.TextLength > 1)
-            {
-                int second = editor.GetFirstCharIndexFromLine(1);
-                if (second > 0 && second < editor.TextLength)
-                {
-                    int step = editor.GetPositionFromCharIndex(second).Y - editor.GetPositionFromCharIndex(0).Y;
-                    if (step > line / 2 && step < line * 2) line = step;
-                }
-            }
-            int lines = Math.Max(1, room / line);
-            editor.SetBounds(S(14), S(42), width - 2 * S(14), Math.Min(room, lines * line));
+            editor.Card.SetBounds(left, top, width, height);
+            int room = Math.Max(1, height - S(58));
+            editor.Fit(S(11), S(46), width - S(39), room);
+            editor.Rail.SetBounds(width - S(22), S(44), S(14), editor.Height + S(4));
         }
 
         private void Status(string text, bool error)
@@ -2537,6 +2639,7 @@ namespace QuotaTrayApp
 
         private void UpdatePreview()
         {
+            description.Card.Note = T("选填") + "   " + description.TextLength + " / " + description.MaxLength;
             body = null;
             try
             {
@@ -3127,7 +3230,7 @@ namespace QuotaTrayApp
             if (root.Name == "account-number") root.ForeColor = AccountColor(root.Tag as string);
             if (root.Name == "account-status-warning" || root.Name == "notify-sound-error") root.ForeColor = WarningText;
             if (IsVersionText(root)) root.ForeColor = Dark ? Color.FromArgb(142, 146, 149) : Color.FromArgb(92, 102, 108);
-            if (root.Name == "quota-error" || root.Name == "display-error" || root.Name == "feedback-status")
+            if (root.Name == "quota-error" || root.Name == "display-error" || root.Name == "feedback-status" || root.Name == "feedback-notice")
                 root.ForeColor = Object.Equals(root.Tag, true) ? WarningText : (glass ? GlassMuted : Muted);
             if (root.Name == "theme-error" || root.Name == "language-error" || root.Name == "auto-start-error" || root.Name == "auto-update-error")
                 root.ForeColor = WarningText;
@@ -3147,7 +3250,7 @@ namespace QuotaTrayApp
             if (root.Name == "reset-credits-line")
                 root.ForeColor = root.Tag is bool && (bool)root.Tag ? WarningText : Accent;
             foreach (Control child in root.Controls) Apply(child);
-            if (root.IsHandleCreated && (root is ScrollableControl || (root is TextBox && root.FindForm() is FeedbackForm)))
+            if (root.IsHandleCreated && root is ScrollableControl)
             {
                 try { SetWindowTheme(root.Handle,Dark ? "DarkMode_Explorer" : "Explorer",null); } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
             }
@@ -3766,7 +3869,7 @@ namespace QuotaTrayApp
             finally { e.Graphics.PixelOffsetMode = previousOffset; }
         }
     }
-    internal sealed class AlphaTextBox : TextBox
+    internal class AlphaTextBox : TextBox
     {
         [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
         private bool painting;

@@ -41,14 +41,16 @@ namespace QuotaTrayApp
 
                         Version previous = ReadVersion(target);
                         if (previous == null) throw new IOException("The target executable changed during update.");
-                        if (incoming <= previous)
+                        bool patch = incoming == previous && IsOriginalBuild(target, previous);
+                        if (incoming < previous || (incoming == previous && !patch))
                         {
                             StartTarget(target, "--settings");
                             return true;
                         }
 
                         using (Process running = FindRunning(target))
-                            Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }));
+                            Replace(running, source, target, previous, Program.SettingsRequestName(new[] { "--exit" }),
+                                sameVersionPatch: patch);
                         return true;
                     }
                 }
@@ -64,6 +66,17 @@ namespace QuotaTrayApp
                 }
                 finally { guard.ReleaseMutex(); }
             }
+        }
+
+        // A manual download can replace only the initial public 1.9.76.0 binary.
+        // Automatic updates, locally built copies and newer versions keep their normal rules.
+        internal static bool IsOriginalBuild(string path, Version version)
+        {
+            if (version != new Version(1, 9, 76, 0) || ReadVersion(path) != version) return false;
+            using (var file = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+                return file.Length == 4055552 && BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "") ==
+                    "D734147033F1CF685B43CFF758F97B3023BB5C804621AE90A76B41D8B6EAD76B";
         }
 
         internal static bool IsReleaseName(string name, Version version)
@@ -313,7 +326,8 @@ namespace QuotaTrayApp
         }
 
         internal static bool Replace(Process process, string source, string target, Version previous, string exitSignal,
-            Action beforeRestart = null, ReleaseAsset expected = null, Action onRollback = null, string silentToken = null)
+            Action beforeRestart = null, ReleaseAsset expected = null, Action onRollback = null, string silentToken = null,
+            bool sameVersionPatch = false)
         {
             string pending = target + "." + Guid.NewGuid().ToString("N") + ".update";
             string backup = pending + ".backup";
@@ -332,8 +346,10 @@ namespace QuotaTrayApp
                         if (incoming != expected.Version)
                             throw new InvalidDataException("The staged EXE version does not match the release.");
                     }
+                    if (sameVersionPatch && (incoming != previous || !IsOriginalBuild(target, previous)))
+                        throw new IOException("The original installation changed before patching.");
                     if (!StopTarget(process, previous, exitSignal, silentToken, ref requestedExit)) return false;
-                    if (ReadVersion(target) != previous)
+                    if (ReadVersion(target) != previous || (sameVersionPatch && !IsOriginalBuild(target, previous)))
                         throw new IOException("The target executable changed during update.");
                 }
                 File.Replace(pending, target, backup);

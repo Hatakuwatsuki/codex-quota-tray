@@ -808,6 +808,7 @@ namespace QuotaTrayApp
             }
             if (queryRuntime == null && NeedsQueryHelper(command) && (String.IsNullOrEmpty(codexExe) || !File.Exists(codexExe)))
             {
+                if (Feedback != null) Feedback.Record(command, index < 0 ? "" : SlotNames[index], false, "missing_environment", 0, "prepare");
                 status.Text = ConnectionError("missing_environment");
                 UpdateButtons();
                 return;
@@ -830,17 +831,28 @@ namespace QuotaTrayApp
             long previousConfirmation = command == "confirm" ? slots[index].confirmedAt : 0;
             ThreadPool.QueueUserWorkItem(delegate
             {
+                var timer = Stopwatch.StartNew();
                 ConnectionReply result = verifyWrite && expectedBindingKey == null ? Failure("identity_mismatch") : Execute(command, slot);
                 if (command == "confirm" && operationStarted && !result.ok &&
                     (result.code == "cancelled" || result.code == "timeout" || result.code == "client_error"))
+                {
+                    if (Feedback != null) Feedback.Record("confirm-attempt", slot, false, result.code, timer.ElapsedMilliseconds);
                     result = RecoverConfirmation(result, slot, expected, previousConfirmation);
-                if (Feedback != null) Feedback.Record(command, slot, result.ok, result.code);
+                }
+                if (result.ok && (command == "confirm" || command == "query") && !SameIdentity(expected, result.identity))
+                    result = Failure("identity_mismatch");
+                if (result.ok && command == "query" && !ValidWindow(result.primary) && !ValidWindow(result.secondary))
+                    result = Failure("no_quota_data");
+                if (Feedback != null)
+                {
+                    if (command == "list") Feedback.RecordList(result, timer.ElapsedMilliseconds);
+                    else Feedback.Record(command, slot, result.ok, result.code, timer.ElapsedMilliseconds,
+                        result.failedPhase, command == "query" ? "manual" : null);
+                }
                 Post(delegate
                 {
                     busy = false;
                     listingAccounts = false;
-                    if (result.ok && (command == "confirm" || command == "query") && !SameIdentity(expected, result.identity))
-                        result = Failure("identity_mismatch");
                     if (!readOnlyOperation && operationStarted && (result.ok || result.code == "timeout" ||
                         result.code == "cancelled" || result.code == "client_error" || result.code == "identity_mismatch"))
                         BindingListDirty = true;
@@ -861,8 +873,6 @@ namespace QuotaTrayApp
                         return;
                     }
                     if (cancellationRequested) result = Failure("cancelled");
-                    if (result.ok && command == "query" && !ValidWindow(result.primary) && !ValidWindow(result.secondary))
-                        result = Failure("no_quota_data");
                     if (!result.ok)
                     {
                         if (command == "query")

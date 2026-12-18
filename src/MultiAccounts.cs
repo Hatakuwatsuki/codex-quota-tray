@@ -828,12 +828,14 @@ namespace QuotaTrayApp
                 }
                 if (list)
                 {
-                    TimeSpan ignored;
+                    TimeSpan ignored, began = pollClock.Elapsed;
                     ConnectionReply reply = Execute("list", "", false, out ignored);
-                    if (host != null && host.Feedback != null) host.Feedback.Record("list", "", reply.ok, reply.code);
+                    TimeSpan elapsed = pollClock.Elapsed - began;
                     lock (gate)
                     {
                         if (stopped || gen != generation) continue;
+                        if (host != null && host.Feedback != null)
+                            host.Feedback.RecordList(reply, (long)elapsed.TotalMilliseconds);
                         int retrySeconds = reply.ok ? 0 : BindingDiscoveryRetrySeconds(reply.code, listRetries);
                         if (retrySeconds > 0)
                         {
@@ -851,9 +853,8 @@ namespace QuotaTrayApp
                 }
                 else if (candidate != null)
                 {
-                    TimeSpan started;
+                    TimeSpan started, began = pollClock.Elapsed;
                     ConnectionReply reply = Execute("query", account.slot, includeDetails, out started);
-                    if (host != null && host.Feedback != null) host.Feedback.Record("query", account.slot, reply.ok, reply.code);
                     TimeSpan finished = pollClock.Elapsed;
                     DateTime completedUtc = DateTime.UtcNow;
                     if (reply.ok)
@@ -874,6 +875,7 @@ namespace QuotaTrayApp
                             candidate.CadenceNetworkLoss = lastNetworkLoss;
                         }
                         int interval = PollCadencePolicy.NormalSeconds;
+                        bool hasCurrentWindow = false;
                         if (reply.ok)
                         {
                             DateTime sampledUtc = QuotaSampleUtc(reply.at, completedUtc);
@@ -881,7 +883,8 @@ namespace QuotaTrayApp
                             WindowInfo shortWindow = WindowExpired(reply.primary, sampledUtc) ? null : reply.primary;
                             WindowInfo longWindow = WindowExpired(reply.secondary, sampledUtc) ? null : reply.secondary;
                             // Missing reads are not samples. Only a different binding invalidates the history.
-                            if (shortWindow != null || longWindow != null)
+                            hasCurrentWindow = shortWindow != null || longWindow != null;
+                            if (hasCurrentWindow)
                                 interval = candidate.Cadence.RecordSample(shortWindow, longWindow, finished);
                             else candidate.Cadence.Interrupt();
                         }
@@ -890,6 +893,12 @@ namespace QuotaTrayApp
                         else if (reply.code != "cancelled") candidate.Cadence.Interrupt();
                         PollQueryOutcome outcome = QueryOutcome(reply, beganOffline || lastNetworkLoss != networkLossSequence,
                             beganOffline && networkUnavailable);
+                        if (host != null && host.Feedback != null)
+                            host.Feedback.Record("query", account.slot, reply.ok && hasCurrentWindow,
+                                reply.ok ? "window_expired" : outcome == PollQueryOutcome.NetworkUnavailable ?
+                                    "network_unavailable" : reply.code,
+                                (long)(finished - began).TotalMilliseconds, SafeQueryPhase(reply.failedPhase),
+                                query.manualAtStart ? "manual" : "auto");
                         requestBudget.Record(started, finished, PollCadencePolicy.FastSeconds, outcome);
                         candidate.Schedule.Record(started, finished, interval, outcome);
                         query.reply = reply;
@@ -1704,7 +1713,7 @@ namespace QuotaTrayApp
             return true;
         }
 
-        private static string SafeQueryPhase(string phase)
+        internal static string SafeQueryPhase(string phase)
         {
             switch (phase)
             {
