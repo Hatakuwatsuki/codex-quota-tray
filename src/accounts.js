@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const childProcess = require('node:child_process');
+const { StringDecoder } = require('node:string_decoder');
 const SLOTS = ['a','b','c','d','e'];
 
 const ERRORS = {
@@ -396,6 +397,7 @@ function isolatedEnv(home) {
 class Rpc {
   constructor(exe,home,spawn,abort,currentSource) {
     this.pending = new Map(); this.notices = []; this.next = 1; this.buffer = ''; this.outputBytes = 0; this.processExited = false;
+    this.decoder = new StringDecoder('utf8');
     const args = currentSource ? ['-c','model_provider="openai"','app-server','--stdio'] : ['-c','cli_auth_credentials_store="keyring"','-c','model_provider="openai"','app-server','--stdio'];
     this.proc = spawn(exe,args,{cwd:home,env:isolatedEnv(home),stdio:['pipe','pipe','pipe'],windowsHide:true});
     this.exit = new Promise(resolve => {
@@ -422,12 +424,17 @@ class Rpc {
   stop(code) { this.failure = this.failure || code; for (const p of this.pending.values()) p.reject(new SafeError(this.failure,undefined,p.method)); this.pending.clear(); if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.reject(new SafeError(this.failure)); } }
   data(chunk) {
     if (this.failure) return;
-    this.outputBytes += chunk.length;
+    this.outputBytes += Buffer.byteLength(chunk);
     if (this.outputBytes > 4194304) return this.stop('invalid_response');
-    this.buffer += chunk.toString('utf8');
-    if (this.buffer.length > 1048576) return this.stop('invalid_response');
-    let i; while ((i = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0,i); this.buffer = this.buffer.slice(i+1);
+    // Byte boundaries need not be character or line boundaries. Only the
+    // unfinished line carries over; a single read may contain many valid lines.
+    const text = this.decoder.write(chunk);
+    let start = 0, end;
+    while ((end = text.indexOf('\n',start)) >= 0) {
+      if (this.buffer.length + end - start > 1048576) return this.stop('invalid_response');
+      const line = this.buffer + text.slice(start,end);
+      this.buffer = '';
+      start = end + 1;
       if (!line.trim()) continue;
       let m; try { m = JSON.parse(line); } catch (_) { return this.stop('invalid_response'); }
       if (m && this.pending.has(m.id)) {
@@ -439,6 +446,8 @@ class Rpc {
       }
       else if (m && m.method === 'account/login/completed') { if (this.noticeWait) { const n = this.noticeWait; this.noticeWait = null; n.resolve(m.params); } else if (this.notices.length < 4) this.notices.push(m.params); else return this.stop('invalid_response'); }
     }
+    this.buffer += text.slice(start);
+    if (this.buffer.length > 1048576) this.stop('invalid_response');
   }
   call(method,params) {
     if (this.failure) return Promise.reject(new SafeError(this.failure,undefined,method));
@@ -489,6 +498,21 @@ async function queryIdentity(rpc, binding) {
   // Session lookup verifies identity only. Leave plan absent until both reads finish.
   return {userId:active.userId,accountId,emailMask:emailMask(active.email) || binding.emailMask};
 }
+function codexRateLimits(reply) {
+  // In a multi-limit reply the compatibility snapshot can belong to a model.
+  // A missing or broken Codex entry must not fall back to that snapshot.
+  const byId = reply.rateLimitsByLimitId;
+  let item = reply.rateLimits;
+  if (byId != null) {
+    if (typeof byId !== 'object' || Array.isArray(byId) || !Object.hasOwn(byId,'codex')) fail('invalid_response');
+    item = byId.codex;
+  }
+  // Legacy single snapshots may lack an ID. Never ignore a contradictory ID.
+  if (!item || typeof item !== 'object' || Array.isArray(item) ||
+      (item.limitId != null && item.limitId !== 'codex') ||
+      (item.limit_id != null && item.limit_id !== 'codex')) fail('invalid_response');
+  return item;
+}
 function win(w) {
   if (w == null) return null;
   if (!w || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100 ||
@@ -499,25 +523,44 @@ function win(w) {
 function safeUnix(v) {
   return Number.isSafeInteger(v) && v >= 0 && v <= 253402300799 ? v : 0;
 }
-function parseResetCredits(raw) {
+function creditId(id) {
+  // Keep ordinary IDs unchanged. Reserve the digest namespace so an opaque
+  // server ID cannot alias a compacted one. Cap escaped IDs too: 50 entries
+  // must fit the bridge's 32768-character JSON line, even with control codes.
+  if (id.length <= 128 && !/^sha256:[a-f0-9]{64}$/.test(id) && JSON.stringify(id).length <= 2 * 128 + 2) return id;
+  return 'sha256:' + crypto.createHash('sha256').update(id,'utf16le').digest('hex');
+}
+function parseResetCredits(raw, sampledAt) {
   if (!raw || typeof raw !== 'object' || !Number.isSafeInteger(raw.availableCount) || raw.availableCount < 0) return null;
   const availableCount = raw.availableCount;
-  const hasDetails = Array.isArray(raw.credits);
-  const credits = [];
-  if (hasDetails) {
-    for (const c of raw.credits) {
-      if (!c || typeof c !== 'object' || typeof c.id !== 'string' || !c.id) continue;
-      credits.push({
-        id: String(c.id).slice(0, 128),
-        grantedAt: safeUnix(c.grantedAt),
-        usedAt: safeUnix(c.usedAt) || safeUnix(c.redeemedAt) || safeUnix(c.consumedAt),
-        expiresAt: safeUnix(c.expiresAt),
-        status: typeof c.status === 'string' ? c.status : 'unknown'
-      });
-      if (credits.length >= 50) break;
+  if (!Array.isArray(raw.credits))
+    return {availableCount,hasDetails:false,detailsIncomplete:raw.credits != null,credits:[]};
+  const cap = 50, active = new Map(), history = new Map();
+  const now = Math.floor(sampledAt / 1000);
+  let detailsIncomplete = false;
+  for (const c of raw.credits) {
+    if (!c || typeof c.id !== 'string' || !c.id) {
+      detailsIncomplete = true;
+      continue;
     }
+    const id = creditId(c.id);
+    if (active.has(id)) continue;
+    const expiresAt = safeUnix(c.expiresAt);
+    const status = typeof c.status === 'string' && c.status.length <= 32 ? c.status : 'unknown';
+    // Match ResetCreditTracker.IsActiveItem. Keep historical evidence for
+    // the ledger, but never let it displace a distinct, available credit.
+    const live = (!status || status === 'available') && (!expiresAt || expiresAt > now);
+    const target = live ? active : history;
+    if (live) history.delete(id);
+    if (target.has(id)) continue;
+    if (target.size >= cap) { detailsIncomplete = true; continue; }
+    target.set(id,{id,grantedAt:safeUnix(c.grantedAt),
+      usedAt:safeUnix(c.usedAt) || safeUnix(c.redeemedAt) || safeUnix(c.consumedAt),expiresAt,status});
   }
-  return { availableCount, hasDetails, credits };
+  if (active.size !== availableCount || active.size + history.size > cap) detailsIncomplete = true;
+  const credits = [...active.values(),...history.values()].slice(0,cap);
+  const hasDetails = credits.length > 0 || availableCount === 0;
+  return {availableCount,hasDetails,detailsIncomplete,credits};
 }
 function validateUrl(s) {
   if (typeof s !== 'string' || s.length > 8192) fail('invalid_url');
@@ -692,17 +735,25 @@ async function run(command,slot,options = {}) {
     }
     const sampledAt = Date.now();
     if (limits.accountId != null && limits.accountId !== before.accountId) fail('identity_mismatch');
-    const primary = win(limits.rateLimits && limits.rateLimits.primary), secondary = win(limits.rateLimits && limits.rateLimits.secondary);
-    if (!limits.rateLimits || typeof limits.rateLimits !== 'object' || (!primary && !secondary)) fail('invalid_response');
-    const resetCredits = parseResetCredits(limits.rateLimitResetCredits);
+    const main = codexRateLimits(limits);
+    const primary = win(main.primary), secondary = win(main.secondary);
+    if (!primary && !secondary) fail('invalid_response');
+    const resetCredits = parseResetCredits(limits.rateLimitResetCredits,sampledAt);
     phase = 'identity_after';
+    const usagePlan = plan(main.planType);
+    const usageIsPro = usagePlan.toLowerCase() === 'pro';
+    // A newer, verified non-Pro reading invalidates any old Pro binding.
+    // A concrete tier from this query needs no extra account/read.
+    const verified = plan(process.env.CODEX_QUOTA_VERIFIED_PLAN);
+    const previous = verified || entry.identity.plan;
+    // Revisit a still-unresolved tier on a full read. Light polls stay on the fast path.
+    const checkTier = usageIsPro && previous && (previous.toLowerCase() !== 'pro' || (verified && !skipDetails)) &&
+      !specificPro(previous) && !(before.plan && specificPro(before.plan));
     // Older responses can lack their own account ID. Keep the full identity
     // verification in that case rather than treating a sparse reply as proof.
-    const after = limits.accountId == null ? await identity(rpc) : await queryIdentity(rpc,entry.identity);
+    const after = limits.accountId == null || checkTier ? await identity(rpc) : await queryIdentity(rpc,entry.identity);
     checkPlaintext();
     if (!same(before,after) || !same(after,entry.identity)) fail('identity_mismatch');
-    const usagePlan = plan(limits.rateLimits.planType);
-    const usageIsPro = usagePlan.toLowerCase() === 'pro';
     // Either identity check may have read a specific tier. A binding cannot verify it.
     const liveTier = usageIsPro && [after.plan,before.plan].find(p => p && specificPro(p));
     const genericPro = usageIsPro && !liveTier;

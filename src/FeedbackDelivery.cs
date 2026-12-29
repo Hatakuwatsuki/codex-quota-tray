@@ -1,5 +1,7 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
@@ -27,6 +29,28 @@ namespace QuotaTrayApp
         HttpWebRequest active;
         internal Action<string,bool,string,long> RecordEvent;
 
+        // Retain only the status category and the requested delay. Neither the
+        // server's response body nor the endpoint belongs in the event journal.
+        internal sealed class HttpFailure : Exception
+        {
+            internal readonly bool RateLimited;
+            internal readonly long WaitMilliseconds;
+
+            internal HttpFailure(int status, string after, DateTime utcNow)
+            {
+                RateLimited = status == 429;
+                int seconds;
+                DateTime date;
+                after = (after ?? "").Trim();
+                if (Int32.TryParse(after, NumberStyles.None, CultureInfo.InvariantCulture, out seconds))
+                    WaitMilliseconds = (long)seconds * 1000;
+                else if (DateTime.TryParseExact(after, "r", CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out date))
+                    WaitMilliseconds = Math.Max(0L, (long)Math.Ceiling((date - utcNow).TotalMilliseconds));
+                else if (RateLimited) WaitMilliseconds = 60000;
+            }
+        }
+
         // Keep this transport usable without the tray assembly. Never pass the report,
         // a path, the endpoint, or the text of an exception to the journal.
         void Report(string operation, Exception error, Stopwatch timer)
@@ -36,7 +60,9 @@ namespace QuotaTrayApp
             try
             {
                 var network = error as WebException;
-                string code = network != null ? (network.Status == WebExceptionStatus.Timeout ? "timeout" :
+                var http = error as HttpFailure;
+                string code = http != null ? (http.RateLimited ? "rate_limited" : "server_error") :
+                    network != null ? (network.Status == WebExceptionStatus.Timeout ? "timeout" :
                     network.Status == WebExceptionStatus.ProtocolError ? "server_error" : "network_unavailable") :
                     error is InvalidDataException || error is CryptographicException ? "verification_failed" :
                     error is InvalidOperationException ? "busy" :
@@ -76,6 +102,17 @@ namespace QuotaTrayApp
             modulus = key;
             queue = Folder(root,key);
         }
+        // Test transport only. A non-HTTP URI also prevents network access if
+        // a test forgets to install its in-memory receiver.
+        internal FeedbackDelivery(string root, byte[] key, Func<byte[],byte[]> exchange)
+        {
+            if (exchange == null) throw new ArgumentNullException("exchange");
+            endpoint = new Uri("urn:quota-feedback:in-memory");
+            modulus = key;
+            queue = Folder(root,key);
+            inMemoryPost = exchange;
+        }
+        readonly Func<byte[],byte[]> inMemoryPost;
         internal volatile Exception LastError;
         internal bool LoseReceipt;
 #endif
@@ -222,19 +259,99 @@ namespace QuotaTrayApp
         }
 
         // Wake an idle sender on enqueue, but never bypass the network rate limits.
-        void Pause(int ms, bool idle)
+        void Pause(long ms, bool idle)
         {
             lock (gate)
             {
                 Stopwatch timer = Stopwatch.StartNew();
                 while (!stopped && !(idle && pending) && timer.ElapsedMilliseconds < ms)
-                    Monitor.Wait(gate, Math.Max(1, ms - (int)timer.ElapsedMilliseconds));
+                    Monitor.Wait(gate, (int)Math.Min(Int32.MaxValue, Math.Max(1L, ms - timer.ElapsedMilliseconds)));
                 if (idle) pending = false;
             }
         }
 
+        static bool ReceiptFolderExists(string path)
+        {
+            string directory = Path.GetDirectoryName(path);
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(directory); }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Invalid feedback directory");
+            if ((attributes & FileAttributes.Directory) == 0) return false;
+            CheckDirectory(directory);
+            return true;
+        }
+
+        // A locked .pending file may remain after delivery. Persist just the
+        // four proof bytes and the signed stage-2 receipt, scoped to this recipient.
+        // Revalidate it against the actual record before trusting it after a restart.
+        byte[] ReadReceipt(string path, byte[] record)
+        {
+            byte[] saved;
+            try
+            {
+                if (!ReceiptFolderExists(path)) return null;
+                saved = ReadFile(path, 4 + SignatureSize);
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+            if (saved.Length != 4 + SignatureSize) throw new InvalidDataException();
+            byte[] counter = new byte[4], signature = new byte[SignatureSize];
+            Buffer.BlockCopy(saved, 0, counter, 0, 4);
+            Buffer.BlockCopy(saved, 4, signature, 0, SignatureSize);
+            using (var rsa = new RSACryptoServiceProvider())
+            {
+                rsa.PersistKeyInCsp = false;
+                rsa.ImportParameters(new RSAParameters { Modulus = modulus, Exponent = new byte[]{1,0,1} });
+                Verify(rsa, 2, Join(Hash(record), counter), signature);
+            }
+            return saved;
+        }
+
+        void Cleanup(string path, byte[] record, string marker, byte[] receipt, bool saved,
+            Dictionary<string,byte[]> unsaved, Stopwatch timer)
+        {
+            try
+            {
+                CheckDirectory(queue);
+                if (!Equal(record, ReadFile(path, record.Length))) throw new InvalidDataException();
+                File.Delete(path);
+            }
+            catch (Exception error)
+            {
+                if (!saved)
+                {
+                    // A separate folder leaves all 64 outbox slots available.
+                    try
+                    {
+                        Store(Path.GetDirectoryName(marker), Path.GetFileName(marker), receipt, OutLimit);
+                        unsaved.Remove(path);
+                    }
+                    catch (Exception storage)
+                    {
+                        // If even the receipt cannot be written, still avoid a
+                        // second delivery while this process can retry cleanup.
+                        unsaved[path] = receipt;
+                        Report("queue", storage, timer);
+                    }
+                }
+                Report("queue", error, timer);
+                return;
+            }
+            unsaved.Remove(path);
+            try
+            {
+                if (!ReceiptFolderExists(marker) || !File.Exists(marker)) return;
+                if ((File.GetAttributes(marker) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+                    File.Delete(marker);
+            }
+            catch (Exception error) { Report("queue", error, timer); }
+        }
+
         void SendLoop()
         {
+            var unsaved = new Dictionary<string,byte[]>(StringComparer.Ordinal);
             int retry = 2000;
             bool retrying = false;
             while (!stopped)
@@ -250,27 +367,48 @@ namespace QuotaTrayApp
                         foreach (string path in Directory.EnumerateFiles(queue,"*.pending"))
                         {
                             if (stopped || ++scanned > OutLimit) break;
-                            byte[] record;
+                            string marker = Path.Combine(queue + ".ack", Path.GetFileNameWithoutExtension(path) + ".ack");
+                            byte[] record, receipt;
+                            bool saved = false;
                             try
                             {
                                 record = ReadFile(path, IdSize + BodyLimit);
                                 if (record.Length <= IdSize || Path.GetFileName(path) != Name(Hash(record)) + ".pending")
                                     throw new InvalidDataException();
+                                if (!unsaved.TryGetValue(path, out receipt))
+                                {
+                                    try
+                                    {
+                                        receipt = ReadReceipt(marker, record);
+                                        saved = receipt != null;
+                                    }
+                                    catch (InvalidDataException error)
+                                    {
+                                        // A damaged or mismatched saved receipt is
+                                        // not proof of delivery. Retry the same ID.
+                                        Report("queue", error, timer);
+                                        receipt = null;
+                                    }
+                                }
                             }
+                            catch (CryptographicException e) { Report("queue", e, timer); continue; }
                             catch (InvalidDataException e) { Report("queue", e, timer); continue; }
                             catch (IOException e) { Report("queue", e, timer); continue; }
                             catch (UnauthorizedAccessException e) { Report("queue", e, timer); continue; }
-                            operation = retrying ? "retry" : "send";
-                            timer.Restart();
-                            Send(record);
-                            Report(operation, null, timer);
-                            retrying = false;
+                            bool sending = receipt == null;
+                            if (sending)
+                            {
+                                operation = retrying ? "retry" : "send";
+                                timer.Restart();
+                                receipt = Send(record);
+                                Report(operation, null, timer);
+                                retrying = false;
+                                retry = 2000;
+                            }
                             operation = "queue";
                             timer.Restart();
-                            CheckDirectory(queue);
-                            if (Equal(record,ReadFile(path,record.Length))) File.Delete(path);
-                            retry = 2000;
-                            Pause(1000,false);
+                            Cleanup(path, record, marker, receipt, saved, unsaved, timer);
+                            if (sending) Pause(1000,false);
                             timer.Restart();
                         }
                     }
@@ -284,13 +422,14 @@ namespace QuotaTrayApp
 #if FEEDBACK_DELIVERY_TESTS
                     LastError = error;
 #endif
-                    Pause(retry,false);
+                    var http = error as HttpFailure;
+                    Pause(http == null ? retry : Math.Max(retry, http.WaitMilliseconds), false);
                     retry = Math.Min(60000,retry * 2);
                 }
             }
         }
 
-        void Send(byte[] record)
+        byte[] Send(byte[] record)
         {
             // The randomized ID prevents identical text from producing a stable public hash.
             // A small fixed cost per submission discourages bulk posts. No UI-thread work.
@@ -312,10 +451,12 @@ namespace QuotaTrayApp
                 // Require proof of receiver identity before disclosing any text.
                 Verify(rsa, 1, proof, Post(Join(new byte[]{1},proof)));
                 byte[] head = new byte[]{2,proof[32],proof[33],proof[34],proof[35]};
-                Verify(rsa, 2, proof, Post(Join(head,record)));
+                byte[] signature = Post(Join(head,record));
+                Verify(rsa, 2, proof, signature);
 #if FEEDBACK_DELIVERY_TESTS
                 if (LoseReceipt) throw new IOException("simulated missing receipt");
 #endif
+                return Join(new byte[] { proof[32], proof[33], proof[34], proof[35] }, signature);
             }
         }
 
@@ -326,6 +467,26 @@ namespace QuotaTrayApp
         }
 
         byte[] Post(byte[] frame)
+        {
+            try
+            {
+#if FEEDBACK_DELIVERY_TESTS
+                if (inMemoryPost != null) return inMemoryPost(frame);
+#endif
+                return PostHttp(frame);
+            }
+            catch (WebException e)
+            {
+                using (var response = e.Response)
+                {
+                    var http = response as HttpWebResponse;
+                    if (http == null) throw;
+                    throw new HttpFailure((int)http.StatusCode, http.Headers["Retry-After"], DateTime.UtcNow);
+                }
+            }
+        }
+
+        byte[] PostHttp(byte[] frame)
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
             var request = (HttpWebRequest)WebRequest.Create(endpoint);
@@ -359,11 +520,6 @@ namespace QuotaTrayApp
                     }
                     return signature;
                 }
-            }
-            catch (WebException e)
-            {
-                if (e.Response != null) e.Response.Close();
-                throw;
             }
             finally { lock (gate) active = null; }
         }

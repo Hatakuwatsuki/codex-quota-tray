@@ -5,6 +5,8 @@ using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace QuotaTrayApp
 {
@@ -22,13 +24,17 @@ namespace QuotaTrayApp
         const string Stamp = "yyyy-MM-dd'T'HH:mm:ss'Z'";
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         static readonly HashSet<string> Operations = new HashSet<string>(
-            "startup list query login discover bind-current confirm cancel unbind retry update confirm-attempt enqueue send queue".Split(' '));
+            "startup list query login discover bind-current confirm cancel unbind binding-changed retry update confirm-attempt enqueue send queue".Split(' '));
 
         sealed class Entry
         {
             internal string Time, Op, Slot, Code, Phase, Mode;
             internal int Ms = -1, Count = -1, Failures, Recovered;
             internal bool Failed { get { return Code != "ok" && Code != "cancelled"; } }
+            internal bool BindingBoundary
+            {
+                get { return Code == "ok" && Slot != "-" && (Op == "confirm" || Op == "unbind" || Op == "binding-changed"); }
+            }
             internal bool Busy
             {
                 get
@@ -54,7 +60,7 @@ namespace QuotaTrayApp
         {
             switch (code)
             {
-                case "network_unavailable": case "window_expired": case "verification_failed":
+                case "network_unavailable": case "window_expired": case "window_unavailable": case "verification_failed":
                 case "invalid_report": case "delivery_failed": return code;
                 default: return MultiAccountController.SafeCode(code);
             }
@@ -87,6 +93,7 @@ namespace QuotaTrayApp
                 else if (pair[0] == "recovered" && e.Code == "ok" && n <= 9999) e.Recovered = n;
                 else return null;
             }
+            if (e.Op == "binding-changed" && !e.BindingBoundary) return null;
             return e.Line() == line ? e : null;
         }
 
@@ -178,7 +185,8 @@ namespace QuotaTrayApp
         internal void Record(string operation, string slot, bool ok, string code, long ms,
             string phase = null, string mode = null, int count = -1)
         {
-            if (!Operations.Contains(operation)) return;
+            if (!Operations.Contains(operation) ||
+                (operation == "binding-changed" && (!ok || !DisplayPolicy.ValidSlot(slot)))) return;
             var e = new Entry { Time = DateTime.UtcNow.ToString(Stamp, Inv), Op = operation,
                 Slot = DisplayPolicy.ValidSlot(slot) ? slot : "-", Code = ok ? "ok" : SafeCode(code),
                 Ms = (int)Math.Max(-1, Math.Min(3600000, ms)), Phase = ok ? null : MultiAccountController.SafeQueryPhase(phase),
@@ -199,7 +207,7 @@ namespace QuotaTrayApp
             for (int i = events.Count - 1; i >= 0; i--)
             {
                 Entry prev = events[i];
-                if (prev.Slot == e.Slot && (prev.Op == "confirm" || prev.Op == "unbind") && prev.Code == "ok") break;
+                if (prev.Slot == e.Slot && prev.BindingBoundary) break;
                 if (prev.Key != e.Key || prev.Code == "cancelled") continue;
                 streak = prev.Failures;
                 break;
@@ -218,6 +226,9 @@ namespace QuotaTrayApp
             for (int i = events.Count - 1; i >= 0; i--)
             {
                 Entry item = events[i];
+                // Keep the last successful boundary for each slot independently of
+                // incident retention. A restored old query must never cross it.
+                if (item.BindingBoundary && latest.Add("boundary:" + item.Slot)) continue;
                 if ((item.Op == "query" || item.Op == "list" || item.Op == "startup") &&
                     item.Code != "cancelled" && latest.Add(item.Key)) continue;
                 if (item.Failed || item.Recovered > 0) { if (++incidents <= 12) continue; }
@@ -304,6 +315,17 @@ namespace QuotaTrayApp
             string s = (text ?? "").Trim();
             if (s.Length > 2000) s = s.Substring(0, 2000);
             if (s.Length > 0 && Char.IsHighSurrogate(s[s.Length - 1])) s = s.Substring(0, s.Length - 1);
+            return Redact(s);
+        }
+
+        internal static bool SafeEditedReport(string text)
+        {
+            // Never silently change the user's edited preview at export time.
+            return text != null && text == Redact(text);
+        }
+
+        static string Redact(string s)
+        {
             s = Regex.Replace(s, @"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]", "");
             // Spoken Chinese and Japanese often attach the value directly to the
             // label. Redact to end of line even while the user is still typing.
@@ -347,7 +369,7 @@ namespace QuotaTrayApp
             static extern bool CloseHandle(IntPtr handle);
 
             [System.Runtime.InteropServices.DllImport("kernel32.dll")]
-            static extern ulong GetTickCount64();
+            internal static extern ulong GetTickCount64();
 
             static string Activity(int pid)
             {
@@ -501,6 +523,7 @@ namespace QuotaTrayApp
                     case "send": return T("发送反馈", "Send feedback", "フィードバック送信");
                     case "retry": return T("重试发送", "Retry delivery", "再送");
                     case "queue": return T("反馈队列", "Feedback queue", "送信待ち");
+                    case "binding-changed": return T("更新绑定", "Binding change", "連携の変更");
                     case "unbind": return T("解绑", "Unlink", "連携解除");
                     case "cancel": return T("取消绑定", "Cancel linking", "連携のキャンセル");
                     case "confirm": case "confirm-attempt": return T("确认绑定", "Confirm link", "連携の確定");
@@ -530,6 +553,7 @@ namespace QuotaTrayApp
                     case "server_error": return T("服务响应异常", "Service error", "サービスエラー");
                     case "busy": case "account_busy": case "store_busy": return T("操作繁忙", "Busy", "処理中です");
                     case "invalid_response": return T("返回数据无效", "Invalid response", "無効な応答");
+                    case "window_unavailable": return T("当前额度待确认", "Awaiting a current reading", "最新の利用枠を確認中");
                     case "window_expired": case "no_quota_data": return T("没有有效额度数据", "No current quota data", "有効な利用枠データなし");
                     case "storage_error": case "unsafe_path": return T("无法读写本地文件", "File access failed", "ファイルにアクセスできません");
                     case "verification_failed": return T("校验失败", "Verification failed", "検証失敗");
@@ -630,7 +654,7 @@ namespace QuotaTrayApp
                     // suppresses advice until the next contention, but cannot establish
                     // that an earlier blocked query or unlink has succeeded.
                     if (e.Op == "startup" || e.Op == "list" || e.Op == "query" || e.Op == "confirm" ||
-                        e.Op == "unbind" || e.Op == "bind-current" || e.Op == "login" || e.Op == "discover" || e.Op == "cancel")
+                        e.Op == "unbind" || e.Op == "binding-changed" || e.Op == "bind-current" || e.Op == "login" || e.Op == "discover" || e.Op == "cancel")
                     {
                         lastBusy = e.Busy;
                         if (e.Op == "startup" || (e.Op != "list" && !lastBusy)) busy = queries = unlinks = 0;
@@ -650,10 +674,11 @@ namespace QuotaTrayApp
                     }
                     else if (e.Op == "query" && e.Code != "cancelled") slots[e.Slot] = e;
                     else if (e.Op == "send" || e.Op == "retry" || e.Op == "enqueue" || e.Op == "queue") delivery = e;
+                    else if (e.Op == "binding-changed") slots.Remove(e.Slot);
                     else if (e.Op == "confirm" || e.Op == "unbind" || e.Op == "login" || e.Op == "bind-current" || e.Op == "cancel")
                     {
                         binding = e;
-                        if (e.Code == "ok" && (e.Op == "confirm" || e.Op == "unbind")) slots.Remove(e.Slot);
+                        if (e.BindingBoundary) slots.Remove(e.Slot);
                     }
                 }
                 if (list != null) output.AppendLine(Describe(list));
@@ -673,6 +698,366 @@ namespace QuotaTrayApp
                     output.AppendLine(T("保留的记录中未见异常。", "No failures in the retained history.", "保存された履歴にエラーはありません。"));
                 return output.ToString();
             }
+        }
+
+        // RTL_OSVERSIONINFOEXW, including wProductType to distinguish Server
+        // from desktop Windows releases sharing the same native build number.
+        [StructLayout(LayoutKind.Explicit, Size = 284)]
+        struct NativeVersion
+        {
+            [FieldOffset(0)] internal int Size;
+            [FieldOffset(4)] internal int Major;
+            [FieldOffset(8)] internal int Minor;
+            [FieldOffset(12)] internal int Build;
+            [FieldOffset(282)] internal byte ProductType;
+        }
+
+        [DllImport("ntdll.dll")]
+        static extern int RtlGetVersion(ref NativeVersion version);
+
+        static string WindowsVersion()
+        {
+            try
+            {
+                var v = new NativeVersion { Size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(NativeVersion)) };
+                if (RtlGetVersion(ref v) == 0 && v.Major > 0 && v.Build > 0)
+                {
+                    string family = v.ProductType == 2 || v.ProductType == 3 ? "Server " :
+                        v.ProductType == 1 && v.Major == 10 && v.Minor == 0 ? (v.Build >= 22000 ? "11 " : "10 ") : "";
+                    return family + "NT " + new Version(v.Major, v.Minor, v.Build).ToString();
+                }
+            }
+            catch (Exception) { }
+            return Environment.OSVersion.Version.ToString();
+        }
+
+        static string BuildLine()
+        {
+            // Use this binary's module ID, never free text from the status file.
+            // Split the value to preserve the editor's long-token protection.
+            string id = typeof(FeedbackJournal).Module.ModuleVersionId.ToString("N");
+            return "buildId = " + id.Substring(0, 16) + " " + id.Substring(16);
+        }
+
+        static string EnvironmentReport(Summary labels, DateTime now)
+        {
+            string unavailable = labels.T("未知", "unknown", "不明");
+            string windows = WindowsVersion(), boot = unavailable, started = unavailable;
+            try { boot = DateTime.UtcNow.AddMilliseconds(-(double)LockInfo.GetTickCount64()).ToString(Stamp, Inv); }
+            catch (Exception) { }
+            try
+            {
+                using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                    started = process.StartTime.ToUniversalTime().ToString(Stamp, Inv);
+            }
+            catch (Exception) { }
+            return "CodexQuotaTray " + Application.ProductVersion + " | Windows " + windows +
+                " (" + (Environment.Is64BitOperatingSystem ? "64" : "32") + " bit) | " +
+                labels.T("进程", "Process", "プロセス") + " " + (Environment.Is64BitProcess ? "64" : "32") +
+                " bit | CLR " + Environment.Version + "\r\n" + BuildLine() + "\r\nUTC " + now.ToString(Stamp, Inv) + "\r\n" +
+                labels.T("Windows 启动（估算）", "Windows boot (estimated)", "Windows 起動（推定）") + " " + boot +
+                "\r\n" + labels.T("本次程序启动", "App started", "アプリ起動") + " " + started;
+        }
+
+        // Only the application's bounded status snapshot and monthly ledgers.
+        // Never emit JSON, file names, account keys, exception messages or free text.
+        static Dictionary<string, object> ReadSnapshot(string path, int limit, ref int remaining)
+        {
+            try
+            {
+                if (Probe(path) != "file") return null;
+                byte[] bytes;
+                using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                {
+                    long size = input.Length;
+                    if (size == 0 || size > limit || size > remaining) return null;
+                    remaining -= (int)size;
+                    bytes = new byte[(int)size];
+                    for (int offset = 0; offset < bytes.Length; )
+                    {
+                        int read = input.Read(bytes, offset, bytes.Length - offset);
+                        if (read <= 0) return null;
+                        offset += read;
+                    }
+                }
+                var parser = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = limit, RecursionLimit = 12 };
+                return parser.DeserializeObject(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\ufeff')) as Dictionary<string, object>;
+            }
+            catch (Exception) { return null; }
+        }
+
+        static object Field(Dictionary<string, object> record, string name)
+        {
+            object value;
+            return record != null && record.TryGetValue(name, out value) ? value : null;
+        }
+
+        static bool QueryLines(string root, DateTime now, List<string> lines)
+        {
+            string path = Path.Combine(root, "multi-account-status.json");
+            if (Probe(path) == "absent") return true;
+            int remaining = 65536;
+            var data = ReadSnapshot(path, remaining, ref remaining);
+            object[] queries = Field(data, "recentQueries") as object[];
+            if (queries == null || queries.Length > 32) return false;
+            const string utc = "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'";
+            for (int i = queries.Length - 1; i >= 0 && lines.Count < 8; i--)
+            {
+                var q = queries[i] as Dictionary<string, object>;
+                string slot = Field(q, "slot") as string, trigger = Field(q, "trigger") as string;
+                DateTime start, finish;
+                if (!DisplayPolicy.ValidSlot(slot) || (trigger != "automatic" && trigger != "manual") ||
+                    !(Field(q, "success") is bool) ||
+                    !DateTime.TryParseExact(Field(q, "startedUtc") as string, utc, Inv, DateTimeStyles.None, out start) ||
+                    !DateTime.TryParseExact(Field(q, "finishedUtc") as string, utc, Inv, DateTimeStyles.None, out finish) ||
+                    start > finish || finish > now || start < now.AddDays(-7)) continue;
+                string line = slot + " " + trigger + " " + start.ToString(utc, Inv) + " -> " + finish.ToString(utc, Inv);
+                // Prior versions used success for the request, without recording
+                // availability. A single returned window may be normal for the plan.
+                bool success = (bool)q["success"];
+                object requested = Field(q, "requestSucceeded");
+                string error = Field(q, "error") as string;
+                if (requested is bool ? (bool)requested : success)
+                {
+                    string quota = error == "window_expired" ? "window_expired" :
+                        !(requested is bool) ? "unknown" : !success ? "unavailable" :
+                        Object.Equals(Field(q, "partialExpired"), true) ? "partial" : "available";
+                    line += " request=ok quota=" + quota;
+                }
+                else
+                {
+                    if (requested is bool) line += " request=failed";
+                    line += " " + SafeCode(error);
+                    string phase = MultiAccountController.SafeQueryPhase(Field(q, "failedPhase") as string);
+                    if (phase != null) line += " phase=" + phase;
+                    string method = Field(q, "failedMethod") as string;
+                    if (method == "initialize" || method == "account/read" || method == "accountSession/list" ||
+                        method == "account/rateLimits/read")
+                    {
+                        line += " method = " + method;
+                        object rpc = Field(q, "rpcCode");
+                        if (rpc is int && (int)rpc >= -32768 && (int)rpc <= 599) line += " rpc=" + ((int)rpc).ToString(Inv);
+                    }
+                }
+                lines.Add(line);
+            }
+            return true;
+        }
+
+        sealed class LedgerFile
+        {
+            internal string Path, Month, Account;
+            internal DateTime Written;
+        }
+
+        static bool ResetLines(string root, DateTime now, SortedDictionary<string, string> latest)
+        {
+            return ReadResets(root, now, latest, null);
+        }
+
+        static bool ReadResets(string root, DateTime now, SortedDictionary<string, string> latest, Func<bool> checkpoint)
+        {
+            string history = Path.Combine(root, "quota-history");
+            string state = Probe(history);
+            if (state != "directory") return state == "absent";
+            DateTime cutoff = now.AddDays(-7);
+            // Ledger months are local to the sample. Cover offsets across month boundaries.
+            var months = new HashSet<string> { now.AddHours(14).ToString("yyyy-MM", Inv),
+                cutoff.AddHours(-14).ToString("yyyy-MM", Inv) };
+            // Bound both metadata work and JSON allocations. A normal full
+            // month of 5-hour resets can already exceed the 64 KiB status cap.
+            const int scanLimit = 64, fileLimit = 24, bookLimit = 1024 * 1024;
+            int scanned = 0, remaining = 4 * bookLimit;
+            bool complete = true;
+            var candidates = new List<LedgerFile>();
+            foreach (string folder in Directory.EnumerateFileSystemEntries(history))
+            {
+                if (++scanned > scanLimit) { complete = false; break; }
+                string key = Path.GetFileName(folder);
+                if (!Regex.IsMatch(key, @"\A[A-F0-9]{32}\z")) continue;
+                if (Probe(folder) != "directory") { complete = false; continue; }
+                foreach (string month in months)
+                {
+                    string path = Path.Combine(folder, month + ".json");
+                    state = Probe(path);
+                    if (state == "absent") continue;
+                    if (state != "file") { complete = false; continue; }
+                    try
+                    {
+                        candidates.Add(new LedgerFile { Path = path, Month = month, Account = key,
+                            Written = File.GetLastWriteTimeUtc(path) });
+                    }
+                    catch (Exception) { complete = false; }
+                }
+            }
+            candidates.Sort(delegate(LedgerFile a, LedgerFile b) {
+                int order = b.Written.CompareTo(a.Written);
+                return order != 0 ? order : String.CompareOrdinal(b.Month, a.Month);
+            });
+            int count = 0;
+            foreach (LedgerFile candidate in candidates)
+            {
+                if (++count > fileLimit || remaining == 0 || (checkpoint != null && !checkpoint()))
+                { complete = false; break; }
+                if (Probe(Path.GetDirectoryName(candidate.Path)) != "directory") { complete = false; continue; }
+                var book = ReadSnapshot(candidate.Path, bookLimit, ref remaining);
+                var items = Field(book, "Events") as object[];
+                if (items == null || !Object.Equals(Field(book, "Schema"), 1) ||
+                    !Object.Equals(Field(book, "Month"), candidate.Month) || !Object.Equals(Field(book, "Account"), candidate.Account))
+                { complete = false; continue; }
+                foreach (object item in items)
+                {
+                    var e = item as Dictionary<string, object>;
+                    string slot = Field(e, "Slot") as string, minutes = Field(e, "WindowMinutes") as string;
+                    string kind = Field(e, "Kind") as string, source = Field(e, "TimeSource") as string;
+                    DateTimeOffset seen, at;
+                    if (!DisplayPolicy.ValidSlot(slot) || (minutes != "300" && minutes != "10080") ||
+                        (kind != "reset" && kind != "reset_early") ||
+                        !DateTimeOffset.TryParseExact(Field(e, "ObservedAt") as string, "o", Inv, DateTimeStyles.None, out seen) ||
+                        seen.ToString("yyyy-MM", Inv) != candidate.Month || seen.UtcDateTime < cutoff || seen.UtcDateTime > now) continue;
+                    string line = seen.UtcDateTime.ToString("o", Inv) + " " + kind + " source = " + source;
+                    if (source == "previous_deadline" || source == "inferred_window_start")
+                    {
+                        if (!DateTimeOffset.TryParseExact(Field(e, "At") as string, "o", Inv, DateTimeStyles.None, out at) ||
+                            at > seen || at.UtcDateTime < cutoff) continue;
+                        line += " at=" + at.UtcDateTime.ToString("o", Inv);
+                    }
+                    else if (source != "observed" || Field(e, "At") != null) continue;
+                    string window = slot + (minutes == "300" ? " 5h" : " 7d");
+                    string prior;
+                    if (!latest.TryGetValue(window, out prior) || String.CompareOrdinal(line, prior) > 0) latest[window] = line;
+                }
+            }
+            return complete;
+        }
+
+        static string IncompleteDetails(Summary labels)
+        {
+            return "\r\n" + labels.T("部分查询或重置记录无法读取或超出读取限额，以下诊断可能不完整。",
+                "Some query or reset data was unavailable or exceeded the read limit. Diagnostics may be incomplete.",
+                "一部の照会・リセット記録を読み取れないか、読み取り上限を超えたため、診断情報が不完全な場合があります。") + "\r\n";
+        }
+
+        // On the UI thread, retain completed results if an older book is slow.
+        // Publish only immutable, filtered text, never the mutable collections.
+        sealed class DetailProgress
+        {
+            internal const int BudgetMs = 80;
+            readonly System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
+            internal volatile string Snapshot;
+            internal bool Expired { get { return timer.ElapsedMilliseconds >= BudgetMs; } }
+            internal bool Publish(Summary labels, List<string> queries, SortedDictionary<string, string> resets)
+            {
+                if (Expired) return false;
+                Snapshot = FormatDetails(labels, queries, resets, false);
+                return true;
+            }
+        }
+
+        static string OptionalDetails(string root, DateTime now, Summary labels, DetailProgress progress = null)
+        {
+            string state = Probe(root);
+            if (state != "directory") return state == "absent" ? "" : IncompleteDetails(labels);
+            var queries = new List<string>();
+            var resets = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            bool complete = true;
+            try { complete = QueryLines(root, now, queries); }
+            catch (Exception) { complete = false; }
+            try
+            {
+                if (progress == null) complete &= ResetLines(root, now, resets);
+                else
+                {
+                    Func<bool> checkpoint = () => progress.Publish(labels, queries, resets);
+                    complete &= checkpoint() && ReadResets(root, now, resets, checkpoint);
+                }
+            }
+            catch (Exception) { complete = false; }
+            return FormatDetails(labels, queries, resets, complete);
+        }
+
+        static string FormatDetails(Summary labels, List<string> queries, SortedDictionary<string, string> resets, bool complete)
+        {
+            var body = new StringBuilder();
+            if (!complete) body.Append(IncompleteDetails(labels));
+            if (queries.Count != 0)
+            {
+                body.AppendLine().AppendLine(labels.T("最近查询（UTC，开始 → 结束）",
+                    "Recent queries (UTC, start → finish)", "最近の照会（UTC、開始 → 終了）"));
+                foreach (string line in queries) body.AppendLine(line);
+            }
+            if (resets.Count != 0)
+            {
+                body.AppendLine().AppendLine(labels.T("近 7 天各位置最近重置（UTC，先列观察时间，at 为推定时间）",
+                    "Latest resets per slot in 7 days (UTC, observation first, at = estimated reset)",
+                    "過去7日間の枠別の直近リセット（UTC、観測日時、at は推定日時）"));
+                foreach (var pair in resets) body.AppendLine(pair.Key + " " + pair.Value);
+            }
+            return body.ToString();
+        }
+
+        // Some callers open the editor directly on the STA thread. If the disk
+        // stalls, use only completed reads. A late result can never change the report.
+        static string LoadDetails(string root, DateTime now, Summary labels)
+        {
+            if (String.IsNullOrEmpty(root) || !Regex.IsMatch(root, @"\A[A-Za-z]:[\\/]")) return "";
+            if (System.Threading.Thread.CurrentThread.GetApartmentState() != System.Threading.ApartmentState.STA)
+                return OptionalDetails(root, now, labels);
+            var progress = new DetailProgress { Snapshot = IncompleteDetails(labels) };
+            var task = Task.Factory.StartNew(() => progress.Expired ? progress.Snapshot : OptionalDetails(root, now, labels, progress),
+                System.Threading.CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default);
+            return task.Wait(DetailProgress.BudgetMs) ? task.Result : progress.Snapshot;
+        }
+
+        // Call once after consent. No further file access or sampling
+        // when the editor requests its initial body. Send the edited body directly.
+        internal Func<string,string> BetaPreview(string dataRoot = null)
+        {
+            Entry[] snapshot;
+            Storage status;
+            bool pending, failed;
+            lock (events)
+            {
+                snapshot = events.ToArray();
+                pending = loading;
+                failed = storageFailed;
+                status = probe;
+            }
+            var labels = new Summary();
+            DateTime now = DateTime.UtcNow;
+            string environment = EnvironmentReport(labels, now);
+            string details = LoadDetails(dataRoot, now, labels);
+
+            string label = labels.T("问题描述", "Description", "問題の説明");
+            var body = new StringBuilder(labels.Build(snapshot, pending, failed, status));
+            body.AppendLine().AppendLine(labels.T("Beta 运行环境（UTC）", "Beta environment (UTC)", "Beta 動作環境（UTC）"));
+            // Separate long field names and values so the editor never mistakes them for tokens.
+            body.AppendLine(environment).AppendLine(status == null ? "" : status.ToString().Replace("=", " = "));
+            body.Append(details);
+            body.AppendLine().AppendLine(labels.T("运行明细（UTC，最近的在前）", "Activity (UTC, newest first)", "動作履歴（UTC、新しい順）"));
+            body.AppendLine(labels.T("failures 为同一操作、同一位置的连续失败次数，重启不清零。recovered 表示连续失败多少次后恢复。",
+                "failures counts consecutive failures per operation and slot across sessions. recovered shows how many preceded success.",
+                "failures は操作とアカウント枠ごとの連続失敗回数です。再起動後も集計し、復旧時は recovered に記録します。"));
+            for (int i = snapshot.Length - 1; i >= 0; i--) body.AppendLine(snapshot[i].Line());
+            string frozen = body.ToString();
+            return delegate(string text) {
+                string description = Clean(text);
+                string prefix = description.Length == 0 ? "" : label + "\r\n" + description + "\r\n\r\n";
+                int remaining = FeedbackDelivery.BodyLimit - Encoding.UTF8.GetByteCount(prefix);
+                if (Encoding.UTF8.GetByteCount(frozen) <= remaining) return prefix + frozen;
+                var result = new StringBuilder(prefix);
+                using (var reader = new StringReader(frozen))
+                {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        remaining -= Encoding.UTF8.GetByteCount(line) + 2;
+                        if (remaining < 0) break;
+                        result.AppendLine(line);
+                    }
+                }
+                return result.ToString();
+            };
         }
 
         // Take one immutable snapshot per dialog. Keep the description in full
@@ -696,9 +1081,9 @@ namespace QuotaTrayApp
                 "\r\n" + summary.T("failures 为同一操作、同一账号位置的连续失败次数，重启不清零。recovered 表示连续失败多少次后恢复。",
                     "failures counts consecutive failures per operation and slot across sessions. recovered shows how many preceded success.",
                     "failures は操作とアカウント枠ごとの連続失敗回数です。再起動後も集計し、復旧時は recovered に記録します。") +
-                "\r\nCodexQuotaTray " + Application.ProductVersion + " | Windows " + Environment.OSVersion.Version +
+                "\r\nCodexQuotaTray " + Application.ProductVersion + " | Windows " + WindowsVersion() +
                 " | " + (Environment.Is64BitOperatingSystem ? "64" : "32") + " bit | CLR " + Environment.Version +
-                "\r\nUTC " + DateTime.UtcNow.ToString(Stamp, Inv) + "\r\n" + status + "\r\n";
+                "\r\n" + BuildLine() + "\r\nUTC " + DateTime.UtcNow.ToString(Stamp, Inv) + "\r\n" + status + "\r\n";
             var lines = new List<string>();
             for (int i = snapshot.Length - 1; i >= 0; i--) lines.Add(snapshot[i].Line() + "\r\n");
             return delegate(string text) {

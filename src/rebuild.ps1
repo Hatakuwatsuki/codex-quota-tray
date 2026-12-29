@@ -5,13 +5,23 @@ param(
     [switch]$PublicRelease,
     [string]$FeedbackPublicKey,
     [switch]$ToastPreview,
-    [switch]$Cli
+    [switch]$Cli,
+    [ValidatePattern('\A[1-9][0-9]*\z')][string]$Beta
 )
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $project = Split-Path -Parent $dir
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $build = Join-Path $project 'build'
+if ($PSBoundParameters.ContainsKey('Beta')) {
+    $betaNumber = [int]$Beta
+    if ($PublicRelease -or $Cli -or $UpdateShortcut) {
+        throw 'Beta 仅用于本地托盘构建，不能用于公开发行、CLI 或自动部署。'
+    }
+    if ([IO.Path]::GetFileName($OutName).TrimEnd(' ', '.') -match '^CodexQuotaTray-\d+\.\d+\.\d+\.\d+(?: ?\([1-9]\d*\))?\.exe$') {
+        throw 'Beta 不能使用正式发行文件名。'
+    }
+}
 [IO.Directory]::CreateDirectory($build) | Out-Null
 if ($PublicRelease -and ($Cli -or $ToastPreview -or $UpdateShortcut)) {
     throw '正式发行标记仅用于单独生成的托盘发行附件。'
@@ -79,7 +89,18 @@ $soundResources = foreach ($name in @('notify.wav','notify-5h-empty.wav','notify
 # two official EXEs independently of download time or copied file timestamps.
 $stampFile = $null
 try {
-    if ($PublicRelease -or (!$ToastPreview -and $OutName -cmatch '^CodexQuotaTray-\d+\.\d+\.\d+\.\d+\.exe$')) {
+    if ($PSBoundParameters.ContainsKey('Beta')) {
+        $program = [IO.File]::ReadAllText((Join-Path $dir 'Program.cs'))
+        if ($program -notmatch 'const string ProductVersion\s*=\s*"(\d+\.\d+\.\d+)\.0"') {
+            throw 'Beta 需要对应的四段正式版本号，末段须为 0。'
+        }
+        $series = $Matches[1]
+        $stampFile = Join-Path $build ("beta-" + [Guid]::NewGuid().ToString('N') + '.cs')
+        [IO.File]::WriteAllText($stampFile, ('namespace QuotaTrayApp { internal static class BetaBuild { internal const int Number = ' +
+            $betaNumber + '; internal const string DisplayVersion = "' + $series + ' beta ' + $betaNumber + '"; } }'))
+        $sources += $stampFile
+        $previewFlags += '/define:QUOTA_BETA'
+    } elseif ($PublicRelease -or (!$ToastPreview -and $OutName -cmatch '^CodexQuotaTray-\d+\.\d+\.\d+\.\d+\.exe$')) {
         $stampFile = Join-Path $build ("release-" + [Guid]::NewGuid().ToString('N') + '.cs')
         $utc = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
         [IO.File]::WriteAllText($stampFile, ('[assembly: System.Reflection.AssemblyDescription("Codex Quota Tray | Release UTC ' + $utc + '")]'))

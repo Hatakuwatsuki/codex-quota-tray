@@ -30,13 +30,24 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Shows ChatGPT / Codex 5-hour and 7-day quota in the notification area")]
 #endif
 [assembly: AssemblyVersion(QuotaTrayApp.Program.ProductVersion)]
-[assembly: AssemblyInformationalVersion(QuotaTrayApp.Program.ProductVersion)]
+[assembly: AssemblyFileVersion(QuotaTrayApp.Program.ProductVersion)]
+[assembly: AssemblyInformationalVersion(QuotaTrayApp.Program.DisplayVersion)]
 
 namespace QuotaTrayApp
 {
     internal static class Program
     {
-        internal const string ProductVersion = "1.9.76.1";
+        internal const string ProductVersion = "1.9.78.0";
+#if QUOTA_BETA
+        internal const string DisplayVersion = BetaBuild.DisplayVersion;
+        internal static readonly bool IsBeta = true;
+#else
+        internal const string DisplayVersion = ProductVersion;
+        internal static readonly bool IsBeta = false;
+#endif
+
+        // Identify distinct local builds even if the owner keeps the same beta number.
+        internal static readonly string BuildId = typeof(Program).Module.ModuleVersionId.ToString("N");
 
         // A launch shortcut has its own cached ICO. If Explorer groups our windows
         // under that shortcut it can keep the launch image despite later WM_SETICONs.
@@ -177,7 +188,9 @@ namespace QuotaTrayApp
                 UiTheme.RefreshSystem();
                 L.AutoDetect();
                 UseLiveTaskbarIcon("Hatakuwatsuki.CodexQuotaTray.Feedback");
-                FeedbackForm.ShowFor(null, new FeedbackJournal(FeedbackJournal.Root).Preview());
+                var journal = new FeedbackJournal(FeedbackJournal.Root);
+                bool beta = BetaConsent.UseBetaFeedback;
+                FeedbackForm.ShowFor(null, beta ? journal.BetaPreview(TrayContext.ResolveDataDir()) : journal.Preview(), null, beta);
                 return;
             }
             if (args != null && args.Length == 1 && args[0] == "--check-account-paths")
@@ -277,7 +290,7 @@ namespace QuotaTrayApp
                 if (args[0] == "--test-notify")
                 {
                     // 用法：--test-notify <输出文件>；只跑提醒逻辑、写文本，不弹窗
-                    TrayContext.WriteNotifySelfTest(args[1]);
+                    Environment.ExitCode = TrayContext.WriteNotifySelfTest(args[1]) ? 0 : 1;
                     return;
                 }
                 if (args[0] == "--test-toast" && args.Length >= 3)
@@ -397,7 +410,7 @@ namespace QuotaTrayApp
     internal class ResetCreditsInfo
     {
         public int availableCount;
-        public bool hasDetails;
+        public bool hasDetails, detailsIncomplete;
         public ResetCreditItem[] credits;
     }
 
@@ -450,6 +463,7 @@ namespace QuotaTrayApp
                 { "桌面来源", "Desktop icon follows", "デスクトップアイコンの参照先" },
                 { "托盘至少保留一个账号", "Keep at least one account in the tray.", "トレイに少なくとも1つのアカウントを残してください。" },
                 { "账号列表已变化，请重新打开设置。", "The account list changed. Reopen settings.", "アカウント一覧が変わりました。設定を開き直してください。" },
+                { "暂时无法读取设置，正在自动重试。", "Settings are unavailable. Retrying automatically.", "設定を読み込めません。自動で再試行しています。" },
                 { "保存设置失败", "Could not save settings.", "設定を保存できませんでした。" },
                 { "账号列表读取失败，正在重试。", "Cannot read accounts. Retrying.", "アカウント一覧を取得できません。再試行中です。" },
                 { "请先关闭账号连接窗口。", "Close the account connections window first.", "先にアカウント接続ウィンドウを閉じてください。" },
@@ -910,6 +924,73 @@ namespace QuotaTrayApp
         }
     }
 
+    // A deferred automatic change belongs to precisely the file it was computed from.
+    // Manual saves remain transactional: a failed click never reappears next startup.
+    internal sealed class PreferenceFile
+    {
+        private string original, staged;
+        internal bool Pending { get { return staged != null; } }
+
+        private static string Fingerprint(string before, string after)
+        {
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+                return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(before + "\0" + after)));
+        }
+
+        internal string Read(string path)
+        {
+            original = staged = null;
+            try { original = File.ReadAllText(path, Encoding.UTF8); }
+            catch (FileNotFoundException) { return null; }
+            string pending;
+            try { pending = File.ReadAllText(path + ".pending", Encoding.UTF8); }
+            catch (FileNotFoundException) { return original; }
+            int cut = pending.IndexOf('\n');
+            if (cut <= 0) return original;
+            string next = pending.Substring(cut + 1);
+            if (pending.Substring(0, cut) == Fingerprint(original, next)) staged = next;
+            return staged ?? original;
+        }
+
+        internal bool Save(string path, string next, bool retry)
+        {
+            if (Replace(path, next))
+            {
+                original = next;
+                if (Pending)
+                {
+                    try { File.Delete(path + ".pending"); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                    staged = null;
+                }
+                return true;
+            }
+            if (retry && next != staged && original != null &&
+                Replace(path + ".pending", Fingerprint(original, next) + "\n" + next)) staged = next;
+            return false;
+        }
+
+        private static bool Replace(string path, string contents)
+        {
+            string scratch = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(scratch, contents, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(scratch, path, null); else File.Move(scratch, path);
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            finally
+            {
+                try { if (File.Exists(scratch)) File.Delete(scratch); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
     // 提醒档位：-1 关，0 低，1 中，2 高。默认低档（剩 25% 和剩 10% 各一次）。
     internal class AppSettings
     {
@@ -927,6 +1008,9 @@ namespace QuotaTrayApp
         public bool bindingSetupDone;
         private string lastSettingsPage = "accounts";
         private string savedSettingsPage = "accounts";
+        internal bool ReadBlocked { get; private set; }
+        private bool migrationPending;
+        private readonly PreferenceFile file = new PreferenceFile();
 
         internal string ResolveSettingsPage(string requestedPage)
         {
@@ -935,6 +1019,7 @@ namespace QuotaTrayApp
 
         internal void RememberSettingsPage(string root, string page)
         {
+            if (ReadBlocked) return;
             lastSettingsPage = QuotaSettingsForm.PageOrAccounts(page);
             if (lastSettingsPage != savedSettingsPage) Save(root);
         }
@@ -942,6 +1027,7 @@ namespace QuotaTrayApp
 
         internal string DetectCodexOnce(string root, Func<string> find)
         {
+            if (!RetryRead(root)) return null;
             // A saved MSIX path may disappear when the Store updates Codex.
             if (HasCodex || (codexLookupAttempted && String.IsNullOrEmpty(codexPath))) return null;
             codexLookupAttempted = true;
@@ -952,71 +1038,110 @@ namespace QuotaTrayApp
         private readonly System.Collections.Generic.Dictionary<string, int> accountLevels = new System.Collections.Generic.Dictionary<string, int>();
         private readonly System.Collections.Generic.Dictionary<string, bool> accountDailyPace = new System.Collections.Generic.Dictionary<string, bool>();
         private readonly System.Collections.Generic.Dictionary<string, bool> accountResetCredit = new System.Collections.Generic.Dictionary<string, bool>();
-        internal bool HasAccountLevel(string slot) { return accountLevels.ContainsKey(slot); }
-        internal bool HasAccountDailyPace(string slot) { return slot != null && accountDailyPace.ContainsKey(slot); }
-        internal bool HasAccountResetCredit(string slot) { return slot != null && accountResetCredit.ContainsKey(slot); }
-        internal bool ResetCreditFor(string slot)
+        // Only a validated binding snapshot can associate a legacy slot with an identity.
+        // Persist neither raw account identifiers nor the slot-to-identity mapping.
+        private readonly Dictionary<string, string> preferenceKeys = new Dictionary<string, string>();
+        private string PreferenceKey(string slot)
+        {
+            string key;
+            return slot != null && preferenceKeys.TryGetValue(slot, out key) ? key : slot;
+        }
+        private static bool PreferenceKeyValid(string key)
+        {
+            return DisplayPolicy.ValidSlot(key) || Regex.IsMatch(key, @"\Aid-[0-9a-f]{64}\z");
+        }
+        private static bool MigrateSlot<T>(Dictionary<string, T> values, string slot, string owner)
+        {
+            T value;
+            if (!values.TryGetValue(slot, out value)) return false;
+            if (owner != null && !values.ContainsKey(owner)) values.Add(owner, value);
+            values.Remove(slot);
+            return true;
+        }
+        internal bool BindAlertPreferences(string root, IEnumerable<ConnectedSlot> accounts, QuotaReminderHistory history = null)
+        {
+            if (!RetryRead(root)) return false;
+            preferenceKeys.Clear();
+            bool changed = false;
+            foreach (ConnectedSlot account in accounts)
+            {
+                string owner = null;
+                if (account.connected)
+                {
+                    string identity = QuotaReminderHistory.IdentityKey(account.identity);
+                    owner = "id-" + BitConverter.ToString(Convert.FromBase64String(identity)).Replace("-", "").ToLowerInvariant();
+                    preferenceKeys[account.slot] = owner;
+                    if (history != null && history.DifferentOwner(account.slot, identity)) owner = null;
+                }
+                changed |= MigrateSlot(accountLevels, account.slot, owner);
+                changed |= MigrateSlot(accountDailyPace, account.slot, owner);
+                changed |= MigrateSlot(accountResetCredit, account.slot, owner);
+            }
+            migrationPending |= changed;
+            return FlushMigration(root);
+        }
+        internal bool FlushMigration(string root)
+        {
+            return !migrationPending || SaveSettings(root, true);
+        }
+        internal bool HasAccountLevel(string slot) { return slot != null && accountLevels.ContainsKey(PreferenceKey(slot)); }
+        internal bool HasAccountDailyPace(string slot) { return slot != null && accountDailyPace.ContainsKey(PreferenceKey(slot)); }
+        internal bool HasAccountResetCredit(string slot) { return slot != null && accountResetCredit.ContainsKey(PreferenceKey(slot)); }
+        private bool Choice(Dictionary<string, bool> choices, string slot)
         {
             bool value;
-            return slot != null && accountResetCredit.TryGetValue(slot, out value) ? value : resetCreditDefault;
+            return slot == null || !choices.TryGetValue(PreferenceKey(slot), out value) || value;
+        }
+        internal bool DailyPaceChoice(string slot) { return Choice(accountDailyPace, slot); }
+        internal bool ResetCreditChoice(string slot) { return Choice(accountResetCredit, slot); }
+        internal bool DailyPaceFor(string slot) { return dailyPaceDefault && DailyPaceChoice(slot); }
+        internal bool ResetCreditFor(string slot) { return resetCreditDefault && ResetCreditChoice(slot); }
+
+        private bool SetChoice(string root, Dictionary<string, bool> choices, string slot, bool enabled)
+        {
+            if (!DisplayPolicy.ValidSlot(slot)) return false;
+            string key = PreferenceKey(slot);
+            bool previous;
+            bool hadPrevious = choices.TryGetValue(key, out previous);
+            choices[key] = enabled;
+            if (Save(root)) return true;
+            if (hadPrevious) choices[key] = previous;
+            else choices.Remove(key);
+            return false;
         }
         internal bool SetAccountResetCredit(string root, string slot, bool enabled)
         {
-            if (!DisplayPolicy.ValidSlot(slot)) return false;
-            bool hadPrevious = accountResetCredit.ContainsKey(slot);
-            bool previous = hadPrevious && accountResetCredit[slot];
-            accountResetCredit[slot] = enabled;
+            return SetChoice(root, accountResetCredit, slot, enabled);
+        }
+        internal bool SetAccountDailyPace(string root, string slot, bool enabled)
+        {
+            return SetChoice(root, accountDailyPace, slot, enabled);
+        }
+        private bool SaveGate(string root, ref bool gate, bool enabled)
+        {
+            bool previous = gate;
+            gate = enabled;
             if (Save(root)) return true;
-            if (hadPrevious) accountResetCredit[slot] = previous;
-            else accountResetCredit.Remove(slot);
+            gate = previous;
             return false;
         }
         internal bool ApplyGlobalResetCredit(string root, bool enabled)
         {
-            bool previousDefault = resetCreditDefault;
-            var previousOverrides = new System.Collections.Generic.Dictionary<string, bool>(accountResetCredit);
-            resetCreditDefault = enabled;
-            accountResetCredit.Clear();
-            if (Save(root)) return true;
-            resetCreditDefault = previousDefault;
-            foreach (var previous in previousOverrides) accountResetCredit.Add(previous.Key, previous.Value);
-            return false;
-        }
-        internal bool DailyPaceFor(string slot)
-        {
-            bool value;
-            return slot != null && accountDailyPace.TryGetValue(slot, out value) ? value : dailyPaceDefault;
-        }
-        internal bool SetAccountDailyPace(string root, string slot, bool enabled)
-        {
-            if (!DisplayPolicy.ValidSlot(slot)) return false;
-            bool hadPrevious = accountDailyPace.ContainsKey(slot);
-            bool previous = hadPrevious && accountDailyPace[slot];
-            accountDailyPace[slot] = enabled;
-            if (Save(root)) return true;
-            if (hadPrevious) accountDailyPace[slot] = previous;
-            else accountDailyPace.Remove(slot);
-            return false;
+            return SaveGate(root, ref resetCreditDefault, enabled);
         }
         internal bool ApplyGlobalDailyPace(string root, bool enabled)
         {
-            bool previousDefault = dailyPaceDefault;
-            var previousOverrides = new System.Collections.Generic.Dictionary<string, bool>(accountDailyPace);
-            dailyPaceDefault = enabled;
-            accountDailyPace.Clear();
-            if (Save(root)) return true;
-            dailyPaceDefault = previousDefault;
-            foreach (var previous in previousOverrides) accountDailyPace.Add(previous.Key, previous.Value);
-            return false;
+            return SaveGate(root, ref dailyPaceDefault, enabled);
         }
         internal int LevelFor(string slot)
         {
             int value;
-            return slot != null && accountLevels.TryGetValue(slot, out value) ? value : notifyLevel;
+            return slot != null && accountLevels.TryGetValue(PreferenceKey(slot), out value) ? value : notifyLevel;
         }
         internal bool SetAccountLevel(string root, string slot, int level)
         {
             if (!DisplayPolicy.ValidSlot(slot) || level < -1 || level > 2) return false;
+            slot = PreferenceKey(slot);
             int previous;
             bool hadOverride = accountLevels.TryGetValue(slot, out previous);
             accountLevels[slot] = level;
@@ -1072,67 +1197,93 @@ namespace QuotaTrayApp
         }
         private static string LevelKey(int value) { return value < 0 ? "off" : value == 1 ? "medium" : value >= 2 ? "high" : "low"; }
 
+        // Old "off + individual on" meant that only named slots were enabled.
+        // Preserve the effective choices for existing accounts on the first successful list.
+        private static void UpgradeGate(ref bool gate, Dictionary<string, bool> choices)
+        {
+            if (gate || !choices.ContainsValue(true)) return;
+            gate = true;
+            foreach (char id in "abcde")
+                if (!choices.ContainsKey(id.ToString())) choices[id.ToString()] = false;
+        }
+
         public static AppSettings Load(string root)
         {
-            AppSettings s = new AppSettings();
-            try
-            {
-                string p = Path.Combine(root, "settings.txt");
-                if (!File.Exists(p)) return s;
-                foreach (string raw in File.ReadAllLines(p, Encoding.UTF8))
-                {
-                    string line = raw.Trim();
-                    if (line.Length == 0 || line.StartsWith("#")) continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string k = line.Substring(0, eq).Trim().ToLowerInvariant();
-                    string v = line.Substring(eq + 1).Trim().ToLowerInvariant();
-                    if (k == "codexpath")
-                    {
-                        s.codexPath = line.Substring(eq + 1).Trim();
-                    }
-                    else if (k == "theme") s.theme = UiTheme.Normalize(v);
-                    else if (k == "lastsettingspage") s.savedSettingsPage = s.lastSettingsPage = QuotaSettingsForm.PageOrAccounts(v);
-                    else if (k == "bindingsetupdone") s.bindingSetupDone = v == "true";
-                    else if (k == "codexlookupattempted") s.codexLookupAttempted = v == "true";
-                    else if (k == "notifysound" && (v == "true" || v == "false")) s.notifySound = v == "true";
-                    else if (k == "dailypace" && (v == "true" || v == "false")) s.dailyPaceDefault = v == "true";
-                    else if (k == "resetcredit" && (v == "true" || v == "false")) s.resetCreditDefault = v == "true";
-                    else if (k == "autoupdate" && (v == "true" || v == "false")) s.autoUpdate = v == "true";
-                    else if (k == "notifyvolume")
-                    {
-                        int volume;
-                        if (Int32.TryParse(v, out volume) && volume >= 0 && volume <= 100) s.notifyVolume = volume;
-                    }
-                    else if (k.StartsWith("dailypace.") && DisplayPolicy.ValidSlot(k.Substring(10)) && (v == "true" || v == "false"))
-                        s.accountDailyPace[k.Substring(10)] = v == "true";
-                    else if (k.StartsWith("resetcredit.") && DisplayPolicy.ValidSlot(k.Substring(12)) && (v == "true" || v == "false"))
-                        s.accountResetCredit[k.Substring(12)] = v == "true";
-                    else if (k.StartsWith("notify.") && DisplayPolicy.ValidSlot(k.Substring(7))) s.accountLevels[k.Substring(7)] = ParseLevel(v);
-                    else if (k == "language")
-                    {
-                        if (v == "zh" || v == "ja" || v == "en" || v == "auto") s.language = v;
-                    }
-                    else if (k == "notifylevel")
-                    {
-                        if (v == "off" || v == "none" || v == "-1") s.notifyLevel = -1;
-                        else if (v == "low" || v == "0") s.notifyLevel = 0;
-                        else if (v == "medium" || v == "mid" || v == "1") s.notifyLevel = 1;
-                        else if (v == "high" || v == "2") s.notifyLevel = 2;
-                    }
-                }
-            }
-            catch { }
+            AppSettings s = new AppSettings { ReadBlocked = true };
+            s.RetryRead(root);
             return s;
         }
 
-        public string Key()
+        // A missing file is a first run. A sharing/permission failure is not.
+        // Read all bytes before changing anything, including automatic path detection.
+        internal bool RetryRead(string root)
         {
-            if (notifyLevel < 0) return "off";
-            if (notifyLevel >= 2) return "high";
-            if (notifyLevel == 1) return "medium";
-            return "low";
+            if (!ReadBlocked) return true;
+            string text;
+            try { text = file.Read(Path.Combine(root, "settings.txt")); }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            ParseSettings(this, (text ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries));
+            migrationPending = file.Pending;
+            ReadBlocked = false;
+            return true;
         }
+
+        private static void ParseSettings(AppSettings s, string[] lines)
+        {
+            bool legacyAlerts = true;
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string v = line.Substring(eq + 1).Trim().ToLowerInvariant();
+                if (k == "alertgates" && v == "1") legacyAlerts = false;
+                else if (k == "codexpath")
+                {
+                    s.codexPath = line.Substring(eq + 1).Trim();
+                }
+                else if (k == "theme") s.theme = UiTheme.Normalize(v);
+                else if (k == "lastsettingspage") s.savedSettingsPage = s.lastSettingsPage = QuotaSettingsForm.PageOrAccounts(v);
+                else if (k == "bindingsetupdone") s.bindingSetupDone = v == "true";
+                else if (k == "codexlookupattempted") s.codexLookupAttempted = v == "true";
+                else if (k == "notifysound" && (v == "true" || v == "false")) s.notifySound = v == "true";
+                else if (k == "dailypace" && (v == "true" || v == "false")) s.dailyPaceDefault = v == "true";
+                else if (k == "resetcredit" && (v == "true" || v == "false")) s.resetCreditDefault = v == "true";
+                else if (k == "autoupdate" && (v == "true" || v == "false")) s.autoUpdate = v == "true";
+                else if (k == "notifyvolume")
+                {
+                    int volume;
+                    if (Int32.TryParse(v, out volume) && volume >= 0 && volume <= 100) s.notifyVolume = volume;
+                }
+                else if (k.StartsWith("dailypace.") && PreferenceKeyValid(k.Substring(10)) && (v == "true" || v == "false"))
+                    s.accountDailyPace[k.Substring(10)] = v == "true";
+                else if (k.StartsWith("resetcredit.") && PreferenceKeyValid(k.Substring(12)) && (v == "true" || v == "false"))
+                    s.accountResetCredit[k.Substring(12)] = v == "true";
+                else if (k.StartsWith("notify.") && PreferenceKeyValid(k.Substring(7))) s.accountLevels[k.Substring(7)] = ParseLevel(v);
+                else if (k == "language")
+                {
+                    if (v == "zh" || v == "ja" || v == "en" || v == "auto") s.language = v;
+                }
+                else if (k == "notifylevel")
+                {
+                    if (v == "off" || v == "none" || v == "-1") s.notifyLevel = -1;
+                    else if (v == "low" || v == "0") s.notifyLevel = 0;
+                    else if (v == "medium" || v == "mid" || v == "1") s.notifyLevel = 1;
+                    else if (v == "high" || v == "2") s.notifyLevel = 2;
+                }
+            }
+            if (legacyAlerts)
+            {
+                UpgradeGate(ref s.dailyPaceDefault, s.accountDailyPace);
+                UpgradeGate(ref s.resetCreditDefault, s.accountResetCredit);
+            }
+        }
+
+        public string Key() { return LevelKey(notifyLevel); }
 
         public string Display()
         {
@@ -1142,45 +1293,36 @@ namespace QuotaTrayApp
             return L.T("低档");
         }
 
-        public bool Save(string root)
+        public bool Save(string root) { return SaveSettings(root, false); }
+        private bool SaveSettings(string root, bool migration)
         {
-            string temp = null;
-            try
-            {
-                string text = "# 额度提醒档位：off / low / medium / high" + Environment.NewLine
-                            + "notifyLevel=" + Key() + Environment.NewLine
-                            + "notifySound=" + (notifySound ? "true" : "false") + Environment.NewLine
-                            + "notifyVolume=" + notifyVolume + Environment.NewLine
-                            + "dailyPace=" + (dailyPaceDefault ? "true" : "false") + Environment.NewLine
-                            + "resetCredit=" + (resetCreditDefault ? "true" : "false") + Environment.NewLine
-                            + "autoUpdate=" + (autoUpdate ? "true" : "false") + Environment.NewLine
-                            + "# 语言：auto / zh / ja / en" + Environment.NewLine
-                            + "language=" + language + Environment.NewLine
-                            + "# 找不到 Codex 时可手填 codex.exe 完整路径" + Environment.NewLine
-                            + (string.IsNullOrEmpty(codexPath) ? "" : "codexPath=" + codexPath + Environment.NewLine);
-                text += "theme=" + UiTheme.Normalize(theme) + Environment.NewLine;
-                text += "lastSettingsPage=" + lastSettingsPage + Environment.NewLine;
-                text += "bindingSetupDone=" + bindingSetupDone.ToString().ToLowerInvariant() + Environment.NewLine;
-                text += "codexLookupAttempted=" + codexLookupAttempted.ToString().ToLowerInvariant() + Environment.NewLine;
-                foreach (string slot in new string[] { "a", "b", "c", "d", "e" })
-                    if (accountLevels.ContainsKey(slot)) text += "notify." + slot + "=" + LevelKey(accountLevels[slot]) + Environment.NewLine;
-                foreach (string slot in new string[] { "a", "b", "c", "d", "e" })
-                    if (accountDailyPace.ContainsKey(slot)) text += "dailyPace." + slot + "=" + (accountDailyPace[slot] ? "true" : "false") + Environment.NewLine;
-                foreach (string slot in new string[] { "a", "b", "c", "d", "e" })
-                    if (accountResetCredit.ContainsKey(slot)) text += "resetCredit." + slot + "=" + (accountResetCredit[slot] ? "true" : "false") + Environment.NewLine;
-                string target = Path.Combine(root, "settings.txt");
-                temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                File.WriteAllText(temp, text, new UTF8Encoding(false));
-                if (File.Exists(target)) File.Replace(temp, target, null);
-                else File.Move(temp, target);
-                savedSettingsPage = lastSettingsPage;
-                return true;
-            }
-            catch { return false; }
-            finally
-            {
-                if (temp != null && File.Exists(temp)) try { File.Delete(temp); } catch { }
-            }
+            if (ReadBlocked || String.IsNullOrEmpty(root)) return false;
+            string text = "# 额度提醒档位：off / low / medium / high" + Environment.NewLine
+                        + "notifyLevel=" + Key() + Environment.NewLine
+                        + "notifySound=" + (notifySound ? "true" : "false") + Environment.NewLine
+                        + "notifyVolume=" + notifyVolume + Environment.NewLine
+                        + "alertGates=1" + Environment.NewLine
+                        + "dailyPace=" + (dailyPaceDefault ? "true" : "false") + Environment.NewLine
+                        + "resetCredit=" + (resetCreditDefault ? "true" : "false") + Environment.NewLine
+                        + "autoUpdate=" + (autoUpdate ? "true" : "false") + Environment.NewLine
+                        + "# 语言：auto / zh / ja / en" + Environment.NewLine
+                        + "language=" + language + Environment.NewLine
+                        + "# 找不到 Codex 时可手填 codex.exe 完整路径" + Environment.NewLine
+                        + (string.IsNullOrEmpty(codexPath) ? "" : "codexPath=" + codexPath + Environment.NewLine);
+            text += "theme=" + UiTheme.Normalize(theme) + Environment.NewLine;
+            text += "lastSettingsPage=" + lastSettingsPage + Environment.NewLine;
+            text += "bindingSetupDone=" + bindingSetupDone.ToString().ToLowerInvariant() + Environment.NewLine;
+            text += "codexLookupAttempted=" + codexLookupAttempted.ToString().ToLowerInvariant() + Environment.NewLine;
+            foreach (string slot in accountLevels.Keys.OrderBy(key => key, StringComparer.Ordinal))
+                text += "notify." + slot + "=" + LevelKey(accountLevels[slot]) + Environment.NewLine;
+            foreach (string slot in accountDailyPace.Keys.OrderBy(key => key, StringComparer.Ordinal))
+                text += "dailyPace." + slot + "=" + (accountDailyPace[slot] ? "true" : "false") + Environment.NewLine;
+            foreach (string slot in accountResetCredit.Keys.OrderBy(key => key, StringComparer.Ordinal))
+                text += "resetCredit." + slot + "=" + (accountResetCredit[slot] ? "true" : "false") + Environment.NewLine;
+            if (!file.Save(Path.Combine(root, "settings.txt"), text, migration)) return false;
+            savedSettingsPage = lastSettingsPage;
+            migrationPending = false;
+            return true;
         }
     }
 
@@ -1199,11 +1341,36 @@ namespace QuotaTrayApp
         }
 
         // 7天独立规则；5小时的Tier保持原样。100%耗尽由NotifyWindow单独处理。
-        public static int[] LongTier(int level)
+        internal static bool IsLargePro(string plan)
+        {
+            string key = PlanNames.Normalize(plan);
+            return key == "pro_200" || key == "pro_500";
+        }
+
+        internal static int WeeklyTier(int level, string plan)
+        {
+            if (level < 0) return -1;
+            return Math.Min(level, 2) + (IsLargePro(plan) ? 1 : 0);
+        }
+
+        internal static int WeeklyStep(int level, string plan)
+        {
+            int tier = WeeklyTier(level, plan);
+            return tier == 3 ? 1 : tier == 2 ? 10 : 0;
+        }
+
+        public static int[] LongTier(int level) { return LongTier(level, null); }
+        public static int[] LongTier(int level, string plan)
         {
             if (level < 0) return new int[0];
-            if (level >= 2) return new int[] { 10, 20, 30, 40, 50, 60, 70, 80, 90 };
-            if (level == 1) return new int[] { 25, 50, 75, 90 };
+            int step = WeeklyStep(level, plan);
+            if (step > 0)
+            {
+                int[] thresholds = new int[99 / step];
+                for (int i = 0; i < thresholds.Length; i++) thresholds[i] = (i + 1) * step;
+                return thresholds;
+            }
+            if (WeeklyTier(level, plan) == 1) return new int[] { 25, 50, 75, 90 };
             return new int[] { 85, 95 };
         }
         public static int[] LongFixed() { return LongTier(0); }
@@ -1244,7 +1411,7 @@ namespace QuotaTrayApp
             return L.F("{0} 分钟", Math.Max(1, (int)Math.Ceiling(left.TotalMinutes)));
         }
 
-        internal static string ResetCreditNewBody(int count, double soonestExpiresAt)
+        internal static string ResetCreditNewBody(double soonestExpiresAt)
         {
             string line1 = L.T("收到新重置券");
             string clock = LocalDateAndTime(soonestExpiresAt);
@@ -1252,7 +1419,7 @@ namespace QuotaTrayApp
             return line1 + "\n" + line2;
         }
 
-        internal static string ResetCreditExpiringBody(int count, double soonestExpiresAt)
+        internal static string ResetCreditExpiringBody(double soonestExpiresAt)
         {
             string line1 = L.T("重置券即将过期");
             string left = ResetCreditCountdown(soonestExpiresAt);
@@ -1275,6 +1442,23 @@ namespace QuotaTrayApp
         private const double MinUsedForRecovery = 1.0;
         private double lastUsed = -1;
         private double lastReset = -1;
+        private double lastReadAt;
+        internal bool HadUsage { get { return usedInWindow; } }
+        internal double ReadAt { get { return lastReadAt; } }
+        internal bool AwaitingHistory;
+        internal void MergeDelivery(SavedSample sample)
+        {
+            if (sample.ReadAt != lastReadAt || sample.Reset != lastReset) return;
+            if (sample.Fired != null) fired.UnionWith(sample.Fired);
+            usedInWindow |= sample.UsedInWindow;
+            emptyFired |= sample.EmptyFired;
+        }
+        internal void ReleaseUndelivered(int step)
+        {
+            if (step == 100) emptyFired = false;
+            else fired.Remove(step);
+        }
+        internal double CorrectedFrom { get; private set; }
         private bool emptyFired;
         private bool usedInWindow;
         private readonly System.Collections.Generic.HashSet<int> fired =
@@ -1282,7 +1466,7 @@ namespace QuotaTrayApp
 
         internal sealed class SavedSample
         {
-            public double Used, Reset;
+            public double Used, Reset, ReadAt;
             public bool EmptyFired, UsedInWindow;
             public int[] Fired;
         }
@@ -1293,7 +1477,7 @@ namespace QuotaTrayApp
         {
             var sent = new int[fired.Count];
             fired.CopyTo(sent);
-            return new SavedSample { Used = lastUsed, Reset = lastReset, EmptyFired = emptyFired,
+            return new SavedSample { Used = lastUsed, Reset = lastReset, ReadAt = lastReadAt, EmptyFired = emptyFired,
                 UsedInWindow = usedInWindow, Fired = sent };
         }
 
@@ -1303,11 +1487,17 @@ namespace QuotaTrayApp
                 !(currentReset > 0 && sample.Reset > 0 && Math.Abs(currentReset - sample.Reset) <= ResetToleranceSeconds)) return;
             lastUsed = sample.Used;
             lastReset = sample.Reset;
+            lastReadAt = sample.ReadAt;
             emptyFired = sample.EmptyFired;
             usedInWindow = sample.UsedInWindow;
+            // 旧版周额度记录只保存了整十的提醒。升级后不要因读数短暂回退再补响。
+            if (WindowMinutes == QuotaWindow.WeeklyMinutes && thresholds.Length > 0 && thresholds[0] == 1)
+                foreach (int threshold in thresholds)
+                    if (threshold <= lastUsed) fired.Add(threshold);
             if (sample.Fired != null)
                 foreach (int threshold in sample.Fired)
-                    if (Array.IndexOf(thresholds, threshold) >= 0) fired.Add(threshold);
+                    // Delivery history belongs to the period, including steps in a temporarily inactive tier.
+                    if (threshold > 0 && threshold < 100) fired.Add(threshold);
         }
 
         internal void CorrectDeadline(double previousReset, double correctedReset)
@@ -1326,10 +1516,27 @@ namespace QuotaTrayApp
             return FireAt(used, resetsAt, confirmedNewWindow, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         }
 
+        internal bool ShortRollover(double previous, double current, double now)
+        {
+            return WindowMinutes == QuotaWindow.FiveHourMinutes && previous > 0 && previous <= now &&
+                current > now && current - previous > ResetToleranceSeconds &&
+                current <= now + 60 * WindowMinutes + ResetToleranceSeconds;
+        }
+
+        internal bool ShortCorrection(double previous, double current, double now, double readAt)
+        {
+            // Both deadlines still cover the preceding sample. A moving clock alone
+            // must not rearm exhaustion, suppress a crossing or announce a recovery.
+            return WindowMinutes > 0 && !QuotaWindow.IsLong(WindowMinutes) &&
+                previous > now && current > now && readAt > 0 && readAt <= now &&
+                current - WindowMinutes * 60 <= readAt;
+        }
+
         internal int FireAt(double used, double resetsAt, bool confirmedNewWindow, double now)
         {
             Exhausted = false;
             Recovered = false;
+            CorrectedFrom = 0;
             if (used < 0)
             {
                 lastUsed = -1;
@@ -1337,24 +1544,32 @@ namespace QuotaTrayApp
             }
 
             bool hasResetTimes = lastReset > 0 && resetsAt > 0;
-            bool largeDrop = WindowMinutes != QuotaWindow.WeeklyMinutes && lastUsed >= 0 && used + 30 < lastUsed;
-            // A short window can already be exhausted on its first post-rollover sample.
-            // A deadline correction or an already-full cold start is not such a transition.
-            bool exhaustedAfterReset = WindowMinutes == QuotaWindow.FiveHourMinutes && lastUsed >= 0 &&
-                hasResetTimes && lastReset <= now && resetsAt > now && resetsAt - lastReset > ResetToleranceSeconds &&
-                resetsAt <= now + 60 * WindowMinutes + ResetToleranceSeconds && QuotaWindow.IsExhausted(used);
-            bool reset = confirmedNewWindow || (hasResetTimes && Math.Abs(resetsAt - lastReset) > ResetToleranceSeconds) || largeDrop;
+            bool shortWindow = WindowMinutes > 0 && !QuotaWindow.IsLong(WindowMinutes);
+            bool largeDrop = !hasResetTimes && WindowMinutes != QuotaWindow.WeeklyMinutes && lastUsed >= 0 && used + 30 < lastUsed;
+            bool cleared = hasResetTimes && shortWindow && lastUsed > 0 && used == 0;
+            bool moved = hasResetTimes && Math.Abs(resetsAt - lastReset) > ResetToleranceSeconds;
+            if (moved && !cleared && !confirmedNewWindow && ShortCorrection(lastReset, resetsAt, now, lastReadAt))
+            {
+                CorrectedFrom = lastReset;
+                moved = false;
+            }
+            lastReadAt = now;
+            // A short window can cross thresholds while offline. Require a known
+            // elapsed cutoff and a plausible new one, never just a date correction.
+            bool shortRollover = lastUsed >= 0 && ShortRollover(lastReset, resetsAt, now);
+            bool reset = confirmedNewWindow || moved || largeDrop || cleared;
             if (reset)
             {
-                Recovered = confirmedNewWindow || (usedInWindow && lastUsed > used && (hasResetTimes ? resetsAt > lastReset + ResetToleranceSeconds : largeDrop));
+                Recovered = confirmedNewWindow || (usedInWindow && lastUsed > used &&
+                    (cleared || (hasResetTimes ? resetsAt > lastReset + ResetToleranceSeconds : largeDrop)));
                 fired.Clear();
                 emptyFired = false;
                 usedInWindow = used >= MinUsedForRecovery;
                 // A verified new window starts at zero, including when its first read already has usage.
-                lastUsed = confirmedNewWindow || exhaustedAfterReset ? 0 : used;
+                lastUsed = confirmedNewWindow || shortRollover ? 0 : used;
                 lastReset = resetsAt;
-                if (exhaustedAfterReset) Recovered = false;
-                if (!confirmedNewWindow && !exhaustedAfterReset) return 0;
+                if (shortRollover && QuotaWindow.IsExhausted(used)) Recovered = false;
+                if (!confirmedNewWindow && !shortRollover) return 0;
             }
 
             if (used >= MinUsedForRecovery) usedInWindow = true;
@@ -1362,10 +1577,11 @@ namespace QuotaTrayApp
             double prev = lastUsed;
             lastUsed = used;
             lastReset = resetsAt;
-            if (baseline) return 0;
+            // A corrected reading after exhaustion must not rearm a newly selected tier.
+            if (baseline || emptyFired) return 0;
 
             // 用光了：单独一档，不走阈值表，因为文案和提示音都不一样
-            if (!QuotaWindow.IsExhausted(prev) && QuotaWindow.IsExhausted(used) && !emptyFired)
+            if (!QuotaWindow.IsExhausted(prev) && QuotaWindow.IsExhausted(used))
             {
                 emptyFired = true;
                 Exhausted = true;
@@ -2394,6 +2610,106 @@ namespace QuotaTrayApp
             try { store.SetValue(ref key, ref v); }
             finally { Marshal.FreeCoTaskMem(v.value); }
         }
+        // Read the saved file in one Shell Link object. Resolving its ID
+        // through a separate Explorer folder view can outlive a frame and
+        // can mix the saved path with a cached property from an older link.
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
+            void GetIDList(); void SetIDList(); void GetDescription(); void SetDescription();
+            void GetWorkingDirectory(); void SetWorkingDirectory();
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int size);
+            void SetArguments(); void GetHotkey(); void SetHotkey(); void GetShowCmd(); void SetShowCmd();
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int size, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string file, int index);
+        }
+
+        [DllImport("ole32.dll")] private static extern int PropVariantClear(ref PropVariant value);
+
+        // Read the ID, target, arguments and icon from the same file. The shell
+        // folder view may still refer to a previous pin with the same name.
+        private static string PinIcon(IShellLinkW link, string executable)
+        {
+            var id = new PropertyKey { format = appModel, id = 5 };
+            PropVariant value;
+            ((IPropertyStore)link).GetValue(ref id, out value);
+            try
+            {
+                if (value.type != 31 || value.value == IntPtr.Zero ||
+                    Marshal.PtrToStringUni(value.value) != Program.LiveTaskbarId) return null;
+            }
+            finally { PropVariantClear(ref value); }
+            var text = new StringBuilder(32768);
+            const uint rawPath = 4;
+            link.GetPath(text, text.Capacity, IntPtr.Zero, rawPath);
+            if (!String.Equals(text.ToString(), executable, StringComparison.OrdinalIgnoreCase)) return null;
+            link.GetArguments(text.Clear(), text.Capacity);
+            string args = text.ToString();
+            if (!String.IsNullOrWhiteSpace(args) && args != "--settings") return null;
+            int index;
+            link.GetIconLocation(text.Clear(), text.Capacity, out index);
+            if (index != 0) return null;
+            string icon = text.ToString();
+            if (icon.Length == 0 || String.Equals(icon, executable, StringComparison.OrdinalIgnoreCase)) return icon;
+            string folder = Path.Combine(Path.GetDirectoryName(executable), "quota-icons") + Path.DirectorySeparatorChar;
+            if (!icon.StartsWith(folder, StringComparison.OrdinalIgnoreCase) ||
+                !icon.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)) return null;
+            try { return String.Equals(Path.GetFullPath(icon), icon, StringComparison.OrdinalIgnoreCase) ? icon : null; }
+            catch (ArgumentException) { return null; }
+            catch (NotSupportedException) { return null; }
+            catch (PathTooLongException) { return null; }
+        }
+
+        private static bool SamePinFile(string path, DateTime stamp)
+        {
+            return (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0 &&
+                File.GetLastWriteTimeUtc(path) == stamp;
+        }
+
+        internal static string AccessPin(string path, string executable, DateTime stamp, string expected = null,
+            string replacement = null, Func<bool> beforeSave = null, Func<bool> current = null)
+        {
+            if (!SamePinFile(path, stamp)) return null;
+            // Staging can outlast an unpin/re-pin. Timestamp alone does not
+            // distinguish a replacement from the original or an in-place edit.
+            var before = replacement == null ? null : TrayContext.DesktopIconStorage.ReadProof(path);
+            if (replacement != null && (before == null || beforeSave == null || current == null)) return null;
+            var link = (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(
+                new Guid("00021401-0000-0000-C000-000000000046")));
+            try
+            {
+                var file = (System.Runtime.InteropServices.ComTypes.IPersistFile)link;
+                file.Load(path, replacement == null ? 0 : 2);
+                string icon = PinIcon(link, executable);
+                if (icon == null || !SamePinFile(path, stamp)) return null;
+                if (replacement == null) return icon;
+                if (!String.Equals(expected, icon, StringComparison.OrdinalIgnoreCase)) return null;
+                link.SetIconLocation(replacement, 0);
+                if (!beforeSave() || !SamePinFile(path, stamp) ||
+                    !before.Matches(TrayContext.DesktopIconStorage.ReadProof(path)) || !current()) return null;
+                file.Save(path, true);
+                return replacement;
+            }
+            finally { Marshal.ReleaseComObject(link); }
+        }
+
+        internal static bool SavedPinMatches(string path, string executable, string icon, DateTime stamp)
+        {
+            return !String.IsNullOrEmpty(icon) &&
+                String.Equals(AccessPin(path, executable, stamp), icon, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static void ApplyIfChanged(ref string current, string icon, Action<string> write)
+        {
+            if (current == icon) return;
+            // A COM setter can fail after changing the resource. Only a
+            // completed write may be reused, including when clearing it.
+            current = String.Empty;
+            write(icon);
+            current = icon;
+        }
+
         internal static void Apply(IntPtr hwnd, string icon, string exe)
         {
             Guid iid = typeof(IPropertyStore).GUID;
@@ -2411,189 +2727,2203 @@ namespace QuotaTrayApp
         }
     }
 
-    // Owned popups follow the shell's stacking order synchronously. Keep their
-    // message pump away from settings, network, file I/O and UI Automation.
-    internal sealed class PinnedGaugeHost : IDisposable
+    // Explorer can clear the button while resolving a cold icon. During the
+    // exchange, keep one native sample. Explorer alone reveals the new
+    // reading, so a delayed shell redraw cannot undo an early replacement.
+    internal sealed class PinFrame : NativeWindow, IDisposable
     {
-        private readonly object gate = new object();
-        private bool running, stopped;
-        private string key;
-        private Func<int, Bitmap> render;
-        private SynchronizationContext context;
-
-        internal void Show(string frame, Func<int, Bitmap> draw)
+        private const int NoRedirect = 0x00200000, ToolLayer = 0x080800A0;
+        private const int TransitionsForcedDisabled = 3;
+        private const uint ShowInactive = 0x53;
+        private IDevice device;
+        private ITarget target;
+        private IVisual visual, first, second;
+        private IEffect effect, firstEffect, secondEffect;
+        private IAnimation clock, firstClock, secondClock, writeClock;
+        private IVisual stationary;
+        private IEffect stationaryEffect;
+        private IAnimation stationaryClock, passingClock;
+        private volatile bool extended;
+        internal bool Extended { get { return extended; } }
+        private IntPtr bitmap;
+        private int sourceLimit = 3;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FrameStats
         {
-            lock (gate)
+            public long Last;
+            public uint Rate, Scale;
+            public long Now, Frequency, Next;
+        }
+        internal long Period;
+
+        internal static bool Unavailable(Exception ex)
+        {
+            return ex is ExternalException || ex is DllNotFoundException || ex is EntryPointNotFoundException ||
+                ex is BadImageFormatException || ex is NotSupportedException || ex is InvalidCastException ||
+                ex is ArgumentException || ex is UnauthorizedAccessException;
+        }
+
+        internal static double HandoffSeconds(long period, bool intermediate = false)
+        {
+            // A cold reload may still need sample 2T. During a burst, the
+            // source or the first verified stop can be reassigned at 2T.
+            if (period <= 0 || period > 500000) return 0.001;
+            return (intermediate ? 1.5 : 2.5) * period / TimeSpan.TicksPerSecond;
+        }
+
+        internal static double StationarySeconds(long period)
+        {
+            return period <= 0 || period > 500000 ? 0.001 : 4.5 * period / TimeSpan.TicksPerSecond;
+        }
+
+        internal bool Prepare(IntPtr source, IntPtr bar, Rectangle box, int margin, bool shortMove, bool allowExtension)
+        {
+            CreateHandle(new CreateParams { Parent = bar, Style = unchecked((int)0x80000000),
+                ExStyle = NoRedirect | ToolLayer,
+                X = box.X - margin, Y = box.Y, Width = box.Width + 2 * margin, Height = box.Height });
+            int disable = 1;
+            if (DwmSetWindowAttribute(Handle, TransitionsForcedDisabled, ref disable, 4) < 0 ||
+                !SetLayeredWindowAttributes(Handle, 0, 255, 2)) return false;
+            Guid iid = typeof(IDevice).GUID;
+            DCompositionCreateDevice(IntPtr.Zero, ref iid, out device);
+            FrameStats timing;
+            device.GetFrameStatistics(out timing);
+            if (timing.Rate != 0 && timing.Scale != 0)
+                Period = 10000000L * timing.Scale / timing.Rate;
+            device.CreateTargetForHwnd(Handle, true, out target);
+            device.CreateVisual(out visual);
+            if (allowExtension)
             {
-                if (stopped || key == frame) return;
-                key = frame;
-                render = draw;
-                if (!running)
-                {
-                    running = true;
-                    var thread = new Thread(Run) { Name = "Quota taskbar surface", IsBackground = true };
-                    thread.SetApartmentState(ApartmentState.STA);
-                    thread.Start();
-                }
-                else if (context != null) context.Post(Apply, null);
+                // Share one absolute deadline between a delayed launch
+                // and a verified destination. Moving cannot reset it.
+                device.CreateVisual(out stationary);
+                stationary.AddVisual(visual, true, null);
+                device.CreateEffectGroup(out stationaryEffect);
+                stationaryClock = CreateClock(StationarySeconds(Period));
+                if (shortMove) passingClock = CreateClock(PassingSeconds(Period));
+                else if (PairBudget(Period) > 0)
+                    pairClock = CreateClock(PairBudget(Period) / (double)TimeSpan.TicksPerSecond);
+            }
+            visual.SetOffsetX(margin);
+            device.CreateSurfaceFromHwnd(source, out bitmap);
+            // The layers all reuse one captured bitmap. Individual deadlines
+            // let us revoke just the last sample without restarting a clock.
+            visual.SetContent(bitmap);
+            device.CreateVisual(out first);
+            first.SetContent(bitmap);
+            visual.AddVisual(first, true, null);
+            if (shortMove)
+            {
+                device.CreateVisual(out second);
+                second.SetContent(bitmap);
+                visual.AddVisual(second, false, first);
+                device.CreateEffectGroup(out secondEffect);
+                secondClock = CreateClock(HandoffSeconds(Period, true));
+            }
+            device.CreateEffectGroup(out firstEffect);
+            firstClock = CreateClock(0.001);
+            device.CreateEffectGroup(out effect);
+            clock = CreateClock(HandoffSeconds(Period));
+            // Explorer can start reloading on Save, before the explicit
+            // notification. Cover the same short gap in either path.
+            writeClock = CreateClock(HandoffSeconds(Period));
+            device.Commit();
+            return SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, ShowInactive);
+        }
+
+        private IAnimation CreateClock(double duration)
+        {
+            IAnimation value;
+            device.CreateAnimation(out value);
+            try
+            {
+                value.AddCubic(0, 1, 0, 0, 0);
+                value.End(duration, 0);
+                return value;
+            }
+            catch
+            {
+                Release(ref value);
+                throw;
             }
         }
 
+        internal void ObserveClock()
+        {
+            FrameStats at;
+            try { device.GetFrameStatistics(out at); }
+            catch (Exception ex)
+            {
+                if (!Unavailable(ex)) throw;
+                return;
+            }
+            moveBefore = FrameDeadline(Period, at.Frequency, at.Now, at.Next);
+        }
+
+        internal bool Present(bool beforeWrite, long? writeStarted)
+        {
+            try
+            {
+                if (!beforeWrite)
+                {
+                    firstEffect.SetOpacity(firstClock);
+                    first.SetEffect(firstEffect);
+                    if (stationary != null)
+                    {
+                        stationaryEffect.SetOpacity(stationaryClock);
+                        stationary.SetEffect(stationaryEffect);
+                    }
+                    if (second != null)
+                    {
+                        secondEffect.SetOpacity(secondClock);
+                        second.SetEffect(secondEffect);
+                    }
+                }
+                effect.SetOpacity(beforeWrite ? writeClock : clock);
+                visual.SetEffect(effect);
+                // Moving the visual never restarts this clock.
+                target.SetRoot(stationary ?? visual);
+                // A previous monitor or the link check can consume the
+                // remaining budget. Do not resume expired pixels here.
+                if (writeStarted.HasValue && PinnedGauge.RenewSample(Period,
+                    Stopwatch.GetTimestamp() - writeStarted.Value)) return false;
+                if (!beforeWrite) shownAt = Stopwatch.GetTimestamp();
+                device.Commit();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (!Unavailable(ex)) throw;
+                return false;
+            }
+        }
+
+        // A reflow can reach the original slot or the first confirmed
+        // stop before the WinEvent pump gets the new geometry. Only
+        // withdraw this surface. Never draw, move or extend it here.
+        private readonly object batch = new object();
+        private volatile object watcher;
+        internal bool Watching { get { return watcher != null; } }
+
+        internal static bool WithinSource(long period, long elapsed, bool stationary = false)
+        {
+            return period > 0 && period <= 500000 && elapsed >= 0 &&
+                elapsed < (stationary ? 9L : 5L) * period * Stopwatch.Frequency / (2L * TimeSpan.TicksPerSecond);
+        }
+
+        // Two simultaneous launches can leave a running group in its
+        // original slot for longer than the shell call. Keep only that
+        // source, bounded by its first presentation and exact geometry.
+        private IAnimation pairClock;
+        // Reserve before SetOpacity. Expiry and the shortcut worker can
+        // close the opportunity, but cannot strand an in-flight extension.
+        internal sealed class PairLease
+        {
+            private const int Available = 0, Held = 1, Closed = 2;
+            private int state;
+            private volatile bool retired;
+
+            internal bool TryHold()
+            {
+                return Interlocked.CompareExchange(ref state, Held, Available) == Available;
+            }
+
+            internal bool Seal()
+            {
+                return Interlocked.CompareExchange(ref state, Closed, Available) == Held;
+            }
+
+            internal void Retire()
+            {
+                if (Seal()) retired = true;
+            }
+
+            internal bool Retired { get { return retired; } }
+        }
+
+        private readonly PairLease pair = new PairLease();
+        internal void RetireWindow() { pair.Retire(); }
+
+        internal static long PairBudget(long period)
+        {
+            return period <= 0 || period > 500000 ? 0 : Math.Min(3200000L, 21L * period / 2);
+        }
+
+        // A relative opacity clock can start a frame after Commit.
+        // Continue a pin's withdrawal check through that last sample.
+        // This must never extend a visible clock or allow another move.
+        internal bool InSourceWindow(long elapsed, bool clipOnly = false)
+        {
+            return WithinSource(Period, elapsed, Extended || clipOnly) ||
+                (elapsed >= 0 && pair.Seal() &&
+                elapsed < PairBudget(Period) * Stopwatch.Frequency / TimeSpan.TicksPerSecond);
+        }
+
+        internal bool WaitingForPair
+        {
+            get { return Watching && pair.Seal() && !pair.Retired && InSourceWindow(Stopwatch.GetTimestamp() - shownAt); }
+        }
+
+        internal void OnSecondOpen()
+        {
+            if (!Watching || !Extended || pairClock == null) return;
+            lock (batch)
+            {
+                if (!Watching || !WithinSource(Period, Stopwatch.GetTimestamp() - shownAt, true) ||
+                    !pair.TryHold()) return;
+                try
+                {
+                    pairClock.SetAbsoluteBeginTime(shownAt);
+                    stationaryEffect.SetOpacity(pairClock);
+                    // COM setup can itself consume the old clock. Clearing
+                    // the root also discards this uncommitted opacity.
+                    if (pair.Retired || !Watching ||
+                        !WithinSource(Period, Stopwatch.GetTimestamp() - shownAt, true))
+                    {
+                        Clear();
+                        return;
+                    }
+                    device.Commit();
+                }
+                catch (Exception ex)
+                {
+                    if (!Unavailable(ex)) throw;
+                    Clear();
+                }
+            }
+        }
+
+        internal bool CanArmSource
+        {
+            get { return PinnedGauge.Glyph.CanHoldSource(Period, Stopwatch.GetTimestamp() - shownAt); }
+        }
+
+        internal bool WithinLaunch() { return Watching && CanArmSource; }
+
+        internal void WatchSource(Func<bool> unchanged, int clipWidth = 0)
+        {
+            long start = shownAt;
+            if (start <= 0 || !WithinSource(Period, Stopwatch.GetTimestamp() - start, Extended)) return;
+            object token = new object();
+            // Only the window pump starts a watch. A returning probe from
+            // the previous slot must not disarm the new one.
+            if (Watching) return;
+            watcher = token;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    // 1.2 ms between checks. The same original clock
+                    // also bounds a second, batched window opening.
+                    PinnedGaugeHost.WaitWhile(12000L, delegate
+                    {
+                        if (watcher != token || !InSourceWindow(Stopwatch.GetTimestamp() - start, clipWidth > 0)) return false;
+                        if (!pair.Retired && unchanged()) return true;
+                        lock (batch)
+                        {
+                            if (watcher == token && InSourceWindow(Stopwatch.GetTimestamp() - start, clipWidth > 0))
+                            {
+                                if (clipWidth > 0)
+                                {
+                                    // Clip the original. Only a fresh UIA reading
+                                    // can move it to a confirmed first stop.
+                                    visual.SetOffsetX(-clipWidth);
+                                    device.Commit();
+                                }
+                                else DetachSource();
+                            }
+                        }
+                        return false;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    // The original compositor clock and WinEvents still
+                    // expire the image if the timer or device is unavailable.
+                    if (!Unavailable(ex)) throw;
+                }
+                finally { lock (batch) if (watcher == token) watcher = null; }
+            });
+        }
+
+        // A Commit submits the entire device batch. Drain a withdrawal
+        // before changing the source, moving it or releasing its COM objects.
+        private void StopWatching()
+        {
+            lock (batch) watcher = null;
+        }
+
+        private void DetachSource()
+        {
+            target.SetRoot(null);
+            device.Commit();
+        }
+
+        internal void LimitSource(bool keepSecond)
+        {
+            StopWatching();
+            int count = keepSecond && second != null ? 2 : 1;
+            if (count >= sourceLimit) return;
+            sourceLimit = count;
+            try
+            {
+                visual.SetContent(IntPtr.Zero);
+                if (!keepSecond && second != null) second.SetContent(IntPtr.Zero);
+                device.Commit();
+            }
+            catch (Exception ex)
+            {
+                if (!Unavailable(ex)) throw;
+                Clear();
+            }
+        }
+
+        internal void Suspend(int width)
+        {
+            StopWatching();
+            sourceLimit = 0;
+            // Clip while UIA confirms the new position. Keep the same visual
+            // and its original clock running, including if the provider stalls.
+            visual.SetOffsetX(-width);
+            device.Commit();
+        }
+
+        internal static bool CanExtend(long period, long elapsed)
+        {
+            // Reserve the final quarter of a period before the 2.5T clock.
+            return period > 0 && period <= 500000 && elapsed >= 0 &&
+                elapsed <= 9L * period * Stopwatch.Frequency / (4L * TimeSpan.TicksPerSecond);
+        }
+
+        // A slow shell reply may still precede a blank on sample 3 or 4.
+        // Only lift the inner deadline. The stationary parent was armed
+        // on the original commit and expires even if this thread stalls.
+        internal void HoldStationary()
+        {
+            if (stationary == null || sourceLimit != 3 || Extended) return;
+            try
+            {
+                lock (batch)
+                {
+                    // The worker can hold this lock across a compositor
+                    // call. Never lift a clock that could already be over.
+                    if (!CanExtend(Period, Stopwatch.GetTimestamp() - shownAt)) return;
+                    visual.SetEffect(null);
+                    if (!CanExtend(Period, Stopwatch.GetTimestamp() - shownAt))
+                    {
+                        Clear();
+                        return;
+                    }
+                    extended = true;
+                    device.Commit();
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!Unavailable(ex)) throw;
+                Clear();
+            }
+        }
+
+        internal enum Move { Skip, Brief, Full, Landed, Passing }
+
+        private long shownAt, moveBefore;
+        internal bool Clocked { get { return moveBefore > 0; } }
+
+        // The compositor estimate can veto a late landing. It can never
+        // extend a sample or authorize drawing at an unverified location.
+        internal static long FrameDeadline(long period, long frequency, long now, long next)
+        {
+            if (period <= 0 || period > 500000 || frequency != Stopwatch.Frequency ||
+                now <= 0 || next <= now) return 0;
+            return next - now <= 2L * period * frequency / TimeSpan.TicksPerSecond ? next : 0;
+        }
+
+        internal static bool MissedLanding(Move move, long deadline, long now)
+        {
+            // A running group can already show the new value at its
+            // destination when the closing neighbor finally moves.
+            return (move == Move.Full || move == Move.Passing || move == Move.Landed) &&
+                deadline > 0 && now >= deadline;
+        }
+
+        internal static double PassingSeconds(long period)
+        {
+            return period <= 0 || period > 500000 ? 0.001 : 3.5 * period / TimeSpan.TicksPerSecond;
+        }
+
+        // A second launch makes this position temporary. The compositor
+        // must release it even if the next geometry callback is late. Use
+        // the original presentation time, never the arrival of the warning.
+        private bool LimitLanding()
+        {
+            if (passingClock == null || shownAt <= 0) return false;
+            passingClock.SetAbsoluteBeginTime(shownAt);
+            stationaryEffect.SetOpacity(passingClock);
+            return true;
+        }
+
+        internal bool ShortenLanding()
+        {
+            try
+            {
+                lock (batch)
+                {
+                    if (!Extended || !LimitLanding()) return false;
+                    device.Commit();
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!Unavailable(ex)) throw;
+                return false;
+            }
+        }
+
+        internal static bool CanEnter(long period, long elapsed, bool closing = false, bool reacquired = false)
+        {
+            // After a reflow forced a new sample of the saved pin, Explorer
+            // can expose the refreshed icon on the very next close. A
+            // late replay of the old sample would overwrite that frame.
+            long tenths = !closing ? 19L : (reacquired ? 10L : 15L);
+            return period > 0 && period <= 500000 && elapsed >= 0 &&
+                elapsed <= tenths * period * Stopwatch.Frequency / (10L * TimeSpan.TicksPerSecond);
+        }
+
+        internal bool Follow(int offset, Move move, long started, Func<bool> isCurrent,
+            bool closing = false, bool reacquired = false)
+        {
+            StopWatching();
+            // Never restart the original clocks. A late request can safely
+            // move a short visual. Its first presentation may lag the CPU
+            // timestamp, and an expired surface stays transparent.
+            bool brief = move == Move.Brief;
+            if (Extended || move == Move.Skip || (brief && second == null)) return false;
+            visual.SetOffsetX(offset);
+            if (move == Move.Passing && !LimitLanding()) return false;
+            if ((move == Move.Landed || move == Move.Passing) && stationary != null)
+            {
+                extended = true;
+                visual.SetEffect(null);
+            }
+            visual.SetContent(brief ? IntPtr.Zero : bitmap);
+            if (second != null) second.SetContent(brief ? bitmap : IntPtr.Zero);
+            // A pending clip, an effect change or the final shell read
+            // may cost a frame. Do not restore a stale slot even when
+            // GetFrameStatistics did not supply a valid deadline.
+            if (isCurrent != null && !isCurrent()) return false;
+            if ((move == Move.Passing || move == Move.Landed) &&
+                !CanEnter(Period, Stopwatch.GetTimestamp() - started, closing, reacquired)) return false;
+            if (MissedLanding(move, moveBefore, Stopwatch.GetTimestamp())) return false;
+            device.Commit();
+            return true;
+        }
+
+        internal void Clear()
+        {
+            StopWatching();
+            if (target == null) return;
+            try
+            {
+                DetachSource();
+            }
+            catch (Exception ex)
+            {
+                if (!Unavailable(ex)) throw;
+                ShowWindow(Handle, 0);
+            }
+        }
+
+        public void Dispose()
+        {
+            StopWatching();
+            if (bitmap != IntPtr.Zero) { Marshal.Release(bitmap); bitmap = IntPtr.Zero; }
+            Release(ref stationary);
+            Release(ref stationaryEffect);
+            Release(ref pairClock);
+            Release(ref passingClock);
+            Release(ref stationaryClock);
+            Release(ref second);
+            Release(ref secondEffect);
+            Release(ref secondClock);
+            Release(ref first);
+            Release(ref firstClock);
+            Release(ref writeClock);
+            Release(ref firstEffect);
+            Release(ref clock);
+            Release(ref effect);
+            Release(ref visual);
+            Release(ref target);
+            Release(ref device);
+            if (Handle != IntPtr.Zero) DestroyHandle();
+        }
+
+        private static void Release<T>(ref T value) where T : class
+        {
+            if (value == null) return;
+            Marshal.ReleaseComObject(value);
+            value = null;
+        }
+
+        [DllImport("dcomp.dll", ExactSpelling = true, PreserveSig = false)]
+        private static extern void DCompositionCreateDevice(IntPtr dxgi, ref Guid iid, out IDevice device);
+        [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int key, ref int value, int size);
+        [DllImport("user32.dll")] private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint key, byte alpha, int flags);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr order, int x, int y, int w, int h, uint flags);
+        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+
+        // dcomp.h and dcompanimation.h. Keep the unused vtable slots in ABI order.
+        [ComImport, Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IDevice
+        {
+            void Commit();
+            void WaitForCommitCompletion(); void GetFrameStatistics(out FrameStats stats);
+            void CreateTargetForHwnd(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool topmost, out ITarget target);
+            void CreateVisual(out IVisual visual);
+            void CreateSurface(); void CreateVirtualSurface(); void CreateSurfaceFromHandle();
+            void CreateSurfaceFromHwnd(IntPtr hwnd, out IntPtr surface);
+            void CreateTranslateTransform(); void CreateScaleTransform(); void CreateRotateTransform();
+            void CreateSkewTransform(); void CreateMatrixTransform(); void CreateTransformGroup();
+            void CreateTranslateTransform3D(); void CreateScaleTransform3D(); void CreateRotateTransform3D();
+            void CreateMatrixTransform3D(); void CreateTransform3DGroup();
+            void CreateEffectGroup(out IEffect effect);
+            void CreateRectangleClip();
+            void CreateAnimation(out IAnimation animation);
+        }
+        [ComImport, Guid("EACDD04C-117E-4E17-88F4-D1B12B0E3D89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ITarget { void SetRoot(IVisual visual); }
+        [ComImport, Guid("4D93059D-097B-4651-9A60-F0F25116E2F3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IVisual
+        {
+            void SetOffsetXAnimation(); void SetOffsetX(float offset); void SetOffsetYAnimation(); void SetOffsetY();
+            void SetTransform(); void SetTransformMatrix(); void SetTransformParent();
+            void SetEffect(IEffect effect);
+            void SetBitmapInterpolationMode(); void SetBorderMode(); void SetClip(); void SetClipRect();
+            void SetContent(IntPtr surface);
+            void AddVisual(IVisual child, [MarshalAs(UnmanagedType.Bool)] bool above, IVisual reference);
+        }
+        [ComImport, Guid("A7929A74-E6B2-4BD6-8B95-4040119CA34D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IEffect { void SetOpacity(IAnimation animation); }
+        [ComImport, Guid("CBFD91D9-51B2-45E4-B3DE-D19CCFB863C5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAnimation
+        {
+            void Reset(); void SetAbsoluteBeginTime(long beginTime);
+            void AddCubic(double start, float constant, float linear, float quadratic, float cubic);
+            void AddSinusoidal(); void AddRepeat();
+            void End(double time, float value);
+        }
+    }
+
+    // Explorer owns the icon and all movement. On a cold ICO load Windows
+    // can clear its image for one compositor frame. Only the shortcut worker
+    // waits for the stationary button to be protected, never the settings UI.
+    internal sealed class PinnedGaugeHost : IDisposable
+    {
+        internal enum SampleMode { First, Retry, RetryAfterSave, RetryAfterRepair }
+
+        internal static SampleMode RetryMode(bool saved, bool repair)
+        {
+            if (!saved) return SampleMode.Retry;
+            // A repair also wrote the link, but cannot start another
+            // alignment or extend the ordinary bounds retry budget.
+            return repair ? SampleMode.RetryAfterRepair : SampleMode.RetryAfterSave;
+        }
+
+        private sealed class Swap
+        {
+            internal bool Ready, Revealed, Cancelled, Committed, EndOfRow, BeforeWrite, PinOnly;
+            internal SampleMode Mode;
+            internal bool SinglePin, Clocked;
+            internal bool FastBounds { get { return PinOnly && Mode == SampleMode.RetryAfterSave; } }
+            internal bool Reacquired { get { return FastBounds || (PinOnly && Mode == SampleMode.RetryAfterRepair); } }
+            internal string Key, PreviousKey;
+            internal long GuardStart, Revealing;
+            internal volatile Func<bool> IsCurrent;
+            internal long Period;
+            internal PinnedGauge.Reading[] Samples;
+            internal PinFrame Source;
+
+            // Visual invalidation can race the handoff. Once the link is
+            // committed it is revalidated at each native call independently.
+            internal void DropFrame() { if (!Committed) Cancelled = true; }
+        }
+
+        private readonly object gate = new object();
+        private Swap current;
+        private Swap attached; // accessed only on the surface thread
+        private bool running, stopped;
+        private SynchronizationContext context;
         private PinnedGauge gauge;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr CreateWaitableTimerExW(IntPtr security, string name, uint flags, uint access);
+        [DllImport("kernel32.dll")] private static extern bool SetWaitableTimer(IntPtr timer, ref long due, int period,
+            IntPtr callback, IntPtr state, bool resume);
+        [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+
+        // Align a single publication on the shortcut worker. The period and
+        // relative timer use 100 ns units. No system timer changes.
+        internal static long FrameDelay(long period, bool endOfRow = false, bool pinOnly = false)
+        {
+            if (period <= 0 || period > 500000) return 0;
+            // A standalone pin with a right neighbor can reflow one sample
+            // later than a running group. Give it more of the same cycle.
+            if (endOfRow) return period / 3;
+            return period / (pinOnly ? 2 : 4);
+        }
+
+        internal static bool AlignSavedPin(long period, bool endOfRow, Func<bool> valid,
+            Action flush, Action<long> pause, bool alignedForWrite = false, bool pinOnly = false)
+        {
+            if (!valid()) return false;
+            // GuardWrite already aligned the saved link. Waiting a second
+            // frame here separates the two shell reloads during a press.
+            // Only a new sample or an unchanged link needs alignment.
+            if (period <= 0 || alignedForWrite) return true;
+            flush();
+            if (!valid()) return false;
+            long delay = FrameDelay(period, endOfRow, pinOnly);
+            if (delay > 0) pause(delay);
+            return valid();
+        }
+
+        private static void WaitForHandoff(long delay)
+        {
+            WaitWhile(delay, null);
+        }
+
+        // Reuse one high-resolution timer for a short check. A failed
+        // wait must end the check, never fall back to a spin loop.
+        internal static void WaitWhile(long delay, Func<bool> pending)
+        {
+            long due = -delay;
+            const uint highResolution = 2, modifyAndSynchronize = 0x100002;
+            IntPtr timer = CreateWaitableTimerExW(IntPtr.Zero, null, highResolution, modifyAndSynchronize);
+            if (timer == IntPtr.Zero) return;
+            try
+            {
+                do
+                {
+                    if (pending != null && !pending()) return;
+                    if (!SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false) ||
+                        WaitForSingleObject(timer, 24) != 0) return;
+                }
+                while (pending != null);
+            }
+            finally { CloseHandle(timer); }
+        }
+
+        internal static void FlushFrame()
+        {
+            try { DwmFlush(); }
+            catch (DllNotFoundException) { }
+        }
+
+        internal bool Stage(Func<bool> isCurrent, string key, string previousKey, SampleMode mode = SampleMode.First,
+            Func<bool> pressed = null)
+        {
+            if (pressed == null) pressed = PinnedGauge.PointerDown;
+            if (pressed() || !isCurrent()) return false;
+            bool ready;
+            var job = new Swap { IsCurrent = isCurrent, Key = key, PreviousKey = previousKey };
+            lock (gate)
+            {
+                if (stopped) return false;
+                job.PinOnly = PinOnly;
+                job.Mode = mode;
+                Swap previous = current;
+                if (previous != null && context != null) context.Post(delegate { Detach(previous); }, null);
+                current = job;
+                if (!running)
+                {
+                    var worker = new Thread(Run) { Name = "Quota taskbar surface", IsBackground = true };
+                    // Only this window pump and its short withdrawal check
+                    // share composition objects. Shell links stay on the STA.
+                    worker.SetApartmentState(ApartmentState.MTA);
+                    worker.Start();
+                    running = true;
+                }
+                else if (context != null) context.Post(Apply, job);
+                ready = Monitor.Wait(gate, 1700) && !stopped && job.Ready && !job.Cancelled;
+            }
+            // The surface pump can defer the entire sampling window on
+            // a drag. Report that press to the owner of the reservation
+            // even when no Ready callback made it through.
+            return CanWrite(pressed) && ready && isCurrent();
+        }
+
+        internal bool CanWrite(Func<bool> pressed)
+        {
+            return !pressed() && ReadyToPublish();
+        }
+
+        private bool ReadyToPublish()
+        {
+            lock (gate) return !stopped && current != null && current.Ready && !current.Cancelled;
+        }
+
+        // Finish alignment before Save. An early read by Explorer and our
+        // own notification then share a protected interval, even on a press.
+        internal bool AlignForWrite(Func<bool> valid, Func<bool> pressed)
+        {
+            Swap job;
+            lock (gate) job = current;
+            if (job == null) return false;
+            Func<uint, uint> clock = null;
+            if (job.SinglePin) clock = WaitForClock;
+            return GuardWrite(job.Period, job.EndOfRow, delegate { return CanWrite(pressed) && valid(); },
+                FlushFrame, WaitForHandoff, delegate(bool clocked)
+                {
+                    job.Clocked = clocked;
+                    return ShowFrame(job, pressed);
+                }, job.PinOnly, clock);
+        }
+
+        internal static bool GuardWrite(long period, bool endOfRow, Func<bool> valid, Action flush,
+            Action<long> pause, Func<bool, bool> cover, bool pinOnly = false, Func<uint, uint> clock = null)
+        {
+            // A single centered pin can align both the write and the
+            // notification to one clock. Preserve the ordinary alignment
+            // when the clock is unavailable or multiple screens are in play.
+            bool clocked = false;
+            if (pinOnly && clock != null)
+            {
+                if (!valid()) return false;
+                clocked = TryAlignClock(period, clock);
+            }
+            if (clocked)
+            {
+                if (!valid()) return false;
+                if (!endOfRow)
+                {
+                    // With a right neighbor, a close can reach the next
+                    // layout before the new bounds are available. Keep the
+                    // write nearer that boundary without another frame wait.
+                    pause(Math.Min(220000L, period * 2 / 3));
+                    if (!valid()) return false;
+                }
+            }
+            else if (!AlignSavedPin(period, endOfRow, valid, flush, pause, false, pinOnly)) return false;
+            return period <= 0 || (cover(clocked) && valid());
+        }
+
+        // Observe the start of a layout change on a standalone pin only.
+        // The clock starts before Save. File verification uses this budget
+        // too, so a slow shell call cannot add another full interval.
+        internal static long LayoutDelay(long period, long elapsed, bool lastPin, bool clocked = false)
+        {
+            if (period <= 0 || period > 500000 || elapsed < 0 || elapsed >= Stopwatch.Frequency) return 0;
+            // With the write already clocked, the next boundary gives Explorer
+            // one full cycle. Adding half a cycle can put the reload in the
+            // first movement frame of a newly arriving neighbor.
+            long budget = lastPin && !clocked ? period * 3 / 2 : period;
+            long spent = elapsed * TimeSpan.TicksPerSecond / Stopwatch.Frequency;
+            return Math.Max(0L, Math.Min(650000L, budget) - spent);
+        }
+
+        private void ObserveLayout(Swap job)
+        {
+            // Use at most three cancellable slices on the shortcut worker.
+            // The high resolution timer returns after at most 24 ms.
+            for (int i = 0; i < 3 && ReadyToPublish(); i++)
+            {
+                long delay = LayoutDelay(job.Period, Stopwatch.GetTimestamp() - job.GuardStart, job.EndOfRow, job.Clocked);
+                if (delay <= 0) return;
+                WaitForHandoff(Math.Min(220000L, delay));
+            }
+        }
+
+        internal static bool RetryLayout(bool written, long since, long now)
+        {
+            // Never restart the retry budget after a slow verification.
+            // Only the first half of the sample lifetime may start another
+            // lookup. The lookup must acquire an entirely new sample.
+            return written && since > 0 && now >= since &&
+                now - since < 240L * Stopwatch.Frequency / 1000;
+        }
+
+        internal bool PrepareSavedPin(Func<bool> isCurrent, string key, Func<PinnedGauge.Reading[], bool> confirm)
+        {
+            Swap saved;
+            lock (gate) saved = current;
+            if (saved == null || !isCurrent()) return false;
+            // Reveal consumes BeforeWrite even when it rejects an expired
+            // sample. Remember which link has already been aligned.
+            SampleMode retry = RetryMode(saved.BeforeWrite, confirm != null);
+            bool written = retry == SampleMode.RetryAfterSave;
+            if (written && saved.PinOnly) ObserveLayout(saved);
+            if (RevealIfCurrent(isCurrent)) return true;
+
+            // Re-read identity, bounds and pixels for the exact saved link.
+            // Never repeat Save or notify twice during these attempts.
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (attempt != 0 && !RetryLayout(written, saved.GuardStart, Stopwatch.GetTimestamp())) break;
+                if (!isCurrent() || PinnedGauge.PointerDown()) return false;
+                string previous = written && saved.PinOnly == PinOnly ? saved.PreviousKey : null;
+                // Every reacquisition needs the input check. Only the
+                // already-aligned write needs the extra presentation wait.
+                if (!Stage(isCurrent, key, previous, retry)) continue;
+                if (confirm != null && !confirm(Observed)) return false;
+                if (RevealIfCurrent(isCurrent, written)) return true;
+            }
+            return false;
+        }
+
+        internal bool RevealIfCurrent(Func<bool> isCurrent, bool alreadyAligned = false)
+        {
+            Swap job;
+            lock (gate)
+            {
+                job = current;
+                if (stopped || job == null || job.Cancelled || !job.Ready) return false;
+                job.IsCurrent = isCurrent;
+            }
+            if (!AlignSavedPin(job.Period, job.EndOfRow, delegate { return ReadyToPublish() && job.IsCurrent(); },
+                FlushFrame, WaitForHandoff, job.BeforeWrite || alreadyAligned, job.PinOnly)) return false;
+            // A reflow after Save creates a fresh surface. Let the compositor
+            // pick it up before revealing it. Waiting on the surface thread
+            // would also stall the events that can revoke this swap.
+            bool aligned = alreadyAligned && TryAlignClock(job.Period, WaitForClock);
+            if (alreadyAligned && !IsLive(job)) return false;
+            if (!ShowFrame(job, null)) return false;
+            // Keep the original short head start on systems without a clock.
+            long delay = ReplacementDelay(job.Period, alreadyAligned && !aligned, Stopwatch.GetTimestamp() - job.Revealing);
+            if (delay == 0) return true;
+            WaitForHandoff(delay);
+            return IsLive(job);
+        }
+
+        [DllImport("dcomp.dll", ExactSpelling = true)]
+        private static extern uint DCompositionWaitForCompositorClock(uint count, IntPtr handles, uint timeoutInMs);
+
+        private static uint WaitForClock(uint timeout)
+        {
+            return DCompositionWaitForCompositorClock(0, IntPtr.Zero, timeout);
+        }
+
+        internal static bool TryAlignClock(long period, Func<uint, uint> wait)
+        {
+            if (period <= 0 || period > 500000) return false;
+            // One period rounded up to milliseconds, capped at 48 ms.
+            const long ms = TimeSpan.TicksPerMillisecond;
+            uint timeout = (uint)Math.Min(48L, (period + ms - 1) / ms);
+            try { return wait(timeout) == 0; }
+            catch (EntryPointNotFoundException) { return false; }
+            catch (DllNotFoundException) { return false; }
+        }
+
+        internal static long ReplacementDelay(long period, bool replaced, long elapsed)
+        {
+            if (!replaced || period <= 0 || period > 500000 || elapsed < 0 || elapsed >= Stopwatch.Frequency) return 0;
+            long spent = elapsed * TimeSpan.TicksPerSecond / Stopwatch.Frequency;
+            return Math.Max(0L, Math.Min(220000L, period / 2) - spent);
+        }
+
+        private bool ShowFrame(Swap job, Func<bool> pressed)
+        {
+            bool beforeWrite = pressed != null;
+            lock (gate)
+            {
+                if (stopped || current != job || job.Cancelled || (beforeWrite && pressed())) return false;
+                if (beforeWrite) job.GuardStart = Stopwatch.GetTimestamp();
+                job.BeforeWrite = beforeWrite;
+                job.Revealed = false;
+                context.Post(Reveal, job);
+                if (!Monitor.Wait(gate, 220)) job.Cancelled = true;
+                return job.Revealed && !job.Cancelled && !stopped && current == job;
+            }
+        }
+
+        private void Reveal(object state)
+        {
+            var job = (Swap)state;
+            job.Revealing = Stopwatch.GetTimestamp();
+            bool ok = attached == job && IsLive(job) && gauge.Reveal(job.BeforeWrite, job.Clocked);
+            lock (gate)
+            {
+                if (current == job)
+                {
+                    job.Revealed = ok && !job.Cancelled && !stopped;
+                    Monitor.PulseAll(gate);
+                    if (job.Revealed) return;
+                }
+            }
+            // A close or timeout can arrive inside a native call. Withdraw
+            // this job on its own thread before processing the next reading.
+            Detach(job);
+        }
+
+        private bool IsLive(Swap job)
+        {
+            // File verification can block. Check cancellation *after* it
+            // without holding the gate across any file or compositor call.
+            if (!job.IsCurrent()) return false;
+            lock (gate) return current == job && !job.Cancelled && !stopped;
+        }
+
+        internal PinnedGauge.Reading[] Observed
+        {
+            get { lock (gate) return current == null ? null : current.Samples; }
+        }
+
+        // On a fast display, 1.5 periods can be shorter than the 15 ms
+        // UI timer. A second bar may also run faster than the first one.
+        // Take one extra sample at commit without a faster polling loop.
+        internal static bool CheckPressOnCommit(long period, int bars = 1)
+        {
+            return bars > 1 || (period > 0 && period <= 10 * TimeSpan.TicksPerMillisecond);
+        }
+
+        internal bool Commit()
+        {
+            Swap pending;
+            lock (gate) pending = current;
+            // The extra wait for a replacement surface can overlap a new
+            // drag. Defer the notification until the taskbar releases it.
+            if (pending == null || (pending.Mode != SampleMode.First && PinnedGauge.PointerDown())) return false;
+            lock (gate)
+            {
+                if (stopped || current != pending || current.BeforeWrite || !current.Revealed || current.Cancelled || current.Committed)
+                    return false;
+                current.Committed = true;
+                int bars = current.Samples == null ? 0 : current.Samples.Length;
+                if (context != null && CheckPressOnCommit(current.Period, bars))
+                    context.Post(delegate(object state)
+                    {
+                        var job = (Swap)state;
+                        if (attached == job && IsLive(job)) gauge.CheckPress();
+                    }, current);
+                return true;
+            }
+        }
+
+        internal bool CommitSavedPin(bool allowRetry)
+        {
+            if (Commit()) return true;
+            Swap saved;
+            lock (gate)
+            {
+                saved = current;
+                if (!allowRetry || stopped || saved == null || !saved.PinOnly || !PinOnly ||
+                    saved.Committed || !saved.Cancelled || saved.Mode != SampleMode.First ||
+                    !RetryLayout(true, saved.GuardStart, Stopwatch.GetTimestamp())) return false;
+            }
+            // A layout event won the race after the readback but before
+            // commit. Reacquire once, without another Save or notification.
+            Func<bool> valid = saved.IsCurrent;
+            return valid() && Stage(valid, saved.Key, null, SampleMode.RetryAfterSave) && PinOnly &&
+                RevealIfCurrent(valid, true) && valid() && Commit();
+        }
+
+        internal void Complete()
+        {
+            Swap job;
+            lock (gate) job = current;
+            // A fast return from the shell may precede the last display sample.
+            // Wait only on the shortcut worker, never in a WinEvent callback.
+            if (job == null || job.Period <= 0) return;
+            lock (gate)
+            {
+                if (current != job || stopped || context == null) return;
+                context.Post(delegate
+                {
+                    lock (gate) if (current != job || stopped) return;
+                    gauge.Announced();
+                }, null);
+            }
+            FlushFrame();
+            if (job.Period > 500000 || !CanPublish()) return;
+            FlushFrame();
+            if (CanPublish()) FlushFrame();
+            // Only a single verified end button can have a pending pair.
+            // Wait on the shortcut worker while that same frame stays live.
+            PinFrame source = job.Source;
+            if (source != null && source.WaitingForPair)
+                WaitWhile(40000L, delegate { return source.WaitingForPair && CanPublish(); });
+        }
+
+        internal bool CanPublish()
+        {
+            lock (gate)
+                return !stopped && current != null && current.Committed && !current.Cancelled;
+        }
+
         private void Run()
         {
-            using (gauge = new PinnedGauge())
-            using (var pump = new WindowsFormsSynchronizationContext())
+            try
+            {
+                using (gauge = new PinnedGauge())
+                using (var pump = new WindowsFormsSynchronizationContext())
+                {
+                    lock (gate)
+                    {
+                        if (stopped) return;
+                        context = pump;
+                        if (current != null) pump.Post(Apply, current);
+                    }
+                    Application.Run();
+                }
+            }
+            finally
             {
                 lock (gate)
                 {
-                    if (stopped) return;
-                    context = pump;
+                    running = false;
+                    context = null;
+                    if (current != null) current.Cancelled = true;
+                    Monitor.PulseAll(gate);
                 }
-                pump.Post(Apply, null);
-                Application.Run();
             }
         }
 
-        private void Apply(object unused)
+        private void Apply(object state)
         {
-            string frame;
-            Func<int, Bitmap> draw;
+            var job = (Swap)state;
+            lock (gate) if (stopped || current != job || job.Cancelled) return;
+            attached = job;
+            gauge.PinOnly = job.PinOnly;
+            // Only a saved standalone pin needs the faster bounds check.
+            gauge.Recheck = job.FastBounds;
+            gauge.Reacquired = job.Reacquired;
+            gauge.PreviousKey = job.PinOnly ? null : job.PreviousKey;
+            gauge.Begin(job.Key, delegate { return IsLive(job); }, delegate
+            {
+                lock (gate) return current == job && job.Committed;
+            }, delegate(bool ready)
+            {
+                lock (gate)
+                {
+                    if (current != job) return;
+                    if (ready)
+                    {
+                        job.Ready = true;
+                        job.Period = gauge.Period;
+                        job.EndOfRow = gauge.EndOfRow;
+                        job.SinglePin = gauge.SinglePin;
+                        job.Samples = gauge.Observed;
+                        job.Source = gauge.LastSource;
+                    }
+                    else job.DropFrame();
+                    Monitor.PulseAll(gate);
+                }
+            });
+        }
+
+        internal void Finish()
+        {
             lock (gate)
             {
-                if (stopped) { Application.ExitThread(); return; }
-                frame = key;
-                draw = render;
+                Swap job = current;
+                current = null;
+                if (job != null && !stopped && context != null) context.Post(delegate { Detach(job); }, null);
             }
-            if (frame == null) gauge.Hide(); else gauge.Show(frame, draw);
         }
 
-        internal void Hide() { Show(null, null); }
+        private void Detach(Swap job)
+        {
+            if (attached != job) return;
+            attached = null;
+            gauge.Finish();
+        }
+
+        private volatile object windowLifetime;
+
+        private volatile bool windowOpen;
+        internal bool PinOnly { get { return !windowOpen; } }
+        internal object VisibleWindow { get { return windowOpen ? windowLifetime : null; } }
+        internal void WindowOpening() { SetWindowState(true); }
+        internal void LastWindowClosed() { SetWindowState(false); }
+
+        private void SetWindowState(bool open)
+        {
+            lock (gate)
+            {
+                if (open) windowLifetime = new object();
+                windowOpen = open;
+                if (current != null && current.Source != null) current.Source.RetireWindow();
+                // Never publish a sample prepared for a different button.
+                // A notification already sent to Explorer must finish once.
+                if (current == null || current.Committed || current.PinOnly == PinOnly) return;
+                current.Cancelled = true;
+                Monitor.PulseAll(gate);
+            }
+        }
+
+        internal Action LastWindowClosing()
+        {
+            lock (gate)
+            {
+                Swap job = current;
+                if (stopped || job == null || job.Cancelled) return null;
+                if (!job.Committed)
+                {
+                    job.Cancelled = true;
+                    Monitor.PulseAll(gate);
+                    return null;
+                }
+                // The HWND still exists during FormClosing. Defer the check
+                // until disposal and discard it if a new window has opened,
+                // even if that window inherited the very same reading.
+                object lifetime = windowLifetime;
+                return delegate
+                {
+                    lock (gate)
+                    {
+                        if (stopped || context == null || current != job || windowLifetime != lifetime) return;
+                        context.Post(delegate
+                        {
+                            if (attached == job && windowLifetime == lifetime && IsLive(job))
+                                gauge.VerifyClosingButton(delegate { return windowLifetime == lifetime; });
+                        }, null);
+                    }
+                };
+            }
+        }
+
         public void Dispose()
         {
             lock (gate)
             {
-                if (stopped) return;
                 stopped = true;
-                if (context != null) context.Post(Apply, null);
+                Monitor.PulseAll(gate);
+                if (context != null) context.Post(delegate { Application.ExitThread(); }, null);
             }
         }
     }
 
-    // Explorer can cache a pin for the lifetime of the taskbar, even after the
-    // shortcut and shell image list have changed. Paint only our identified
-    // button's glyph. The native button retains hover, focus and all input.
+    // A short in-place hold, scoped to our exact AppID. No surface, hooks
+    // or polling between changes. Follow at most one verified move.
     internal sealed class PinnedGauge : IDisposable
     {
         internal const string ButtonId = "Appid: " + Program.LiveTaskbarId;
-        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 180 };
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly Dictionary<IntPtr, Glyph> glyphs = new Dictionary<IntPtr, Glyph>();
-        private readonly Dictionary<IntPtr, object> buttons = new Dictionary<IntPtr, object>();
-        private readonly Dictionary<IntPtr, int> missed = new Dictionary<IntPtr, int>();
-        private int generation;
         private SynchronizationContext ui;
+        private LayoutEvents events;
+        private Action<bool> signal;
         private volatile bool locating;
         private bool disposed;
-        private string key;
-        private Func<int, Bitmap> draw;
+        private int generation, started;
+        private long frameStarted;
+        private Func<bool> pendingClose;
+        private bool staged;
+        private int? visibleSince;
+
+        private Point? cursorBeforePress;
+        internal static bool YieldOnPress(Rectangle button, Point? origin, Point cursor, bool right)
+        {
+            // A press at rest only scales the icon inside the same button.
+            // The captured disc covers it until the original clock expires.
+            // Yield on drag, unknown origin, or opening the context menu.
+            if (!button.Contains(cursor)) return origin.HasValue && button.Contains(origin.Value);
+            return right || !origin.HasValue || !button.Contains(origin.Value) ||
+                Math.Abs((long)cursor.X - origin.Value.X) > 2 || Math.Abs((long)cursor.Y - origin.Value.Y) > 2;
+        }
+
+        internal void CheckPress()
+        {
+            if (signal != null && staged && visibleSince.HasValue) YieldPressedButton();
+        }
+
+        private void YieldPressedButton()
+        {
+            bool right = GetAsyncKeyState(2) < 0;
+            Point cursor;
+            bool known = GetCursorPos(out cursor);
+            if (!right && GetAsyncKeyState(1) >= 0)
+            {
+                cursorBeforePress = known ? (Point?)cursor : null;
+                return;
+            }
+            foreach (var pair in glyphs)
+            {
+                Glyph glyph = pair.Value;
+                if (!known || YieldOnPress(glyph.Button, cursorBeforePress, cursor, right))
+                    glyph.CancelDragSample(signal);
+                else if (glyph.Button.Contains(cursor) && visibleSince.HasValue && committed())
+                    glyph.HoldPress(pair.Key, frameStarted);
+            }
+        }
+
+        private struct Target
+        {
+            internal Rectangle Bounds;
+            internal uint Dpi;
+            internal object Peer;
+            internal Rectangle Button;
+            internal bool? HasRightButton;
+        }
 
         private sealed class Sample
         {
-            internal readonly Dictionary<IntPtr, Rectangle> Targets = new Dictionary<IntPtr, Rectangle>();
-            internal readonly HashSet<IntPtr> Unavailable = new HashSet<IntPtr>();
+            internal readonly Dictionary<IntPtr, Target> Targets = new Dictionary<IntPtr, Target>();
             internal readonly int Started = Environment.TickCount;
+            internal bool Failed, MissingBounds;
+        }
+
+        // Explorer may report a button's final rectangle first, then move
+        // back to the original rectangle and animate through intermediate ones.
+        // During that transition only the native icon can follow every frame.
+        internal sealed class Motion
+        {
+            private Rectangle previous;
+            private int changed;
+            private bool moving;
+            private int? invalidated;
+            internal bool Pending { get { return moving; } }
+
+            internal bool Rejects(int sampled)
+            {
+                if (!invalidated.HasValue) return false;
+                if (unchecked(sampled - invalidated.Value) <= 0) return true;
+                invalidated = null;
+                return false;
+            }
+
+            internal void Invalidate(int now)
+            {
+                invalidated = now;
+                moving = true;
+                changed = now;
+                previous = Rectangle.Empty;
+            }
+
+            internal bool Hold(Rectangle box, int now, bool recheck = false)
+            {
+                if (box != previous)
+                {
+                    moving = true;
+                    previous = box;
+                    changed = now;
+                }
+                // Wait for matching bounds across probes. The transparent
+                // surface is still subject to a compositor fence and can be
+                // invalidated until the exact instant of the refresh.
+                if (moving && unchecked((uint)(now - changed)) < (recheck ? 24U : 48U)) return true;
+                moving = false;
+                return false;
+            }
+        }
+
+        // A new top-level window can shift every centered button before
+        // their accessibility bounds change. Track just window handles for
+        // this swap, without enumerating process paths or window titles.
+        internal enum LayoutChange { Opened, Closed, Replaced, Geometry }
+        internal enum SnapshotAction { Hold, FirstOnly, FirstTwo, Suspend, Revoke }
+
+        private sealed class LayoutEvents : NativeWindow, IDisposable
+        {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            private static extern int RegisterWindowMessage(string name);
+            [DllImport("user32.dll")] private static extern bool RegisterShellHookWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] private static extern bool DeregisterShellHookWindow(IntPtr hwnd);
+            private delegate bool EnumProc(IntPtr window, IntPtr data);
+            [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc visit, IntPtr data);
+            [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr window, int index);
+            private delegate void WinEvent(IntPtr hook, uint code, IntPtr window, int obj, int child, uint thread, uint time);
+            [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module,
+                WinEvent callback, uint process, uint thread, uint flags);
+            [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+            private readonly Dictionary<IntPtr, IntPtr> hooks = new Dictionary<IntPtr, IntPtr>();
+            private readonly HashSet<IntPtr> windows = new HashSet<IntPtr>();
+            private readonly WinEvent callback;
+            private readonly Action<IntPtr, LayoutChange, long> changed;
+            private readonly int message = RegisterWindowMessage("SHELLHOOK");
+            private IntPtr visibility;
+
+            internal LayoutEvents(Action<IntPtr, LayoutChange, long> notify)
+            {
+                changed = notify;
+                callback = OnWindowEvent;
+                try
+                {
+                    CreateHandle(new CreateParams { Parent = new IntPtr(-3) });
+                    if (message != 0) RegisterShellHookWindow(Handle);
+                    const uint destroy = 0x8001, hide = 0x8003;
+                    visibility = SetWinEventHook(destroy, hide, IntPtr.Zero, callback, 0, 0, 0);
+                    EnumWindows(delegate(IntPtr window, IntPtr unused)
+                    {
+                        if (IsWindowVisible(window)) Remember(window);
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                catch { Dispose(); throw; }
+            }
+
+            [DllImport("kernel32.dll")] private static extern uint GetCurrentProcessId();
+
+            private bool Remember(IntPtr window)
+            {
+                // Our own windows share the button. Their visibility alone
+                // does not predict a reflow. Actual taskband movement is still
+                // observed, including removal of the last unpinned window.
+                uint process;
+                if (GetAncestor(window, 2) != window || GetWindowThreadProcessId(window, out process) == 0)
+                    return false;
+                return IsTaskWindow(GetWindowLong(window, -20), GetWindow(window, 4) != IntPtr.Zero,
+                    process == GetCurrentProcessId()) && windows.Add(window);
+            }
+
+            internal void Watch(IntPtr bar)
+            {
+                if (hooks.ContainsKey(bar)) return;
+                uint process;
+                uint thread = GetWindowThreadProcessId(bar, out process);
+                const uint location = 0x800B, skipOwnProcess = 2;
+                if (thread != 0 && process != 0)
+                    hooks[bar] = SetWinEventHook(location, location, IntPtr.Zero, callback, process, thread, skipOwnProcess);
+            }
+
+            private void OnWindowEvent(IntPtr hook, uint code, IntPtr window, int obj, int child, uint thread, uint time)
+            {
+                if (window == IntPtr.Zero || obj != 0 || child != 0) return;
+                long received = Stopwatch.GetTimestamp();
+                if (hook == visibility)
+                {
+                    if (code == 0x8002 ? Remember(window) : windows.Remove(window))
+                        changed(IntPtr.Zero, code == 0x8002 ? LayoutChange.Opened : LayoutChange.Closed, received);
+                    return;
+                }
+                IntPtr current, bar = GetAncestor(window, 2);
+                if (hooks.TryGetValue(bar, out current) && current == hook) changed(bar, LayoutChange.Geometry, received);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == message && m.LParam != IntPtr.Zero)
+                {
+                    // HSHELL_WINDOWCREATED, WINDOWDESTROYED, WINDOWREPLACED, WINDOWREPLACING.
+                    long received = Stopwatch.GetTimestamp();
+                    int code = (int)m.WParam;
+                    if (code == 1 && Remember(m.LParam)) changed(IntPtr.Zero, LayoutChange.Opened, received);
+                    else if (code == 2 && windows.Remove(m.LParam)) changed(IntPtr.Zero, LayoutChange.Closed, received);
+                    else if (code == 13 || code == 14) changed(IntPtr.Zero, LayoutChange.Replaced, received);
+                }
+                base.WndProc(ref m);
+            }
+
+            public void Dispose()
+            {
+                if (visibility != IntPtr.Zero) UnhookWinEvent(visibility);
+                visibility = IntPtr.Zero;
+                foreach (IntPtr hook in hooks.Values)
+                    if (hook != IntPtr.Zero) UnhookWinEvent(hook);
+                hooks.Clear();
+                GC.KeepAlive(callback);
+                if (Handle == IntPtr.Zero) return;
+                DeregisterShellHookWindow(Handle);
+                DestroyHandle();
+            }
+        }
+
+        internal static bool IsTaskWindow(int extendedStyle, bool owned, bool sameProcess = false)
+        {
+            if (sameProcess) return false;
+            const int appWindow = 0x40000, toolWindow = 0x80, noActivate = 0x08000000;
+            return (extendedStyle & appWindow) != 0 ||
+                (!owned && (extendedStyle & (toolWindow | noActivate)) == 0);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GuiThread
+        {
+            internal int Size, Flags;
+            internal IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+            internal WindowRect CaretRect;
+        }
+
+        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point cursor);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+        [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThread info);
+
+        internal static bool BlocksSwap(Rectangle bounds, Point cursor, bool captured)
+        {
+            return captured || bounds.Width <= 0 || bounds.Height <= 0 || bounds.Contains(cursor);
+        }
+
+        internal static bool PointerDown()
+        {
+            if (GetAsyncKeyState(1) >= 0 && GetAsyncKeyState(2) >= 0) return false;
+            // Clicking Close or Refresh outside the taskbar must not drop a
+            // frame already needed by Explorer. Keep deferring actual presses
+            // and drags, including a captured drag that has left either bar.
+            Point cursor;
+            if (!GetCursorPos(out cursor)) return true;
+            bool found = false;
+            var info = new GuiThread { Size = Marshal.SizeOf(typeof(GuiThread)) };
+            foreach (string name in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
+            {
+                IntPtr bar = IntPtr.Zero;
+                while ((bar = FindWindowEx(IntPtr.Zero, bar, name, null)) != IntPtr.Zero)
+                {
+                    uint pid;
+                    WindowRect r;
+                    uint thread = GetWindowThreadProcessId(bar, out pid);
+                    if (thread == 0 || !GetWindowRect(bar, out r) || !GetGUIThreadInfo(thread, ref info) ||
+                        BlocksSwap(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), cursor, info.Capture != IntPtr.Zero))
+                        return true;
+                    found = true;
+                }
+            }
+            return !found;
         }
 
         internal PinnedGauge() { timer.Tick += Tick; }
 
-        internal void Show(string frame, Func<int, Bitmap> render)
+        private Func<bool> currentReading, committed;
+
+        private string nextKey;
+        internal void Begin(string key, Func<bool> isCurrent, Func<bool> inFlight, Action<bool> callback)
         {
-            if (disposed || (timer.Enabled && key == frame)) return;
-            key = frame;
-            draw = render;
-            ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-            if (!timer.Enabled) timer.Start();
+            if (disposed) { callback(false); return; }
+            Stop();
+            nextKey = key;
+            currentReading = isCurrent;
+            committed = inFlight;
+            signal = callback;
+            started = Environment.TickCount;
+            ui = SynchronizationContext.Current;
+            try { events = new LayoutEvents(LayoutChanged); }
+            catch (System.ComponentModel.Win32Exception) { } // Native updates still work without a surface.
+            timer.Interval = Recheck ? 15 : 25;
+            timer.Start();
             Tick(null, EventArgs.Empty);
         }
 
-        internal void Hide()
+        internal void Finish() { Stop(); }
+
+        internal static bool RenewSample(long period, long elapsed)
         {
-            if (disposed || !timer.Enabled) return;
-            timer.Stop();
-            foreach (Glyph glyph in glyphs.Values) glyph.Close();
-            glyphs.Clear();
-            generation++;
+            // Never cover an already refreshed button with a late replay of
+            // the pre-Save sample. Leave half a display period for the commit.
+            return period > 0 && (period > 500000 || elapsed < 0 ||
+                elapsed >= 2L * period * Stopwatch.Frequency / TimeSpan.TicksPerSecond);
         }
 
-        public void Dispose() { Hide(); disposed = true; timer.Dispose(); }
-
-        private int lastProbe;
-        private void Tick(object sender, EventArgs args)
+        internal bool Reveal(bool beforeWrite = false, bool clocked = false)
         {
-            // Only track a drag started on this button. Keep the heavier UIA
-            // query at its usual cadence even while the pointer is nearby.
-            bool near = false, released = false;
-            Point pointer = Cursor.Position;
-            foreach (Glyph glyph in glyphs.Values)
-                near |= glyph.TrackDrag(pointer, ref released);
-            int interval = near ? 15 : glyphs.Count == 0 ? 180 : 60;
-            if (timer.Interval != interval) timer.Interval = interval;
-            if (sender != null && !released && (uint)(Environment.TickCount - lastProbe) < 170) return;
-            lastProbe = Environment.TickCount;
-            foreach (var entry in glyphs)
-                entry.Value.CheckVisibility(entry.Key);
-            if (locating) return;
-            locating = true;
-            ThreadPool.QueueUserWorkItem(Locate, generation);
-        }
-
-        private void Present(Sample snapshot)
-        {
-            // Ignore an overdue query. Tick retires the last frame if tracking stalls.
-            if ((uint)(Environment.TickCount - snapshot.Started) >= 350) return;
-            foreach (IntPtr bar in glyphs.Keys.ToArray())
-                if (!snapshot.Targets.ContainsKey(bar) && !snapshot.Unavailable.Contains(bar))
-                {
-                    glyphs[bar].Close();
-                    glyphs.Remove(bar);
-                }
-            foreach (var item in snapshot.Targets)
+            if (signal == null || !staged || (beforeWrite && PointerDown())) return false;
+            long? writeStarted = !beforeWrite && visibleSince.HasValue ? (long?)frameStarted : null;
+            // A running group may already have refreshed when a neighbor
+            // closes. A fresh sample after Save needs the same deadline as
+            // a retained one. Read the clock before the final safety checks.
+            if (!beforeWrite)
+                foreach (Glyph g in glyphs.Values)
+                    if ((writeStarted.HasValue && clocked) ||
+                        (!g.PinOnly && !g.LeftAligned && g.HasRightButton == true))
+                        g.ObserveClock();
+            if (writeStarted.HasValue)
             {
-                Glyph glyph;
-                if (!glyphs.TryGetValue(item.Key, out glyph)) glyphs[item.Key] = glyph = new Glyph();
-                Rectangle box = item.Value;
-                IntPtr hit = WindowFromPoint(new Point(box.X + box.Width / 2, box.Y + box.Height / 2));
-                // Never cover a foreground window on top of the bar.
-                if (hit == IntPtr.Zero || GetAncestor(hit, 2) != item.Key)
+                long elapsed = Stopwatch.GetTimestamp() - writeStarted.Value;
+                // A press blocks re-staging. Drop expired pixels and let
+                // Explorer finish the verified native update in this swap.
+                foreach (Glyph g in glyphs.Values)
                 {
-                    glyph.Close();
-                    continue;
+                    if (!RenewSample(g.Period, elapsed)) continue;
+                    if (!PointerDown()) return false;
+                    g.Conceal();
                 }
-                if (glyph.SkipMovingFrame(snapshot.Started)) continue;
-                glyph.Confirmed = snapshot.Started;
-                try { glyph.Paint(item.Key, box, key, draw); }
-                catch (System.ComponentModel.Win32Exception) { glyph.Close(); }
+            }
+            YieldPressedButton();
+            visibleSince = Environment.TickCount;
+            frameStarted = Stopwatch.GetTimestamp();
+            foreach (var pair in glyphs)
+            {
+                if (!pair.Value.StillVisible(pair.Key) || !currentReading()) return false;
+                if (!pair.Value.Reveal(beforeWrite, writeStarted)) pair.Value.Close();
+            }
+            return true;
+        }
+
+        internal static bool InvalidateFrame(bool committed, bool taskbarMoved, bool pointer)
+        {
+            return !committed || taskbarMoved || pointer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowRect { internal int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
+
+        private static Rectangle TaskBand(IntPtr bar)
+        {
+            IntPtr band = FindWindowEx(bar, IntPtr.Zero, "ReBarWindow32", null);
+            WindowRect r;
+            return band != IntPtr.Zero && GetWindowRect(band, out r)
+                ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+        }
+
+        internal static bool Resized(Rectangle from, Rectangle to, int size)
+        {
+            // Limit the extra sample to one centered resize. A translation
+            // alone does not identify which button moved.
+            return size > 0 && from.Width > 0 && from.Height > 0 && from.Y == to.Y &&
+                from.Height == to.Height && to.Width > 0 && from.Width != to.Width &&
+                Math.Abs((long)to.Width - from.Width) <= 2 * size &&
+                Math.Abs(2L * (to.Left - (long)from.Left) + to.Width - from.Width) <= 1;
+        }
+
+        internal static int CenteredStep(Rectangle from, Rectangle to, int size, int buttonWidth)
+        {
+            if (Resized(from, to, size)) return to.Width - from.Width;
+            // With several neighbors Explorer can move the band by half a
+            // button while keeping its width unchanged. This is permission
+            // to read our peer again, never a coordinate to draw at.
+            long shift = 2L * (to.X - (long)from.X);
+            if (size <= 0 || buttonWidth < size || buttonWidth > 2L * size + 2 ||
+                from.Width <= 0 || from.Height <= 0 || from.Size != to.Size || from.Y != to.Y ||
+                shift == 0 || Math.Abs(Math.Abs(shift) - buttonWidth) > 1) return 0;
+            return shift < 0 ? buttonWidth : -buttonWidth;
+        }
+
+        internal static bool FirstSampleOnly(bool? hasRightButton, long period, long elapsed)
+        {
+            // A new window in the first half-cycle can reach the old location
+            // in the second sample, even at the end of the row. Let the
+            // native button move until its new position has been confirmed.
+            return hasRightButton != false || (period > 0 && period <= 500000 && elapsed >= 0 &&
+                elapsed <= period * Stopwatch.Frequency / (2L * TimeSpan.TicksPerSecond));
+        }
+
+        internal static bool ClipSecondSample(bool endOfRow, bool notified, long period, long elapsed)
+        {
+            if (!endOfRow) return true;
+            return !notified && elapsed < PinnedGaugeHost.FrameDelay(period, true) *
+                Stopwatch.Frequency / TimeSpan.TicksPerSecond;
+        }
+
+        private bool announced;
+        internal void Announced()
+        {
+            if (signal == null) return;
+            announced = true;
+            foreach (var pair in glyphs)
+            {
+                Glyph item = pair.Value;
+                item.RunProbe();
+                item.FinishSlowOpen(pair.Key, frameStarted);
             }
         }
 
-        // Only the MTA worker touches UI Automation. Do not scan by translated
-        // text, window title, process name, foreground app or a saved position.
-        private Type element;
-        private object filter, scope;
-        private MethodInfo read;
-        private object idProperty, boundsProperty;
-        private void Locate(object epoch)
+        internal static bool ProbeOnMove(bool leftAligned, bool? hasRight, long period, long elapsed)
         {
-            Sample next = new Sample();
+            return !leftAligned && hasRight.HasValue && FirstSampleOnly(false, period, elapsed);
+        }
+
+        private void StartProbe(IntPtr bar, Glyph item, long elapsed)
+        {
+            if (!ProbeOnMove(item.LeftAligned, item.HasRightButton, item.Period, elapsed)) return;
+            item.QueueProbe(delegate(object peer, Rectangle before)
+            {
+                LocateStep(bar, item, peer, before, Rectangle.Empty);
+            });
+            if (announced) item.RunProbe();
+        }
+
+        // The first button on a left-aligned bar can stay still as the
+        // band grows. This only changes when we clip. We always require
+        // fresh bounds for our own app before moving the frame.
+        internal static bool NearStart(Rectangle bar, Rectangle band, int buttonWidth)
+        {
+            long left = (long)band.Left - bar.Left;
+            return buttonWidth > 0 && band.Width > 0 && band.Height > 0 && bar.Width > 0 &&
+                band.Top == bar.Top && left >= 0 && left <= 2L * buttonWidth;
+        }
+
+        internal static bool LeftAligned(Rectangle bar, Rectangle band, int buttonWidth)
+        {
+            long left = (long)band.Left - bar.Left;
+            long right = (long)bar.X + bar.Width - band.X - band.Width;
+            return NearStart(bar, band, buttonWidth) && right > left + 2L * buttonWidth;
+        }
+
+        // Failure to prove left alignment is not proof of a centered row.
+        // The task band can exclude the Start button at one end.
+        internal static bool CenteredBand(Rectangle bar, Rectangle band, int buttonWidth)
+        {
+            long left = (long)band.Left - bar.Left;
+            long right = (long)bar.X + bar.Width - band.X - band.Width;
+            return buttonWidth > 0 && bar.Width > 0 && bar.Height > 0 && band.Width > 0 &&
+                band.Top == bar.Top && band.Height == bar.Height && left >= 0 && right >= 0 &&
+                Math.Abs(left - right) <= buttonWidth + 1L;
+        }
+
+        internal static bool LeftResize(Rectangle from, Rectangle to, int buttonWidth)
+        {
+            return buttonWidth > 0 && from.Location == to.Location && from.Height == to.Height && from.Height > 0 &&
+                from.Width > 0 && to.Width > 0 && from.Width != to.Width &&
+                Math.Abs((long)to.Width - from.Width) <= buttonWidth + 1L;
+        }
+
+        internal static SnapshotAction OnWindowChange(LayoutChange change, bool leftAligned, bool? hasRight,
+            bool endOfRow, bool notified, long period, long elapsed, bool pinOnly = false,
+            bool replacement = false, bool clocked = false, bool nearStart = false)
+        {
+            // On a crowded row even a full slot can change hands without
+            // resizing the band. A small leading margin can veto a hold,
+            // but cannot authorize a full-slot move.
+            if ((leftAligned || nearStart) && change == LayoutChange.Closed) return SnapshotAction.Revoke;
+            if (leftAligned) return SnapshotAction.Hold;
+            if (!FirstSampleOnly(hasRight, period, elapsed)) return SnapshotAction.Hold;
+            if (hasRight == false && change == LayoutChange.Opened)
+            {
+                // A standalone end pin can move before Explorer reports
+                // its new bounds. A later launch can leave the old slot
+                // blank for a whole sample, so keep that slot protected.
+                long fraction = pinOnly && endOfRow ? 4L : 6L;
+                long instant = period * Stopwatch.Frequency / (fraction * TimeSpan.TicksPerSecond);
+                if (elapsed > instant) return SnapshotAction.Hold;
+                // A clocked write still has one original sample before
+                // reflow. Keep it only until the band actually moves.
+                return clocked && pinOnly && endOfRow ? SnapshotAction.FirstOnly : SnapshotAction.Suspend;
+            }
+            if (hasRight == true)
+            {
+                // With a right neighbor, either an opening or a close can
+                // move our button before the first geometry event. Suspend
+                // the source immediately and wait for verified bounds.
+                // A close can move the button before sample 2T, even
+                // when the geometry notification arrives after that frame.
+                bool early = FirstSampleOnly(false, period, elapsed);
+                if (change == LayoutChange.Opened && early) return SnapshotAction.Suspend;
+                // A fresh source acquired during reflow is already at
+                // an intermediate position. A second close can move the
+                // native pin before the next geometry event.
+                if (change == LayoutChange.Closed)
+                {
+                    if (!pinOnly || early || !notified) return SnapshotAction.Suspend;
+                    return replacement || clocked ? SnapshotAction.FirstOnly : SnapshotAction.FirstTwo;
+                }
+            }
+            return ClipSecondSample(endOfRow, notified, period, elapsed)
+                ? SnapshotAction.FirstOnly : SnapshotAction.Hold;
+        }
+
+        private void LayoutChanged(IntPtr bar, LayoutChange change, long received)
+        {
+            if (signal == null) return;
+            bool sent = committed(), down = PointerDown();
+            if (!InvalidateFrame(sent, bar != IntPtr.Zero, down))
+            {
+                // A window event warns about motion. It does not identify
+                // a new location and cannot extend the original frame clock.
+                // Classify the event as it arrived. Window checks and the
+                // first callback can take most of a frame. Follow still uses
+                // the actual time after querying Explorer.
+                long elapsed = Math.Max(0L, received - frameStarted);
+                foreach (var pair in glyphs)
+                {
+                    Glyph item = pair.Value;
+                    // Window events can arrive while the geometry query owns
+                    // Peer. Still count them before accepting its answer.
+                    if (item.Period <= 0 || (item.Settled && item.MovedAt == 0)) continue;
+                    item.RecordChange(change, announced, FirstSampleOnly(false, item.Period, elapsed));
+                    SnapshotAction action = OnWindowChange(change, item.LeftAligned, item.HasRightButton,
+                        item.EndOfRow, announced, item.Period, elapsed, item.PinOnly, Recheck, item.Clocked, item.NearEdge);
+                    // A pending bounds read cannot reclaim a revoked slot.
+                    if (action == SnapshotAction.Revoke) { item.Conceal(); continue; }
+                    if (item.Peer == null || item.Settled) continue;
+                    if (action == SnapshotAction.Suspend) { if (!item.Suspend()) item.Conceal(); }
+                    else if (action == SnapshotAction.FirstOnly || action == SnapshotAction.FirstTwo)
+                        item.LimitSource(action == SnapshotAction.FirstTwo);
+                    else if (change == LayoutChange.Opened) item.WatchEnd(pair.Key, LastSource);
+                    // A window can move our button before the second sample.
+                    // Queue one identity + bounds read ahead of the geometry event.
+                    StartProbe(pair.Key, item, elapsed);
+                }
+                return;
+            }
+            if (!sent || down) { InvalidateLayout(bar); return; }
+
+            // After commit a reflow changes the coordinates only. Keep the
+            // existing notification. Republishing can blank the icon twice.
+            Glyph glyph;
+            if (!glyphs.TryGetValue(bar, out glyph) || glyph.Period <= 0) return;
+            if (!glyph.LeftAligned && glyph.Peer != null && !glyph.Suspend()) { glyph.Conceal(); return; }
+            Rectangle band = TaskBand(bar);
+            if (glyph.Peer == null)
+            {
+                // The same pass reports several child HWNDs. A second
+                // geometry, even back to the original one, revokes this move.
+                if (glyph.Band != band) glyph.Conceal();
+                return;
+            }
+            Rectangle before = glyph.Band;
+            if (!MayFollow(glyph.Period, Stopwatch.GetTimestamp() - frameStarted, glyph.AllowLateMove) ||
+                before.IsEmpty)
+            {
+                glyph.Conceal();
+                return;
+            }
+            // A child HWND can report a move before the band itself changes.
+            // Keep the peer for the actual resize within this same exchange.
+            if (band == before) return;
+            if (glyph.LeftAligned ? !LeftResize(before, band, glyph.ButtonWidth) :
+                CenteredStep(before, band, glyph.Size, glyph.ButtonWidth) == 0)
+            {
+                glyph.Conceal();
+                return;
+            }
+            // Explorer sends several child events for a single layout pass.
+            // The peer is consumed once and belongs only to this staged button.
+            // Geometry can arrive before the window message. Register the
+            // same one-shot check while the original peer is still available.
+            if (!announced && band.Left < before.Left)
+                StartProbe(bar, glyph, Stopwatch.GetTimestamp() - frameStarted);
+            object peer = glyph.Peer;
+            glyph.Peer = null;
+            glyph.Band = band;
+            LocateStep(bar, glyph, peer, before, band);
+        }
+
+        private void LocateStep(IntPtr bar, Glyph glyph, object peer, Rectangle before, Rectangle expected)
+        {
+            bool probe = expected.IsEmpty;
+            bool allowLate = glyph.AllowLateMove;
+            long start = frameStarted, period = glyph.Period;
+            int epoch = generation;
+            var context = ui;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var box = Rectangle.Empty;
+                uint dpi = 0;
+                lock (glyph.ReadGate)
+                {
+                    // Never block the event thread on UIA. An actual move
+                    // and the one queued check share a deadline and a winner.
+                    if (glyph.Settled ||
+                        !MayFollow(period, Stopwatch.GetTimestamp() - start, allowLate)) return;
+                    try
+                    {
+                        dpi = GetDpiForWindow(bar);
+                        box = ButtonGlyph(RefreshButton(peer), dpi);
+                        // Explorer may publish the new band one event before
+                        // updating the button. Retry a stale coordinate once.
+                        if (!probe && glyph.Matches(box, dpi) && !glyph.Settled &&
+                            MayFollow(period, Stopwatch.GetTimestamp() - start, allowLate))
+                            box = ButtonGlyph(RefreshButton(peer), dpi);
+                    }
+                    catch (Exception) { } // Explorer may have replaced the peer.
+                }
+                try
+                {
+                    context.Post(delegate
+                    {
+                        if (disposed || epoch != generation || signal == null || glyph.Settled) return;
+                        Rectangle band = TaskBand(bar);
+                        if (!currentReading() || PointerDown() || (!probe && band != expected))
+                        {
+                            glyph.Conceal();
+                            return;
+                        }
+                        if (glyph.RejectResizedButton(box, dpi)) return;
+                        // The first matching answer wins. On a miss keep the
+                        // suspended surface clipped. An earlier read can still
+                        // arrive out of order before the same expiry.
+                        Func<bool> stillHere = delegate
+                        {
+                            return currentReading() && !PointerDown() && band == TaskBand(bar);
+                        };
+                        if (glyph.LeftAligned)
+                        {
+                            if (glyph.Matches(box, dpi))
+                            {
+                                // No movement. A later resize or close can
+                                // still revoke the original position.
+                                glyph.Peer = peer;
+                                return;
+                            }
+                            if (!glyph.Follow(bar, box, dpi, band.Width - before.Width, start, announced, stillHere))
+                            { glyph.Conceal(); return; }
+                        }
+                        else
+                        {
+                            int step = CenteredStep(before, band, glyph.Size, glyph.ButtonWidth);
+                            if (step == 0 || (glyph.Peer == null && glyph.Band != band) ||
+                                !glyph.Follow(bar, box, dpi, step, start, announced, stillHere)) return;
+                        }
+                        glyph.Peer = null;
+                        glyph.Band = band;
+                        glyph.Settled = true;
+                        glyph.WatchLanding(bar);
+                    }, null);
+                }
+                catch (System.ComponentModel.InvalidAsynchronousStateException) { }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        // Do not follow a stale layout, even if the event pump was blocked.
+        internal static bool MayFollow(long period, long elapsed, bool endOfRow = false)
+        {
+            if (period <= 0 || period > 500000) return false;
+            // At a possible row end Explorer can answer just after 2T.
+            // The compositor still enforces the original visibility limit.
+            long remaining = 2 * period - PinnedGaugeHost.FrameDelay(period, endOfRow);
+            if (endOfRow) remaining += period / 2;
+            return elapsed >= 0 && elapsed <= remaining * Stopwatch.Frequency / TimeSpan.TicksPerSecond;
+        }
+
+        internal static bool SingleStep(Rectangle from, Rectangle to, int widthChange, int leftStep = 0)
+        {
+            // A centered row moves by half a button. On a left-aligned
+            // bar only changes ahead of our button move it, by a full step.
+            long dx = (long)to.Left - from.Left;
+            if (from.Width <= 0 || from.Height <= 0 || from.Size != to.Size || from.Top != to.Top ||
+                widthChange == 0 || dx == 0) return false;
+            if (leftStep > 0) return Math.Abs(dx) <= leftStep &&
+                Math.Sign(dx) == Math.Sign(widthChange) && Math.Abs(dx - widthChange) <= 1;
+            return Math.Abs(dx) <= from.Width && Math.Abs(2 * Math.Abs(dx) - Math.Abs((long)widthChange)) <= 2;
+        }
+
+        private void InvalidateLayout(IntPtr bar)
+        {
+            if (signal == null) return;
+            generation++;
+            started = Environment.TickCount;
+            if (staged)
+            {
+                // Invalidate the worker's permission before touching any HWND.
+                // Unaffected monitors retain their frame until Finish.
+                signal(false);
+            }
+            foreach (var pair in glyphs)
+            {
+                if (bar != IntPtr.Zero && pair.Key != bar) continue;
+                pair.Value.Conceal();
+                pair.Value.Movement.Invalidate(started);
+            }
+        }
+
+        private void Stop()
+        {
+            signal = null;
+            currentReading = committed = null;
+            timer.Stop();
+            generation++;
+            if (events != null) { events.Dispose(); events = null; }
+            foreach (Glyph glyph in glyphs.Values) glyph.Close();
+            glyphs.Clear();
+            staged = false;
+            announced = false;
+            cursorBeforePress = null;
+            LastSource = null;
+            visibleSince = null;
+            pendingClose = null;
+        }
+
+        public void Dispose() { Stop(); disposed = true; timer.Dispose(); }
+
+        internal static bool Expired(int now, int? visibleSince)
+        {
+            // Looking up a cold shortcut can itself take longer than 480 ms.
+            // Before Reveal there are no pixels to expire.
+            return visibleSince.HasValue && unchecked((uint)(now - visibleSince.Value)) >= 480;
+        }
+
+        internal static bool CheckCoverage(Dictionary<IntPtr, Glyph> buttons, Func<bool> sent, Action<bool> signal)
+        {
+            foreach (var pair in buttons)
+            {
+                if (pair.Value.StillVisible(pair.Key)) continue;
+                // Before commit all screens must still agree. DropFrame
+                // and Commit share the gate. Recheck who won that race.
+                if (!sent())
+                {
+                    signal(false);
+                    if (!sent()) return false;
+                }
+                // A monitor that is still valid keeps its own deadline.
+                pair.Value.Conceal();
+            }
+            return true;
+        }
+
+        private void Tick(object sender, EventArgs args)
+        {
+            if (signal == null) { Stop(); return; }
+            if (!currentReading()) { signal(false); Stop(); return; }
+            int now = Environment.TickCount;
+            if (staged)
+            {
+                // A blocked shell notification must never leave an old surface
+                // covering this or another application.
+                CheckPress();
+                if ((!visibleSince.HasValue && PointerDown()) || Expired(now, visibleSince))
+                {
+                    signal(false);
+                    Stop();
+                }
+                else if (!CheckCoverage(glyphs, committed, signal)) Stop();
+                else if (pendingClose != null && !locating) VerifyClosingButton(pendingClose);
+                return;
+            }
+            if (PointerDown()) { started = now; return; }
+            // An unavailable UIA provider must not freeze the pin forever.
+            // No substitute button, no guessed coordinates, no extra worker:
+            // after a quiet interval only the verified native shortcut changes.
+            if (CanUseNative(now, started))
+            {
+                Ready(true);
+                return;
+            }
+            if (locating) return;
+            locating = true;
+            int epoch = generation;
+            ThreadPool.QueueUserWorkItem(delegate { Locate(epoch); });
+        }
+
+        internal static bool CanUseNative(int now, int quietSince)
+        {
+            return unchecked((uint)(now - quietSince)) >= 1100;
+        }
+
+        internal long Period
+        {
+            get
+            {
+                // One notification serves every monitor. Never budget the
+                // wait against a slower display just because it came first.
+                long shortest = 0;
+                foreach (Glyph glyph in glyphs.Values)
+                    if (glyph.Period > 0 && (shortest == 0 || glyph.Period < shortest)) shortest = glyph.Period;
+                return shortest;
+            }
+        }
+
+        internal bool EndOfRow { get; private set; }
+        internal bool SinglePin { get; private set; }
+        internal bool PinOnly, Recheck, Reacquired;
+        internal string PreviousKey;
+
+        internal struct Reading
+        {
+            internal IntPtr Bar;
+            internal int Size;
+            internal uint Difference;
+            internal bool MatchesPrevious;
+        }
+
+        internal Reading[] Observed { get; private set; }
+
+        internal PinFrame LastSource { get; private set; }
+
+        internal static Reading[] ReadButtons(ICollection<Glyph> buttons, bool missingBounds = false)
+        {
+            // Preserve a slot for a covered or unavailable monitor. It cannot
+            // confirm stale pixels, but it must veto an item-only refresh.
+            // A confirmed button with no safe bounds has no Glyph at all.
+            var result = new Reading[buttons.Count + (missingBounds ? 1 : 0)];
+            int index = 0;
+            foreach (var button in buttons)
+                result[index++] = button.Period > 0 ? button.Sample : new Reading();
+            return result;
+        }
+
+        private void Ready(bool missingBounds)
+        {
+            Observed = ReadButtons(glyphs.Values, missingBounds);
+            Glyph only = glyphs.Count == 1 ? glyphs.Values.First() : null;
+            EndOfRow = only != null && only.EndOfRow;
+            LastSource = EndOfRow && !missingBounds ? only.Source : null;
+            SinglePin = PinOnly && !missingBounds && only != null && only.Centered && !only.LeftAligned &&
+                only.HasRightButton.HasValue && only.Period > 0;
+            staged = true;
+            timer.Interval = 15;
+            signal(true);
+        }
+
+        private void Present(Sample sample)
+        {
+            if (signal == null || staged || PointerDown() || !currentReading()) return;
+            int now = Environment.TickCount;
+            if (sample.Failed || unchecked((uint)(now - sample.Started)) > 300) return;
+            // UIA can temporarily return no button during a reflow. A single
+            // missing sample is not evidence that the button has disappeared.
+            bool stable = unchecked((uint)(now - started)) >= (sample.Targets.Count == 0 ? 192U : 20U);
+            foreach (var item in sample.Targets)
+            {
+                Glyph glyph;
+                if (!glyphs.TryGetValue(item.Key, out glyph))
+                {
+                    if (events != null) events.Watch(item.Key);
+                    glyphs[item.Key] = glyph = new Glyph();
+                }
+                if (glyph.Movement.Rejects(sample.Started) || glyph.Movement.Hold(item.Value.Bounds, sample.Started, Recheck))
+                {
+                    started = now;
+                    stable = false;
+                }
+            }
+            if (!stable) return;
+            // All displays must agree before showing anything. Do not hold
+            // an already-completed display while waiting for a second one.
+            foreach (var item in sample.Targets)
+            {
+                bool ok;
+                Glyph buttonGlyph = glyphs[item.Key];
+                buttonGlyph.Band = TaskBand(item.Key);
+                WindowRect r;
+                buttonGlyph.Button = item.Value.Button;
+                Rectangle bar = GetWindowRect(item.Key, out r)
+                    ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+                buttonGlyph.LeftAligned = LeftAligned(bar, buttonGlyph.Band, buttonGlyph.ButtonWidth);
+                buttonGlyph.NearEdge = NearStart(bar, buttonGlyph.Band, buttonGlyph.ButtonWidth);
+                buttonGlyph.Centered = CenteredBand(bar, buttonGlyph.Band, buttonGlyph.ButtonWidth);
+                buttonGlyph.Peer = item.Value.Peer;
+                buttonGlyph.HasRightButton = item.Value.HasRightButton;
+                buttonGlyph.PinOnly = PinOnly;
+                buttonGlyph.Reacquired = Reacquired;
+                buttonGlyph.EndOfRow = glyphs.Count == 1 && buttonGlyph.HasRightButton == false;
+                try { ok = buttonGlyph.Hold(item.Key, item.Value.Bounds, item.Value.Dpi, nextKey, PreviousKey); }
+                catch (Exception ex)
+                {
+                    if (!PinFrame.Unavailable(ex)) throw;
+                    // The link can still be refreshed by the shell on older
+                    // Windows, remote sessions and a lost compositor device.
+                    glyphs[item.Key].Close();
+                    ok = true;
+                }
+                if (!ok || PointerDown())
+                {
+                    foreach (Glyph g in glyphs.Values) g.Conceal();
+                    return;
+                }
+            }
+            Ready(sample.MissingBounds);
+        }
+
+        // Resolve the live peer afresh on the MTA. A cached element may
+        // continue to report an old rectangle after pinning or Explorer restart.
+        private Type element;
+        private object filter, scope, idProperty, boundsProperty, classProperty;
+        private Type requestType;
+        private MethodInfo read, addProperty, refresh, cached;
+        // When a group follows this button, an extra stationary frame
+        // can cover its left edge as the row compresses. Read geometry and
+        // control class only. Do not request any other application's title.
+        private bool? ReadRightButton(object button, Rectangle bounds)
+        {
             try
             {
+                var walkerType = element.Assembly.GetType("System.Windows.Automation.TreeWalker", true);
+                var walker = walkerType.GetField("RawViewWalker").GetValue(null);
+                var next = walkerType.GetMethod("GetNextSibling", new[] { element }).Invoke(walker, new[] { button });
+                if (next == null) return false;
+                string ownClass = read.Invoke(button, new[] { classProperty }) as string;
+                if (String.IsNullOrEmpty(ownClass)) return null;
+                string nextClass = read.Invoke(next, new[] { classProperty }) as string;
+                if (String.IsNullOrEmpty(nextClass)) return null;
+                if (!ownClass.Equals(nextClass)) return false;
+                Rectangle other = ReadBox(next);
+                if (other.Width <= 0 || other.Height <= 0) return null;
+                return Adjacent(bounds, other);
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal static bool Adjacent(Rectangle current, Rectangle next)
+        {
+            return current.Width > 0 && next.Width > 0 && current.Height > 0 && next.Height > 0 &&
+                Math.Abs((long)current.Left + current.Width - next.Left) <= 2 &&
+                Math.Abs((long)current.Top - next.Top) <= 2 && Math.Abs(current.Height - next.Height) <= 2;
+        }
+
+        // Ask the provider for identity and bounds in one transaction. Reading
+        // the two properties on either side of a reflow can mix two positions.
+        private Rectangle RefreshButton(object peer)
+        {
+            var request = Activator.CreateInstance(requestType);
+            addProperty.Invoke(request, new[] { idProperty });
+            addProperty.Invoke(request, new[] { boundsProperty });
+            object snapshot = refresh.Invoke(peer, new[] { request });
+            return snapshot != null && ButtonId.Equals(cached.Invoke(snapshot, new[] { idProperty }))
+                ? Box(cached.Invoke(snapshot, new[] { boundsProperty })) : Rectangle.Empty;
+        }
+
+        private Rectangle ReadBox(object button)
+        {
+            return Box(read.Invoke(button, new[] { boundsProperty }));
+        }
+
+        private static Rectangle Box(object r)
+        {
+            Type rect = r.GetType();
+            Rectangle bounds = new Rectangle(
+                (int)(double)rect.GetProperty("X").GetValue(r, null), (int)(double)rect.GetProperty("Y").GetValue(r, null),
+                (int)(double)rect.GetProperty("Width").GetValue(r, null), (int)(double)rect.GetProperty("Height").GetValue(r, null));
+            return bounds;
+        }
+
+        internal void VerifyClosingButton(Func<bool> stillClosed)
+        {
+            if (!staged || glyphs.Count == 0) return;
+            if (locating) { pendingClose = stillClosed; return; }
+            pendingClose = null;
+            if (!stillClosed()) return;
+            // An implicit shortcut may survive unpinning. Once Explorer
+            // processes the close, confirm the actual button by ID, even
+            // when its old coordinates still lie inside the taskbar.
+            locating = true;
+            int epoch = generation;
+            // The final UIA check waits for a composition tick. A still
+            // pinned button can lose its image during that very tick.
+            // Check the original slot once before waiting. Never skip
+            // the post-flush confirmation, even if the first read fails.
+            bool early = LastSource != null && LastSource.CanArmSource && !LastSource.Extended;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (early && stillClosed()) Locate(epoch, stillClosed, true);
+                Locate(epoch, stillClosed);
+            });
+        }
+
+        internal static bool SingleCloseTarget(int bars, bool failed, bool missing, int targets, bool? right)
+        {
+            return bars == 1 && !failed && !missing && targets == 1 && right == false;
+        }
+
+        private void GuardClosingSource(Sample sample, Func<bool> stillClosed)
+        {
+            if (LastSource == null || glyphs.Count != 1 || !LastSource.CanArmSource) return;
+            var pair = glyphs.First();
+            Target target;
+            if (pair.Value.Source == LastSource && sample.Targets.TryGetValue(pair.Key, out target) &&
+                SingleCloseTarget(glyphs.Count, sample.Failed, sample.MissingBounds, sample.Targets.Count, target.HasRightButton) &&
+                pair.Value.Matches(target.Bounds, target.Dpi) && currentReading() && stillClosed())
+                pair.Value.AfterClose(pair.Key, stillClosed);
+        }
+
+        private void Locate(int epoch, Func<bool> stillClosed = null, bool early = false)
+        {
+            var sample = new Sample();
+            long readStarted = 0;
+            try
+            {
+                if (stillClosed != null && !early)
+                {
+                    PinnedGaugeHost.FlushFrame();
+                    readStarted = Stopwatch.GetTimestamp();
+                }
                 if (filter == null)
                 {
                     Assembly a = Assembly.Load("UIAutomationClient, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
                     element = a.GetType("System.Windows.Automation.AutomationElement", true);
                     idProperty = element.GetField("AutomationIdProperty").GetValue(null);
                     boundsProperty = element.GetField("BoundingRectangleProperty").GetValue(null);
-                    read = element.GetMethod("GetCurrentPropertyValue", new[] { idProperty.GetType() });
+                    classProperty = element.GetField("ClassNameProperty").GetValue(null);
+                    var property = new[] { idProperty.GetType() };
+                    read = element.GetMethod("GetCurrentPropertyValue", property);
+                    requestType = a.GetType("System.Windows.Automation.CacheRequest", true);
+                    addProperty = requestType.GetMethod("Add", property);
+                    refresh = element.GetMethod("GetUpdatedCache", new[] { requestType });
+                    cached = element.GetMethod("GetCachedPropertyValue", property);
                     scope = Enum.Parse(element.GetMethod("FindFirst").GetParameters()[0].ParameterType, "Descendants");
                     filter = Activator.CreateInstance(a.GetType("System.Windows.Automation.PropertyCondition", true), idProperty, ButtonId);
                 }
@@ -2602,60 +4932,51 @@ namespace QuotaTrayApp
                     IntPtr bar = IntPtr.Zero;
                     while ((bar = FindWindowEx(IntPtr.Zero, bar, name, null)) != IntPtr.Zero)
                     {
-                        try
-                        {
-                            object button;
-                            if (!buttons.TryGetValue(bar, out button))
-                            {
-                                int tried;
-                                if (missed.TryGetValue(bar, out tried) && (uint)(next.Started - tried) < 3000) continue;
-                                missed[bar] = next.Started;
-                                object root = element.GetMethod("FromHandle").Invoke(null, new object[] { bar });
-                                button = element.GetMethod("FindFirst").Invoke(root, new object[] { scope, filter });
-                            }
-                            if (button == null || !ButtonId.Equals(read.Invoke(button, new[] { idProperty }))) continue;
-                            object r = read.Invoke(button, new[] { boundsProperty });
-                            Type rect = r.GetType();
-                            Rectangle bounds = new Rectangle(
-                                (int)(double)rect.GetProperty("X").GetValue(r, null), (int)(double)rect.GetProperty("Y").GetValue(r, null),
-                                (int)(double)rect.GetProperty("Width").GetValue(r, null), (int)(double)rect.GetProperty("Height").GetValue(r, null));
-                            Rectangle box = ButtonGlyph(bounds, GetDpiForWindow(bar));
-                            if (!box.IsEmpty) next.Targets.Add(bar, box);
-                            buttons[bar] = button;
-                            missed.Remove(bar);
-                        }
-                        catch (Exception)
-                        {
-                            // Explorer can replace one monitor's button while the
-                            // other monitor is still valid. Reacquire on the next tick.
-                            buttons.Remove(bar);
-                            missed.Remove(bar);
-                            next.Unavailable.Add(bar);
-                        }
+                        object root = element.GetMethod("FromHandle").Invoke(null, new object[] { bar });
+                        object button = element.GetMethod("FindFirst").Invoke(root, new object[] { scope, filter });
+                        if (button == null) continue;
+                        Rectangle bounds = RefreshButton(button);
+                        uint dpi = GetDpiForWindow(bar);
+                        Rectangle box = ButtonGlyph(bounds, dpi);
+                        if (box.IsEmpty) { sample.MissingBounds = true; continue; }
+                        sample.Targets.Add(bar, new Target { Bounds = box, Button = bounds, Dpi = dpi, Peer = button, HasRightButton = ReadRightButton(button, bounds) });
                     }
                 }
-                foreach (IntPtr bar in buttons.Keys.ToArray()) if (!next.Targets.ContainsKey(bar)) buttons.Remove(bar);
             }
-            catch (Exception) { buttons.Clear(); }
+            catch (Exception) { sample.Failed = true; }
             finally
             {
                 try
                 {
                     ui.Post(delegate
                     {
-                        if (!disposed && (int)epoch == generation) Present(next);
+                        if (disposed || epoch != generation) return;
+                        if (stillClosed == null) { Present(sample); return; }
+                        if (!stillClosed()) return;
+                        if (early)
+                        {
+                            GuardClosingSource(sample, stillClosed);
+                            return;
+                        }
+                        foreach (var pair in glyphs)
+                        {
+                            Target target;
+                            var button = pair.Value;
+                            bool found = sample.Targets.TryGetValue(pair.Key, out target);
+                            if (button.CoveringClose && (!found || button.Source != LastSource ||
+                                !SingleCloseTarget(glyphs.Count, sample.Failed, sample.MissingBounds,
+                                    sample.Targets.Count, target.HasRightButton) ||
+                                !button.Matches(target.Bounds, target.Dpi) || !currentReading() || !stillClosed()))
+                                button.Conceal();
+                            else if (!found) button.ClipClosingButton();
+                            else if (!button.Matches(target.Bounds, target.Dpi)) button.ClipClosingButton(readStarted);
+                        }
                     }, null);
                 }
                 catch (System.ComponentModel.InvalidAsynchronousStateException) { }
                 catch (InvalidOperationException) { }
-                locating = false;
+                if (!early) locating = false;
             }
-        }
-
-        internal static bool WithinDragThreshold(Point origin, Point pointer, Size threshold)
-        {
-            return Math.Abs(pointer.X - origin.X) < threshold.Width &&
-                Math.Abs(pointer.Y - origin.Y) < threshold.Height;
         }
 
         internal static Rectangle ButtonGlyph(Rectangle b, uint dpi)
@@ -2665,163 +4986,591 @@ namespace QuotaTrayApp
             if (b.Width > 52 * scale || b.Height > 60 * scale) return Rectangle.Empty;
             int size = (int)Math.Round((b.Width <= 34 * scale || b.Height <= 38 * scale ? 16 : 24) * scale);
             if (b.Width < size || b.Height < size) return Rectangle.Empty;
-            return new Rectangle(b.Left + (b.Width - size) / 2, b.Top + (b.Height - size) / 2, size, size);
+            // Explorer rounds the inset up on odd-width buttons (55px at
+            // 125%). Floor division exposes a column of the cached icon.
+            return new Rectangle(b.Left + (b.Width - size + 1) / 2, b.Top + (b.Height - size + 1) / 2, size, size);
         }
 
-        // The shell scales its cached icon on press. Cover the entire footprint
-        // (including the hollow center), and blend the original thin rim once.
-        internal static void CompositeGauge(Bitmap image, Color background)
+        // This cloaked source is immutable. Move the compositor visual,
+        // never the window that supplied its native pixels.
+        private sealed class FrameSource : NativeWindow
         {
-            double center = image.Width / 2.0;
-            double limit = (center + 1) * (center + 1);
-            for (int y = 0; y < image.Height; y++)
-                for (int x = 0; x < image.Width; x++)
-                {
-                    double dx = x + 0.5 - center, dy = y + 0.5 - center;
-                    if (dx * dx + dy * dy > limit) continue;
-                    Color c = image.GetPixel(x, y);
-                    if (c.A == 255) continue;
-                    int a = c.A, b = 255 - a;
-                    image.SetPixel(x, y, Color.FromArgb((c.R*a + background.R*b + 127)/255,
-                        (c.G*a + background.G*b + 127)/255, (c.B*a + background.B*b + 127)/255));
-                }
-        }
-
-        private sealed class Glyph : NativeWindow
-        {
-            private string lastKey;
-            private Rectangle lastBox;
-            internal void Close() { if (Handle != IntPtr.Zero) DestroyHandle(); lastKey = null; }
-            internal int Confirmed;
-            [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
-            private Point? press;
-            private bool dragging;
-            private int? dropped;
-            internal bool TrackDrag(Point pointer, ref bool released)
+            internal bool Prepare(IntPtr bar, Rectangle box, IntPtr dc)
             {
-                if (!press.HasValue && (Handle == IntPtr.Zero ||
-                    !Rectangle.Inflate(lastBox, lastBox.Width / 2, lastBox.Width / 2).Contains(pointer))) return false;
-                if (GetAsyncKeyState(1) < 0)
-                {
-                    if (!press.HasValue) press = pointer;
-                    // Explorer animates the dragged item independently of its
-                    // reported bounds. Leave that animation to the native pin.
-                    if (!dragging && !WithinDragThreshold(press.Value, pointer, SystemInformation.DragSize))
-                    {
-                        dragging = true;
-                        Close();
-                    }
-                }
-                else
-                {
-                    press = null;
-                    if (dragging)
-                    {
-                        dragging = false;
-                        dropped = Environment.TickCount;
-                        released = true;
-                    }
-                }
+                Close();
+                CreateHandle(new CreateParams { Parent = bar, Style = unchecked((int)0x80000000), ExStyle = 0x080800A0 });
+                int enabled = 1;
+                const int disableTransitions = 3, cloak = 13;
+                DwmSetWindowAttribute(Handle, disableTransitions, ref enabled, 4);
+                if (DwmSetWindowAttribute(Handle, cloak, ref enabled, 4) < 0) return false;
+                Point at = box.Location, origin = Point.Empty;
+                Size size = box.Size;
+                // AC_SRC_ALPHA + full source opacity. Transparent pixels must
+                // leave the live focus/hover background entirely to Explorer.
+                uint blend = (1u << 24) | (255u << 16);
+                return UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, dc, ref origin, 0, ref blend, 2) &&
+                    SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x53);
+            }
+
+            internal void Close()
+            {
+                if (Handle != IntPtr.Zero) DestroyHandle();
+            }
+
+            [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr h, int key, ref int data, int len);
+        }
+
+        internal sealed class Glyph
+        {
+            internal readonly Motion Movement = new Motion();
+            private Rectangle box;
+            private uint dpi;
+            private bool visible;
+            private IntPtr dc, bits, old;
+
+            // No desktop image is retained. Copy only the exact native button
+            // glyph into a temporary GDI surface, with no scaling or re-drawing.
+            private static bool OnBar(IntPtr bar, int x, int y)
+            {
+                return GetAncestor(WindowFromPoint(new Point(x, y)), 2) == bar;
+            }
+
+            private static bool Uncovered(IntPtr bar, Rectangle r)
+            {
+                return OnBar(bar, r.Left + r.Width / 2, r.Top + r.Height / 2) &&
+                    OnBar(bar, r.Left, r.Top) && OnBar(bar, r.Right - 1, r.Top) &&
+                    OnBar(bar, r.Left, r.Bottom - 1) && OnBar(bar, r.Right - 1, r.Bottom - 1);
+            }
+
+            [DllImport("user32.dll")] private static extern IntPtr GetThreadDpiAwarenessContext();
+            [DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
+
+            private static bool SameScale(IntPtr bar, uint dpi)
+            {
+                const int perMonitor = 2;
+                return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) == perMonitor &&
+                    GetDpiForWindow(bar) == dpi;
+            }
+
+            internal bool StillVisible(IntPtr bar)
+            {
+                return !visible || ((!frame.Extended || Band == TaskBand(bar)) &&
+                    SameScale(bar, dpi) && Uncovered(bar, box));
+            }
+
+            internal bool Matches(Rectangle bounds, uint scale) { return box == bounds && dpi == scale; }
+
+            internal bool RejectResizedButton(Rectangle bounds, uint scale)
+            {
+                // A missing rectangle can be retried. A measured size or
+                // scale change invalidates even a still-visible source.
+                if ((scale == 0 || scale == dpi) && (bounds.IsEmpty || box.Size == bounds.Size)) return false;
+                Conceal();
                 return true;
             }
 
-            internal bool SkipMovingFrame(int started)
-            {
-                if (dragging) return true;
-                if (dropped.HasValue && unchecked(started - dropped.Value) < 100) return true;
-                dropped = null;
-                return false;
-            }
-            internal void CheckVisibility(IntPtr bar)
-            {
-                if (Handle == IntPtr.Zero) return;
-                // A short UIA stall can keep the last verified button in place,
-                // but never keep painting over an application covering the bar.
-                if ((uint)(Environment.TickCount - Confirmed) >= 720 ||
-                    GetAncestor(WindowFromPoint(new Point(lastBox.X + lastBox.Width / 2, lastBox.Y + lastBox.Height / 2)), 2) != bar)
-                    Close();
-            }
+            private readonly FrameSource original = new FrameSource();
+            internal Reading Sample { get; private set; }
 
-            private Color background;
-            private int sampledAt;
-            private bool hovered;
-            internal void Paint(IntPtr bar, Rectangle box, string frame, Func<int, Bitmap> draw)
+            internal bool Hold(IntPtr bar, Rectangle r, uint sampledDpi, string key, string previousKey = null)
             {
-                bool same = lastKey == frame && lastBox == box && Handle != IntPtr.Zero;
-                // Explorer can raise its own topmost window when the button is
-                // pressed or re-pinned. A matching bitmap does not imply visibility.
-                if (same && (!IsWindowVisible(Handle) || BehindTaskbar(Handle, bar)))
-                    SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x53);
-
-                bool over = Rectangle.Inflate(box, box.Width / 3, box.Width / 3).Contains(Cursor.Position);
-                if (same && over == hovered && (uint)(Environment.TickCount - sampledAt) < (over ? 160u : 2000u)) return;
-                Color next = ReadBackground(box);
-                sampledAt = Environment.TickCount;
-                hovered = over;
-                if (same && (next.IsEmpty || next == background)) return;
-                if (next.IsEmpty)
-                {
-                    if (lastBox != box || background.IsEmpty) { Close(); return; }
-                    next = background;
-                }
-                if (Handle == IntPtr.Zero)
-                    CreateHandle(new CreateParams { Parent = bar, Style = unchecked((int)0x80000000), ExStyle = 0x080800A0 }); // popup, layered, transparent, tool, no-activate
-                using (Bitmap image = draw(box.Width))
-                {
-                    CompositeGauge(image, next);
-                    IntPtr bits = image.GetHbitmap(Color.FromArgb(0));
-                    IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
-                    if (dc == IntPtr.Zero) { DeleteObject(bits); Close(); return; }
-                    IntPtr old = SelectObject(dc, bits);
-                    try
-                    {
-                        Point at = box.Location, origin = Point.Empty;
-                        Size size = box.Size;
-                        if (!UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, dc, ref origin, 0, ref blend, 2) ||
-                            !SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x53)) { Close(); return; }
-                        lastKey = frame; lastBox = box; background = next;
-                    }
-                    finally { SelectObject(dc, old); DeleteObject(bits); DeleteDC(dc); }
-                }
-            }
-            private static bool BehindTaskbar(IntPtr glyph, IntPtr bar)
-            {
-                // Walk only windows above this glyph. Bound the walk in case
-                // another process is reordering its windows concurrently.
-                for (int i = 0; i < 128; i++)
-                {
-                    glyph = GetWindow(glyph, 3); // GW_HWNDPREV
-                    if (glyph == IntPtr.Zero) return false;
-                    if (glyph == bar) return true;
-                }
-                return false;
-            }
-
-            // Corners are outside both the native icon and our circular surface.
-            private static Color ReadBackground(Rectangle box)
-            {
-                IntPtr screen = GetDC(IntPtr.Zero);
-                if (screen == IntPtr.Zero) return Color.Empty;
+                Close();
+                Sample = new Reading();
+                Settled = probed = closePending = earlyClose = CoveringClose = false;
+                pendingProbe = null;
+                openings = closings = 0;
+                MovedAt = 0;
+                dpi = sampledDpi;
+                if (r.Width <= 0 || r.Width > 256 || r.Height != r.Width) return false;
+                if (!SameScale(bar, dpi) || !Uncovered(bar, r)) return true; // auto-hidden or covered by another app
+                IntPtr from = GetDC(IntPtr.Zero);
+                if (from == IntPtr.Zero) return false;
                 try
                 {
-                    uint a = GetPixel(screen, box.Left, box.Top);
-                    uint b = GetPixel(screen, box.Right - 1, box.Bottom - 1);
-                    if (a == UInt32.MaxValue || b == UInt32.MaxValue) return Color.Empty;
-                    return ColorTranslator.FromWin32((int)((a & b) + (((a ^ b) & 0xfefefe) >> 1)));
+                    dc = CreateCompatibleDC(from);
+                    if (dc == IntPtr.Zero) return false;
+                    IntPtr data;
+                    var header = new DibHeader { Size = (uint)Marshal.SizeOf(typeof(DibHeader)),
+                        Width = r.Width, Height = -r.Height, Planes = 1, BitCount = 32 };
+                    bits = CreateDIBSection(from, ref header, 0, out data, IntPtr.Zero, 0);
+                    if (bits == IntPtr.Zero || data == IntPtr.Zero) return false;
+                    old = SelectObject(dc, bits);
+                    if (old == IntPtr.Zero || old == new IntPtr(-1)) return false;
+                    const int copy = 0x00CC0020;
+                    if (!BitBlt(dc, 0, 0, r.Width, r.Height, from, r.Left, r.Top, copy) ||
+                        !TrayContext.IsGaugeCenter(GetPixel(dc, r.Width / 2, r.Height / 2)) ||
+                        !Uncovered(bar, r) || PointerDown()) return false;
+                    box = r;
+                    using (var shape = TrayContext.RenderSingleGauge(r.Width, 0, false, false))
+                    using (var icon = TrayContext.ReadyFrame(r.Width, key))
+                    using (var previous = TrayContext.ReadyFrame(r.Width, previousKey))
+                    {
+                        if (icon == null || !ApplyShape(data, shape, bar, icon, previous) || !original.Prepare(bar, r, dc)) return true;
+                        frame = new PinFrame();
+                    }
+                    bool shortMove = !LeftAligned && HasRightButton.HasValue && (PinOnly || HasRightButton.Value);
+                    Point cursor;
+                    bool hovering = GetCursorPos(out cursor) && Button.Contains(cursor);
+                    bool stationary = !LeftAligned && (EndOfRow || (PinOnly && HasRightButton == true));
+                    if (!frame.Prepare(original.Handle, bar, box, Margin, shortMove, stationary || hovering))
+                        return true;
+                    visible = true;
+                    return true;
                 }
-                finally { ReleaseDC(IntPtr.Zero, screen); }
+                finally
+                {
+                    ReleaseDC(IntPtr.Zero, from);
+                    ReleaseFrame();
+                    if (!visible) Close();
+                }
             }
 
-            [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
-            [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+            // The single-ring silhouette covers either plan, including the
+            // ends of both arcs. Never carry the button's old rectangular
+            // focus plate into its new position. Native edge pixels are
+            // already antialiased. Compositing them twice thickens the ring.
+            internal static void KeepInk(int[] pixels, Bitmap shape)
+            {
+                int pos = 0;
+                for (int y = 0; y < shape.Height; y++)
+                for (int x = 0; x < shape.Width; x++, pos++)
+                {
+                    // Keep the native background inside the ring. On press,
+                    // Explorer shrinks its own icon behind this sample.
+                    int dx = 2 * x + 1 - shape.Width, dy = 2 * y + 1 - shape.Height;
+                    int limit = shape.Width - 2;
+                    pixels[pos] = shape.GetPixel(x, y).A == 0 && dx * dx + dy * dy > limit * limit
+                        ? 0 : pixels[pos] | unchecked((int)0xFF000000);
+                }
+            }
+
+            // Reuse the verified button sample. Only the positions of solid
+            // ring pixels that disagree survive this pass, never screen data.
+            // Ignore the diamond, translucent edges and small scaling errors.
+            internal static uint RingDifference(int[] pixels, Bitmap icon)
+            {
+                int d = icon.Width;
+                uint difference = 0;
+                const int tolerance = 31;
+                for (int y = 0, i = 0; y < d; y++)
+                for (int x = 0; x < d; x++, i++)
+                {
+                    int dx = 2 * x + 1 - d, dy = 2 * y + 1 - d;
+                    if (9 * (dx * dx + dy * dy) < 4 * d * d) continue;
+                    Color wanted = icon.GetPixel(x, y);
+                    if (wanted.A != 255) continue;
+                    int rgb = pixels[i];
+                    if (Math.Abs((rgb >> 16 & 255) - wanted.R) > tolerance ||
+                        Math.Abs((rgb >> 8 & 255) - wanted.G) > tolerance ||
+                        Math.Abs((rgb & 255) - wanted.B) > tolerance)
+                        difference = unchecked(difference * 31 + (uint)i + 1);
+                }
+                return difference;
+            }
+
+            private bool ApplyShape(IntPtr data, Bitmap shape, IntPtr bar, Bitmap icon, Bitmap previous)
+            {
+                if (!GdiFlush()) return false;
+                int[] pixels = new int[shape.Width * shape.Height];
+                Marshal.Copy(data, pixels, 0, pixels.Length);
+                // Re-pinning can reuse an implicit shortcut, even its timestamp.
+                // Trust it only if the button still shows the prior reading.
+                Sample = new Reading { Bar = bar, Size = shape.Width, Difference = RingDifference(pixels, icon),
+                    MatchesPrevious = previous != null && RingDifference(pixels, previous) == 0 };
+                KeepInk(pixels, shape);
+                Marshal.Copy(pixels, 0, data, pixels.Length);
+                return true;
+            }
+
+            private PinFrame frame;
+            internal long Period { get { return visible && frame != null ? frame.Period : 0L; } }
+            internal void ObserveClock()
+            {
+                if (visible && frame != null) frame.ObserveClock();
+            }
+
+            internal bool Reveal(bool beforeWrite = false, long? writeStarted = null)
+            {
+                return !visible || frame.Present(beforeWrite, writeStarted);
+            }
+            internal bool Clocked { get { return visible && frame != null && frame.Clocked; } }
+            internal volatile object Peer;
+            internal bool EndOfRow, LeftAligned, Centered, PinOnly, NearEdge, Reacquired;
+            private bool probed;
+            private Action pendingProbe;
+
+            // A geometry event can consume Peer and replace Band before the
+            // shell call returns. If both reads still saw the old rectangle,
+            // keep one check of this same button within the original deadline.
+            internal void QueueProbe(Action<object, Rectangle> locate)
+            {
+                object peer = Peer;
+                Rectangle before = Band;
+                if (probed || Settled || peer == null || before.IsEmpty) return;
+                probed = true;
+                pendingProbe = delegate { locate(peer, before); };
+            }
+
+            internal void RunProbe()
+            {
+                Action check = pendingProbe;
+                pendingProbe = null;
+                if (check != null && !Settled) check();
+            }
+
+            // Terminal for the bounds request, not proof that the sample
+            // was displayed. Only the compositor knows when its clock began.
+            internal volatile bool Settled;
+            internal readonly object ReadGate = new object();
+            internal bool? HasRightButton;
+            // Events are deduplicated per HWND. They constrain the lifetime
+            // of this sample, never its coordinates.
+            private int openings, closings;
+            private bool closePending, earlyClose;
+
+            internal void RecordChange(LayoutChange change, bool notified, bool early)
+            {
+                // A second launch is a warning, not a new location. Keep
+                // the first confirmed stop of a standalone end pin only
+                // while its exact band holds. Every resize revokes it.
+                bool keepStop = change == LayoutChange.Opened && CanHoldLanding(frame != null && frame.Extended);
+                if (keepStop && !frame.ShortenLanding()) { Conceal(); return; }
+                // A second open may be batched with the first. Keep
+                // only a still-watched, unmoved source until reflow.
+                bool keepSource = change == LayoutChange.Opened && WatchLastSource && frame != null && frame.Watching;
+                if (!keepStop && !keepSource && frame != null && frame.Extended) { Conceal(); return; }
+                if (change == LayoutChange.Opened)
+                {
+                    // The first move may already be settled when a second
+                    // window opens. Its destination is now an intermediate
+                    // stop, even if the second geometry event is still queued.
+                    openings++;
+                    if (!keepStop && ReleaseIntermediate) Conceal();
+                    return;
+                }
+                if (change != LayoutChange.Closed || Settled) return;
+                closings++;
+                if (closings > 1) return;
+                closePending = !notified;
+                earlyClose = early;
+            }
+
+            private bool WaitingAtEnd
+            {
+                get
+                {
+                    return !LeftAligned && Centered && EndOfRow && HasRightButton == false &&
+                        closings == 0 && !Settled && Band.Width > 0 && Band.Height > 0;
+                }
+            }
+            internal bool CanWatchSource { get { return !PinOnly && WaitingAtEnd; } }
+            internal bool CanClipPin { get { return PinOnly && WaitingAtEnd && openings == 1; } }
+
+            internal bool WatchLastSource { get { return CanWatchSource && openings == 1; } }
+            internal PinFrame Source { get { return CanWatchSource && visible ? frame : null; } }
+
+            internal void WatchEnd(IntPtr bar, PinFrame eligible)
+            {
+                if (!visible || frame == null) return;
+                if (CanClipPin && !frame.Extended)
+                {
+                    Rectangle source = Band;
+                    frame.WatchSource(delegate { return TaskBand(bar) == source; }, box.Width);
+                    return;
+                }
+                if (frame == eligible && CanWatchSource && openings == 2 && frame.Watching && frame.Extended)
+                {
+                    if (StillVisible(bar) && !PointerDown() && Band == TaskBand(bar)) frame.OnSecondOpen();
+                    return;
+                }
+                if (WatchLastSource && !frame.Extended) WatchStationary(bar);
+            }
+
+            internal bool CoveringClose { get; private set; }
+            internal bool CanGuardClose { get { return CanWatchSource && openings == 0; } }
+
+            internal void AfterClose(IntPtr bar, Func<bool> stillClosed)
+            {
+                // The shortcut alone is not evidence. Only the original
+                // button found again after disposal can stay covered.
+                if (!visible || !CanGuardClose || Peer == null || frame == null || frame.Extended ||
+                    !frame.CanArmSource) return;
+                WatchStationary(bar, stillClosed);
+                CoveringClose = frame.Extended;
+            }
+
+            private void WatchStationary(IntPtr bar, Func<bool> stillClosed = null)
+            {
+                Rectangle before = Band;
+                if (frame.Watching || (stillClosed != null && !stillClosed())) return;
+                frame.WatchSource(delegate { return TaskBand(bar) == before && (stillClosed == null || stillClosed()); });
+                // Explorer may leave the button in place but blank for
+                // another frame. Use only the already-armed parent clock.
+                if (frame.WithinLaunch() && Band == TaskBand(bar) && !PointerDown() &&
+                    (stillClosed == null || stillClosed()) &&
+                    StillVisible(bar) && frame.WithinLaunch()) frame.HoldStationary();
+            }
+
+            private bool FirstStop
+            {
+                get
+                {
+                    return Settled && MovedAt > 0 && PinOnly && !LeftAligned && EndOfRow &&
+                        HasRightButton == false && closings == 0;
+                }
+            }
+
+            internal bool CanHoldLanding(bool extended)
+            {
+                return extended && FirstStop && openings == 1;
+            }
+
+            // A second neighbor may already be taking the first stop
+            // while its WinEvent is still queued. Only the destination
+            // of our own, confirmed first move can be withdrawn here.
+            internal bool WatchFirstStop
+            {
+                get
+                {
+                    return FirstStop && Centered && (openings == 1 || openings == 2) &&
+                        Band.Width > 0 && Band.Height > 0;
+                }
+            }
+
+            internal void WatchLanding(IntPtr bar)
+            {
+                if (!visible || frame == null || !frame.Extended || !WatchFirstStop) return;
+                Rectangle landed = Band;
+                frame.WatchSource(delegate { return TaskBand(bar) == landed; });
+            }
+
+            internal bool ReleaseIntermediate
+            {
+                get { return Settled && MovedAt > 0 && EndOfRow && !LeftAligned && openings > 1; }
+            }
+
+            internal static bool AwaitingLastFrame(long period, long elapsed)
+            {
+                if (period <= 0 || period > 500000) return false;
+                long cycle = period * Stopwatch.Frequency / TimeSpan.TicksPerSecond;
+                return elapsed >= cycle * 7 / 4 && elapsed <= 2 * cycle + cycle / 4;
+            }
+
+            // A click or opening can leave the native icon blank one
+            // composition later than usual. Only lift the inner limit
+            // while the original frame still has a full cycle left.
+            internal static bool CanHoldSource(long period, long elapsed)
+            {
+                return period > 0 && period <= 500000 && elapsed >= 0 &&
+                    elapsed < 3L * period * Stopwatch.Frequency / (2L * TimeSpan.TicksPerSecond);
+            }
+
+            internal void HoldPress(IntPtr bar, long started)
+            {
+                if (!visible) return;
+                // A press can arrive between the native commit and the
+                // next coverage tick. Revoke just this screen immediately.
+                if (!StillVisible(bar)) { Conceal(); return; }
+                if (Settled || Peer == null || frame.Extended || openings != 0 || closings != 0 ||
+                    Band.IsEmpty || Band != TaskBand(bar)) return;
+                if (CanHoldSource(Period, Stopwatch.GetTimestamp() - started)) frame.HoldStationary();
+            }
+
+            internal void FinishSlowOpen(IntPtr bar, long started)
+            {
+                if (!visible || Settled || Peer == null || !EndOfRow || LeftAligned ||
+                    openings != 1 || closings != 0 || Band.IsEmpty) return;
+                if (!AwaitingLastFrame(Period, Stopwatch.GetTimestamp() - started) ||
+                    Band != TaskBand(bar) || PointerDown() || !StillVisible(bar)) return;
+                if (AwaitingLastFrame(Period, Stopwatch.GetTimestamp() - started)) frame.HoldStationary();
+            }
+
+            // A single early close can make this the last button before
+            // the provider reports new bounds. Only extend lookup time.
+            // A second event withdraws this allowance, even during a read.
+            private bool PendingSingleClose
+            {
+                get { return earlyClose && closePending && closings == 1 && openings == 0; }
+            }
+
+            internal bool AllowLateMove
+            {
+                get { return EndOfRow || (!LeftAligned && HasRightButton == true && PendingSingleClose); }
+            }
+
+            internal PinFrame.Move SelectMove(int widthChange, bool notified, long period = 0, long elapsed = 0)
+            {
+                // The shell can still be loading an inactive pin when it
+                // reaches its new position. Allow the original outer clock
+                // only on a single verified step, before the old frame can
+                // have been replaced. The acknowledgement alone is too early.
+                if (PinOnly && !LeftAligned && period > 0 && period <= 500000 && elapsed >= 0)
+                {
+                    bool enter = widthChange > 0 && EndOfRow && HasRightButton == false &&
+                        openings >= 1 && openings <= 2 && closings == 0;
+                    bool leave = widthChange < 0 && HasRightButton == true && PendingSingleClose;
+                    if ((enter && PinFrame.CanEnter(period, elapsed)) ||
+                        (leave && PinFrame.CanEnter(period, elapsed, true, Reacquired)))
+                        return openings == 2 ? PinFrame.Move.Passing : PinFrame.Move.Landed;
+                }
+
+                // With only a pin, the native image can already be at
+                // its destination before the notification returns. Neither
+                // a late close nor a time-out may fall through to Full.
+                if (PinOnly && !LeftAligned && (widthChange < 0 ||
+                    (widthChange > 0 && EndOfRow && HasRightButton == false && openings > 0)))
+                    return PinFrame.Move.Skip;
+
+                // A late closing event can beat the shell acknowledgement
+                // even though the new icon is already visible. The first
+                // early close still gets its verified move.
+                if (widthChange < 0)
+                {
+                    if (!LeftAligned)
+                        return PendingSingleClose ? PinFrame.Move.Full : PinFrame.Move.Skip;
+                    if (closings > 1 || (notified && !closePending)) return PinFrame.Move.Skip;
+                }
+                if (LeftAligned || widthChange <= 0) return PinFrame.Move.Full;
+                // When another window opens before the first move is
+                // composed, the intermediate slot can be reused at 2T.
+                // Release it early even if UIA won the race with event #2.
+                if (HasRightButton == true) return PinFrame.Move.Brief;
+                // A running last button can update before the call returns.
+                // Neighbors are known per screen, even on a second taskbar.
+                if (openings > 1 || (!PinOnly && HasRightButton == false))
+                    return PinFrame.Move.Skip;
+                if (!notified) return PinFrame.Move.Full;
+                // A running group may already have shown its new image.
+                // A standalone pin can still be empty at its first stop.
+                return PinOnly && HasRightButton == false ? PinFrame.Move.Brief : PinFrame.Move.Skip;
+            }
+
+            internal Rectangle Band;
+            internal int Size { get { return box.Width; } }
+            internal Rectangle Button;
+            internal int ButtonWidth { get { return Button.Width; } }
+            private int Margin { get { return LeftAligned ? ButtonWidth + 1 : Size; } }
+
+            internal void LimitSource(bool keepSecond) { if (visible) frame.LimitSource(keepSecond); }
+
+            internal long MovedAt;
+            internal SnapshotAction ClosingAction(long? readStarted)
+            {
+                // Centered moves already clipped their source before the read.
+                // Once Follow has landed, only a mismatch read after that
+                // move can revoke it. Never replay it at a second stop.
+                if (Settled && readStarted.HasValue)
+                    return MovedAt >= readStarted.Value ? SnapshotAction.Hold : SnapshotAction.Revoke;
+                if (!LeftAligned) return !Settled && Peer != null ? SnapshotAction.Suspend : SnapshotAction.Hold;
+                return readStarted.HasValue ? SnapshotAction.Suspend : SnapshotAction.Revoke;
+            }
+
+            internal void ClipClosingButton(long? readStarted = null)
+            {
+                if (!visible) return;
+                SnapshotAction action = ClosingAction(readStarted);
+                if (action == SnapshotAction.Revoke || (action == SnapshotAction.Suspend && !Suspend())) Conceal();
+            }
+
+            internal bool Suspend()
+            {
+                // Another monitor can have a frame even when this one
+                // was obscured or composition was unavailable.
+                if (!visible || frame == null) return false;
+                try { frame.Suspend(box.Width); return true; }
+                catch (Exception ex)
+                {
+                    if (!PinFrame.Unavailable(ex)) throw;
+                    return false;
+                }
+            }
+
+            internal bool Follow(IntPtr bar, Rectangle next, uint scale, int widthChange, long started, bool notified,
+                Func<bool> isCurrent = null)
+            {
+                if (!visible || frame == null || dpi != scale || !SingleStep(box, next, widthChange, LeftAligned ? Margin : 0) ||
+                    !SameScale(bar, dpi) || !Uncovered(bar, next)) return false;
+                try
+                {
+                    // Check both deadlines after the last cross-process call.
+                    long elapsed = Stopwatch.GetTimestamp() - started;
+                    if (!MayFollow(Period, elapsed, AllowLateMove) ||
+                        !frame.Follow(Margin + next.Left - box.Left, SelectMove(widthChange, notified, Period, elapsed),
+                            started, isCurrent, widthChange < 0, Reacquired))
+                    {
+                        Conceal();
+                        return false;
+                    }
+                    Button.Offset(next.Left - box.Left, next.Top - box.Top);
+                    box = next;
+                    MovedAt = Stopwatch.GetTimestamp();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    if (!PinFrame.Unavailable(ex)) throw;
+                    Conceal();
+                    return false;
+                }
+            }
+
+            private void ReleaseFrame()
+            {
+                if (old != IntPtr.Zero && old != new IntPtr(-1)) SelectObject(dc, old);
+                if (dc != IntPtr.Zero) DeleteDC(dc);
+                if (bits != IntPtr.Zero) DeleteObject(bits);
+                old = dc = bits = IntPtr.Zero;
+            }
+
+            internal void CancelDragSample(Action<bool> signal)
+            {
+                // Clearing the visual can block while the pointer is
+                // released. DropFrame and Commit arbitrate under one lock
+                // before we touch the compositor. An earlier commit stands.
+                if (Period > 0) signal(false);
+                Conceal();
+            }
+
+            // Cancel without allocating or reading any more desktop pixels.
+            internal void Conceal()
+            {
+                if (!visible) return;
+                Settled = true;
+                visible = false;
+                if (frame != null) frame.Clear();
+            }
+
+            internal void Close()
+            {
+                Conceal();
+                if (frame != null) { frame.Dispose(); frame = null; }
+                original.Close();
+            }
+
             [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
             [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
             [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc, int x, int y);
-            private uint blend = 0x01FF0000; // AC_SRC_OVER, 255, AC_SRC_ALPHA
+            [StructLayout(LayoutKind.Sequential)]
+            private struct DibHeader
+            {
+                public uint Size;
+                public int Width, Height;
+                public ushort Planes, BitCount;
+                public uint Compression, SizeImage;
+                public int XPelsPerMeter, YPelsPerMeter;
+                public uint ClrUsed, ClrImportant;
+            }
+
+            [DllImport("gdi32.dll")] private static extern bool GdiFlush();
+            [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, ref DibHeader info, uint usage,
+                out IntPtr pixels, IntPtr section, uint offset);
+            [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr to, int x, int y, int w, int h, IntPtr from, int sx, int sy, int op);
         }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, int which);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr z, int x, int y, int w, int height, int flags);
@@ -2981,7 +5730,8 @@ namespace QuotaTrayApp
         // 桌面图标同步
         private volatile string desktopIconKey = "";
         private string desktopIconLink;
-        private string windowIconKey;
+        private volatile string windowIconKey;
+        private volatile int gaugeRevision;
         private Icon windowQuotaIcon;
         private DateTime desktopLinkStampUtc;
         private string currentDesktopIco;
@@ -3065,7 +5815,7 @@ namespace QuotaTrayApp
             // 双击图标 = 刷新
             tray.DoubleClick += delegate { if (multiAccounts != null) multiAccounts.RefreshAll(); else RestartMultiAccounts(); };
 
-            Log("启动（pid=" + Process.GetCurrentProcess().Id + "，node=" + nodeExe + "）");
+            Log(StartupMessage(nodeExe));
 
             string[] argv = Environment.GetCommandLineArgs();
 
@@ -3103,6 +5853,17 @@ namespace QuotaTrayApp
             uiTimer.Tick += delegate
             {
                 if (exitRequest.WaitOne(0)) { Shutdown(); return; }
+                if (settings.ReadBlocked && settings.RetryRead(root))
+                {
+                    UiTheme.Set(settings.theme);
+                    ApplyLanguageSetting();
+                    PrepareCodexPath();
+                    nodeExe = FindNode(settings.codexPath);
+                    queryRuntime.Configure(settings.codexPath, nodeExe);
+                    ApplyLanguage();
+                    if (!noDesktopTouch) RestartMultiAccounts();
+                    if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.Reload();
+                }
                 if (multiAccounts != null) multiAccounts.Pump();
                 if (accountsRequest.WaitOne(0)) ShowAccountConnections();
                 if (settingsRequest.WaitOne(0)) ShowSettingsPage();
@@ -3117,7 +5878,7 @@ namespace QuotaTrayApp
                 PumpAccountToasts();
                 if (!noDesktopTouch)
                 {
-                    if (releaseUpdates.AcceptSilentExitIfIdle(!settings.autoUpdate || IsUiBusyForUpdate())) { Shutdown(); return; }
+                    if (releaseUpdates.AcceptSilentExitIfIdle(!AutomaticUpdates || IsUiBusyForUpdate())) { Shutdown(); return; }
                     PumpPins();
                     PumpReleaseUpdates();
                 }
@@ -3148,7 +5909,6 @@ namespace QuotaTrayApp
         {
             if ((quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) ||
                 (accountForm != null && !accountForm.IsDisposed) ||
-                (multiAccounts != null && multiAccounts.HasOpenWindows) ||
                 (trayMenu != null && trayMenu.PopupVisible) ||
                 (tray != null && tray.ContextMenuStrip != null && tray.ContextMenuStrip.Visible) ||
                 (quotaTip != null && !quotaTip.IsDisposed && quotaTip.Visible) ||
@@ -3157,20 +5917,23 @@ namespace QuotaTrayApp
                 if (form != null && !form.IsDisposed && form.Visible) return true;
             return false;
         }
+        // A private beta can discover stable releases without silently leaving the beta.
+        private bool AutomaticUpdates { get { return !settings.ReadBlocked && !Program.IsBeta && settings.autoUpdate; } }
+
         private void PumpReleaseUpdates()
         {
             releaseUpdates.Check(false);
-            releaseUpdates.StartAutoDownload(settings.autoUpdate);
+            releaseUpdates.StartAutoDownload(AutomaticUpdates);
             bool uiBusy = IsUiBusyForUpdate();
-            releaseUpdates.RecheckBeforeAutoInstall(settings.autoUpdate, uiBusy);
-            if (releaseUpdates.TryAutoInstall(settings.autoUpdate, uiBusy)) return;
-            if (!settings.autoUpdate)
+            releaseUpdates.RecheckBeforeAutoInstall(AutomaticUpdates, uiBusy);
+            if (releaseUpdates.TryAutoInstall(AutomaticUpdates, uiBusy)) return;
+            if (!AutomaticUpdates)
             {
                 Version found = releaseUpdates.TakeNotification();
                 if (found == null) return;
                 try
                 {
-                    if (found.ToString() == Program.ProductVersion) ShowBalloon(L.T("额度显示器"), L.T("有可用补丁"));
+                    if (found.ToString() == Program.DisplayVersion) ShowBalloon(L.T("额度显示器"), L.T("有可用补丁"));
                     else ShowBalloon(L.T("有新版本"), L.F("最新版本 {0}", found));
                 }
                 catch (Exception error) { Log("版本通知失败：" + error.Message); }
@@ -3217,6 +5980,7 @@ namespace QuotaTrayApp
             if (Feedback != null)
             {
                 actions.FeedbackSnapshot = Feedback.Preview;
+                if (Program.IsBeta) actions.BetaFeedbackSnapshot = delegate { return Feedback.BetaPreview(root); };
                 actions.SubmitFeedback = FeedbackSubmit();
             }
             actions.PreferencesChanged = delegate
@@ -3248,12 +6012,7 @@ namespace QuotaTrayApp
             actions.CreateShortcut = delegate { if (multiMode && multiAccounts != null) multiAccounts.CreateDesktopShortcut(); else EnsureDesktopShortcut(true); };
             actions.Exit = delegate { Shutdown(); };
             actions.SaveDisplay = delegate(string[] slots, string desktop) { return multiAccounts != null && multiAccounts.SaveDisplay(slots, desktop); };
-            actions.SetAccountLevel = delegate(string slot, int level) {
-                if (!settings.SetAccountLevel(root, slot, level)) return false;
-                accountToasts.RemoveQuotaTiers(slot);
-                if (multiAccounts != null) multiAccounts.ResetReminder(slot);
-                return true;
-            };
+            actions.SetAccountLevel = ApplyAccountNotifyLevel;
             actions.ApplyGlobalLevel = ApplyGlobalNotifyLevel;
             actions.ApplyGlobalDailyPace = delegate(bool enabled)
             {
@@ -3343,8 +6102,10 @@ namespace QuotaTrayApp
                 if (quotaSettingsForm != null && quotaSettingsForm.Visible) accountForm.Owner = quotaSettingsForm;
                 accountForm.InitialSetup = !settings.bindingSetupDone;
                 accountForm.Feedback = Feedback;
-                if (Feedback != null) accountForm.FeedbackRequested += delegate {
-                    FeedbackForm.ShowFor(accountForm, Feedback.Preview(), FeedbackSubmit());
+                if (Feedback != null) accountForm.FeedbackRequested += delegate
+                {
+                    bool beta = BetaConsent.UseBetaFeedback;
+                    FeedbackForm.ShowFor(accountForm, beta ? Feedback.BetaPreview(root) : Feedback.Preview(), FeedbackSubmit(), beta);
                 };
                 accountForm.RetryBindingsRequested += delegate {
                     multiDiscoveryError = null;
@@ -3389,6 +6150,13 @@ namespace QuotaTrayApp
         private QuotaLedger quotaHistory;
         private void RestartMultiAccounts()
         {
+            if (settings.ReadBlocked)
+            {
+                accountDiscoveryPending = false;
+                multiDiscoveryError = "暂时无法读取设置，正在自动重试。";
+                PublishAccountStatus();
+                return;
+            }
             multiDiscoveryError = null;
             if (multiAccounts != null)
             {
@@ -3399,6 +6167,9 @@ namespace QuotaTrayApp
             if (!AccountConnectionForm.HasBindingStore())
             {
                 MultiDiscoveryComplete();
+                // As with a verified empty list, retire a restored gauge.
+                // An inaccessible binding store never enters this branch.
+                SyncMultiDesktop(null);
                 return;
             }
             accountDiscoveryPending = true;
@@ -3463,6 +6234,7 @@ namespace QuotaTrayApp
                 enteredWorkArea = delegate
                 {
                     if (next.Pending != null) next.Pending.Confirm(DateTimeOffset.UtcNow);
+                    if (next.SaveSuspended != null) next.SaveSuspended(false);
                     Log("quota-toast-shown " + next.Slot + " " + next.Kind + " " +
                         (next.LongWindow.HasValue ? (next.LongWindow.Value ? "long" : "short") : "account"));
                 };
@@ -3693,13 +6465,14 @@ namespace QuotaTrayApp
         }
 
         internal void ShowMultiToasts(string slot, IList<AccountToastEntry> alerts, QuotaToastReading shortReading,
-            QuotaToastReading longReading, bool vouchersEmpty)
+            QuotaToastReading longReading, bool vouchersEmpty, QuotaToastReading extra = null, QuotaToastReading daily = null)
         {
-            accountToasts.AddAccountSample(slot, alerts, shortReading, longReading, vouchersEmpty);
+            accountToasts.AddAccountSample(slot, alerts, shortReading, longReading, vouchersEmpty, extra, daily);
         }
 
         internal void SuspendPendingQuotaToasts(string slot, bool? longWindow = null) { accountToasts.SuspendQuota(slot, longWindow); }
         internal void RemovePendingAccountToasts(string slot) { accountToasts.Remove(slot); }
+        internal void UpdatePendingPlan(string slot, string plan) { accountToasts.UpdatePlan(slot, plan); }
 
         private UiQuotaTip quotaTip;
         private UiTrayMenu trayMenu;
@@ -3880,11 +6653,19 @@ namespace QuotaTrayApp
         }
 
         // ---------- 额度提醒 ----------
+        internal bool ApplyAccountNotifyLevel(string slot, int level)
+        {
+            if (!settings.SetAccountLevel(root, slot, level)) return false;
+            accountToasts.RemoveQuotaTiers(slot, level < 0);
+            if (level < 0 && multiAccounts != null) multiAccounts.ResetReminder(slot);
+            return true;
+        }
+
         private bool ApplyGlobalNotifyLevel(int level)
         {
             if (!settings.ApplyGlobalLevel(root, level)) return false;
-            accountToasts.RemoveQuotaTiers(null);
-            if (multiAccounts != null)
+            accountToasts.RemoveQuotaTiers(null, level < 0);
+            if (level < 0 && multiAccounts != null)
                 foreach (string slot in new[] { "a", "b", "c", "d", "e" }) multiAccounts.ResetReminder(slot);
             Log("全局额度提醒档位 -> " + settings.Key());
             return true;
@@ -4013,7 +6794,7 @@ namespace QuotaTrayApp
         // ---------- 绿色版：数据目录 / 内嵌 js / 找 node ----------
 
         // 优先用 exe 所在目录（便携）；写不进去（比如放在 Program Files）就退到 %APPDATA%
-        private static string ResolveDataDir()
+        internal static string ResolveDataDir()
         {
             try
             {
@@ -4034,7 +6815,7 @@ namespace QuotaTrayApp
             return appData;
         }
 
-        // 找 node：便携目录 → 系统装的 → Codex 自带的运行时（装了 Codex 就一定有）
+        // 先找与查询程序配套的 Node，再查便携目录、系统安装和其他运行时。
         internal static string FindNode(string codexPath)
         {
             string bundled = CodexFinder.BundledNode(codexPath);
@@ -4080,27 +6861,82 @@ namespace QuotaTrayApp
 
         // Publish completed ICO files only. Never tell the shell to use an
         // incomplete image, the generic executable icon or another account.
-        private volatile string taskbarIconPath;
+        internal sealed class GaugeImage
+        {
+            private readonly string key, path;
+
+            internal GaugeImage(string key, string path)
+            {
+                this.key = key;
+                this.path = path;
+            }
+
+            internal string ForReading(string currentKey)
+            {
+                return currentKey == key ? path : null;
+            }
+        }
+
+        // The UI and the shortcut worker can be on two different samples.
+        // Publish the key and its verified file together, never separately.
+        private volatile GaugeImage taskbarImage;
+
+        private string taskbarIconPath
+        {
+            get
+            {
+                GaugeImage image = taskbarImage;
+                return image == null ? null : image.ForReading(windowIconKey);
+            }
+        }
+
+        private bool IsCurrentGauge(string key)
+        {
+            return !desktopUpdates.IsStopped && windowIconKey == key;
+        }
+
         private event Action<string> publishTaskbarIcon;
-        private string publishedIcon;
 
         private void BindTaskbarIcon(Form window)
         {
             string current = null;
+            Action<string> write = path => TaskbarIdentity.Apply(window.Handle, path, Application.ExecutablePath);
             Action<string> apply = delegate(string icon)
             {
-                if (window.IsDisposed || !window.IsHandleCreated || icon == current) return;
-                try
-                {
-                    TaskbarIdentity.Apply(window.Handle, icon, Application.ExecutablePath);
-                    current = icon;
-                }
+                if (window.IsDisposed || !window.IsHandleCreated) return;
+                try { TaskbarIdentity.ApplyIfChanged(ref current, icon, write); }
                 catch (COMException e) { Log("任务栏窗口属性更新失败：" + e.ErrorCode); }
                 catch (EntryPointNotFoundException) { }
             };
+            pinnedGauge.WindowOpening();
             publishTaskbarIcon += apply;
             window.HandleCreated += delegate { current = null; apply(taskbarIconPath); };
-            window.FormClosed += delegate { publishTaskbarIcon -= apply; apply(null); };
+            bool retiring = false;
+            Action afterClose = null;
+            window.FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                retiring = !e.Cancel && publishTaskbarIcon == apply;
+                if (retiring) afterClose = pinnedGauge.LastWindowClosing();
+            };
+            bool detached = false;
+            Action detach = delegate
+            {
+                if (detached) return;
+                detached = true;
+                publishTaskbarIcon -= apply;
+                if (publishTaskbarIcon == null) pinnedGauge.LastWindowClosed();
+                // An owned dialog and its owner can both finish FormClosing
+                // before either FormClosed handler has removed its callback.
+                if (!retiring && publishTaskbarIcon == null) afterClose = pinnedGauge.LastWindowClosing();
+                apply(null);
+            };
+            window.FormClosed += delegate { detach(); };
+            window.Disposed += delegate
+            {
+                // Direct disposal can skip FormClosed.
+                detach();
+                if (afterClose != null && publishTaskbarIcon == null) afterClose();
+            };
             apply(taskbarIconPath);
         }
 
@@ -4108,140 +6944,749 @@ namespace QuotaTrayApp
         private readonly string taskbarFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
         private Action checkPins;
-        private int pinTick;
-        private volatile bool hasPin;
+        private int pinTick, lastPinScan, pinRevision;
+        private bool implicitPin;
+        private volatile bool pinRetry;
         private DateTime pinDirectoryStamp, implicitDirectoryStamp;
         private readonly string implicitFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             @"Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts");
         private string pinPath, pinKey;
         private DateTime pinStamp;
+        private long publishedPinLayout;
         private DesktopIconStorage pinStorage;
 
         // A pin may be added or removed without a quota change. Never enqueue
         // an old gauge in place of a pending desktop update.
         private void PumpPins()
         {
-            if (checkPins == null) return;
+            if (checkPins == null || accountDiscoveryPending || multiDiscoveryError != null) return;
             string icon = taskbarIconPath;
-            if (icon != null && publishedIcon != icon)
+            // Each HWND has its own last successful publication. A new
+            // window can have seen an intermediate icon between ticks.
+            if (icon != null && publishTaskbarIcon != null) publishTaskbarIcon(icon);
+            if (pinRetry || (confirmation.CheckWhileOpen && !pinnedGauge.PinOnly) || pinTick++ % 3 == 0)
             {
-                if (publishTaskbarIcon != null) publishTaskbarIcon(icon);
-                publishedIcon = icon;
+                pinRetry = false;
+                desktopUpdates.Submit(checkPins, true);
             }
-            if (pinTick++ % 3 == 0) desktopUpdates.Submit(checkPins, true);
-            if (hasPin) pinnedGauge.Show(windowIconKey, pinRenderer);
-            else pinnedGauge.Hide();
         }
 
-        private Func<int, Bitmap> pinRenderer;
+        // The queue may discard B from A -> B -> A. The second A still
+        // owns a new publication and a new confirmation budget.
+        internal static bool SamePinReading(string previousKey, int previousRevision, string key, int revision)
+        {
+            return previousRevision == revision && previousKey == key;
+        }
 
-        private void CheckPinnedShortcut(double p, double s, string plan, string key)
+        internal static bool NeedsPinRefresh(string previousPath, string previousKey, DateTime previousStamp,
+            string path, string key, DateTime stamp, string linked, string target)
+        {
+            return !String.Equals(previousPath, path, StringComparison.OrdinalIgnoreCase) ||
+                previousStamp != stamp || previousKey != key ||
+                !String.Equals(linked, target, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int Shell_GetCachedImageIndexW(string file, int indexInFile, uint flags);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern void SHUpdateImageW(string file, int indexInFile, uint flags, int systemIndex);
+
+        [DllImport("shell32.dll", EntryPoint = "SHChangeNotify", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern void NotifyPin(int eventId, uint flags, string first, string second);
+
+        // Resolve the icon location, not the file type of the ICO. The
+        // source is a verified, immutable quota image at index zero.
+        private static int PinImageIndex(string file)
+        {
+            return Shell_GetCachedImageIndexW(file, 0, 0);
+        }
+
+        internal static int PreparePinImage(string target, Func<string, int> resolve, Func<bool> isCurrent)
+        {
+            if (!isCurrent()) return -1;
+            int index = resolve(target);
+            return index > 0 && isCurrent() ? index : -1;
+        }
+
+        private static void UpdatePinImage(string file, int index)
+        {
+            // An icon at offset zero in a shortcut to a plain .ico has
+            // GIL_PERINSTANCE. Use the icon location of the indexed link.
+            const uint perInstance = 2;
+            SHUpdateImageW(file, 0, perInstance, index);
+        }
+
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        private static extern int RegQueryInfoKeyW(Microsoft.Win32.SafeHandles.SafeRegistryHandle key,
+            IntPtr className, IntPtr length, IntPtr reserved, IntPtr subKeys, IntPtr longestKey, IntPtr longestClass,
+            IntPtr values, IntPtr longestValue, IntPtr longestData, IntPtr securitySize, out long lastWrite);
+
+        // Explorer can re-pin the very same implicit link without touching
+        // the file or the old pixels. The key's write time can invalidate
+        // old evidence but never authorizes a Save. No list values are read.
+        private static long PinLayoutStamp()
         {
             try
             {
-                if (desktopUpdates.IsStopped) return;
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", false))
+                {
+                    if (key == null) return 0;
+                    IntPtr n = IntPtr.Zero;
+                    long time;
+                    return RegQueryInfoKeyW(key.Handle, n, n, n, n, n, n, n, n, n, n, out time) == 0 ? time : 0;
+                }
+            }
+            catch (System.Security.SecurityException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (IOException) { }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            return 0;
+        }
+
+        internal static bool SamePinLayout(long published, long observed)
+        {
+            return published > 0 && published == observed;
+        }
+
+        // Keep the group live when only the image of an observed button
+        // changed. Unknown readings, changed links and confirmation all
+        // use the full refresh, even if the path has been reused.
+        internal static bool CanUpdateItem(bool pinOnly, bool confirm, string previous, DateTime saved,
+            string path, DateTime modified, string linked, string target, PinnedGauge.Reading[] samples,
+            bool fromImplicit = false)
+        {
+            // Explorer can keep using its implicit shortcut after Unpin.
+            // An item-only notification does not reload that group.
+            if (fromImplicit || pinOnly || confirm || samples == null || samples.Length == 0 || saved != modified ||
+                String.IsNullOrEmpty(previous) || !String.Equals(previous, path, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(linked, target, StringComparison.OrdinalIgnoreCase)) return false;
+            // Only take the smaller refresh path with a baseline to verify
+            // afterwards. A stale button on any screen triggers a full retry.
+            foreach (var sample in samples)
+                if (sample.Bar == IntPtr.Zero || sample.Size <= 0 ||
+                    !sample.MatchesPrevious || sample.Difference == 0) return false;
+            return true;
+        }
+
+        private static void RefreshPinItem(string path)
+        {
+            const int updateItem = 0x2000;
+            const uint pathAndFlush = 0x0005 | 0x1000;
+            NotifyPin(updateItem, pathAndFlush, path, null);
+        }
+
+        private static void RefreshPinGroup(string path)
+        {
+            const int renameItem = 0x0001;
+            const uint pathAndFlush = 0x0005 | 0x1000;
+            // Pinning a running window can reuse the implicit link. When
+            // an item refresh is not enough, reload just this group without
+            // renaming a file or invalidating unrelated buttons.
+            NotifyPin(renameItem, pathAndFlush, path, path);
+        }
+
+        internal static bool StagePinImage(string file, int index, Func<bool> valid, Action<string, int> update)
+        {
+            if (index <= 0 || !valid()) return false;
+            // The file is immutable and held open. Updating its image-list
+            // entry can block, so do it before exposing a changed link.
+            update(file, index);
+            return valid();
+        }
+
+        internal static bool RefreshNativePin(string path, Func<bool> isCurrent, Action<string> refreshGroup,
+            Func<bool> prepare, Func<bool> commit, Func<bool> canPublish)
+        {
+            // The saved link has been read back. Commit immediately before
+            // the one group notification. Explorer owns the new image.
+            if (!isCurrent() || !prepare() || !isCurrent() || !commit() || !canPublish() || !isCurrent()) return false;
+            refreshGroup(path);
+            return isCurrent() && canPublish();
+        }
+
+        // A successful shortcut write does not prove that Explorer accepted
+        // the image. Use existing scan ticks, never a permanent screen poll.
+        internal sealed class PinConfirmation
+        {
+            // Evidence belongs to a particular taskbar and icon size. A
+            // successful screen must not hide an unchanged second screen.
+            private readonly Dictionary<IntPtr, PinnedGauge.Reading> before =
+                new Dictionary<IntPtr, PinnedGauge.Reading>();
+            private int since, attempts, repairs, revision;
+            private long observedLayout;
+            private bool CanCheck { get { return attempts < 3 && repairs < 3; } }
+            // A publication while Settings is closed can see no button at
+            // all. Only the shortcut worker changes the evidence or budget.
+            // The UI may request a normal scan on its existing timer.
+            private readonly HashSet<IntPtr> learned = new HashSet<IntPtr>();
+            private object learnedWindow;
+            private bool implicitLink;
+            private volatile bool wake;
+            internal bool CheckWhileOpen { get { return wake; } }
+            internal void StopWaking() { wake = false; }
+
+            private void UpdateWake()
+            {
+                wake = implicitLink && CanCheck && (gap != Gap.None || before.Count != 0);
+            }
+
+            // A zero-length set means no button. An empty slot means
+            // UIA found one but it was covered or had no reliable bounds.
+            // Only the latter can merit another check with Settings closed.
+            private enum Gap { None, NoButton, Covered }
+            private Gap gap;
+            private bool noPinObserved;
+            private int? previousTick;
+
+            private void ObserveAvailability(PinnedGauge.Reading[] samples)
+            {
+                if (!implicitLink) return;
+                if (samples == null || samples.Length == 0)
+                {
+                    gap = Gap.NoButton;
+                    noPinObserved = true;
+                }
+                else
+                {
+                    if (learnedWindow == null) noPinObserved = false;
+                    gap = samples.Any(s => s.Bar == IntPtr.Zero || s.Size <= 0) ? Gap.Covered : Gap.None;
+                }
+            }
+
+            // Only baselines acquired after the original publication have
+            // this lifetime. Preserve independent evidence of a real pin.
+            private void AfterWindowChange(object window)
+            {
+                if (learned.Count == 0 || learnedWindow == window) return;
+                foreach (IntPtr bar in learned) before.Remove(bar);
+                // A window change invalidates learned samples only.
+                // It does not disprove an independently observed pin.
+                if (gap == Gap.None && before.Count == 0) gap = noPinObserved ? Gap.NoButton : Gap.Covered;
+                learned.Clear();
+                learnedWindow = null;
+                UpdateWake();
+            }
+
+            private DateTime? pendingWrite;
+            private int savedRevision;
+            private string savedPath;
+            private DateTime savedStamp;
+            private PinnedGauge.Reading[] beforeSave;
+
+            internal void CheckRevision(int reading)
+            {
+                if (savedRevision != reading) beforeSave = null;
+                if (revision != reading) wake = false;
+            }
+
+            // Save may succeed before a drag cancels publication. A retry
+            // can reuse only the pre-save evidence for that exact write.
+            internal PinnedGauge.Reading[] RememberSave(int reading, string path, DateTime stamp,
+                bool wrote, PinnedGauge.Reading[] samples)
+            {
+                if (wrote)
+                {
+                    savedRevision = reading;
+                    savedPath = path;
+                    savedStamp = stamp;
+                    beforeSave = samples;
+                }
+                else if (reading != savedRevision || savedStamp != stamp ||
+                    !String.Equals(path, savedPath, StringComparison.OrdinalIgnoreCase)) beforeSave = null;
+                return beforeSave ?? samples;
+            }
+
+            // Re-staging after Save can already see the new image. Retain
+            // proof of the old pixels on that very button for the bounded
+            // recheck. This proof cannot authorize drawing or another Save.
+            internal void BeginAfterSwap(int reading, int now, PinnedGauge.Reading[] original,
+                PinnedGauge.Reading[] latest)
+            {
+                Begin(reading, now, latest);
+                if (original == null || latest == null || original == latest) return;
+                foreach (var prior in original)
+                {
+                    if (prior.Bar == IntPtr.Zero || prior.Size <= 0 || prior.Difference == 0) continue;
+                    foreach (var seen in latest)
+                        if (seen.Bar == prior.Bar && seen.Size == prior.Size && seen.Difference == 0)
+                            before[prior.Bar] = prior;
+                }
+            }
+
+            internal void Begin(int reading, int now, params PinnedGauge.Reading[] samples)
+            {
+                // A transient miss, a re-pin or a failed read-back can force
+                // another normal publication. Only new data earns a new budget.
+                beforeSave = null;
+                if (revision != reading) attempts = repairs = 0;
+                wake = implicitLink = false;
+                observedLayout = 0;
+                revision = reading;
+                ResetSamples(now);
+                if (samples != null)
+                    foreach (var sample in samples)
+                        if (sample.Bar != IntPtr.Zero && sample.Size > 0 && sample.Difference != 0)
+                            before[sample.Bar] = sample;
+                pendingWrite = null;
+            }
+
+            private void ResetSamples(int now)
+            {
+                before.Clear();
+                gap = Gap.None;
+                noPinObserved = false;
+                previousTick = null;
+                learned.Clear();
+                learnedWindow = null;
+                since = now;
+            }
+
+            internal void FollowImplicit(bool value, PinnedGauge.Reading[] latest)
+            {
+                implicitLink = value;
+                ObserveAvailability(latest);
+                UpdateWake();
+            }
+
+            internal bool ObserveLayout(long layout, int now)
+            {
+                if (!implicitLink) return true;
+                if (layout <= 0) return observedLayout == 0;
+                if (layout == observedLayout) return true;
+                long prior = observedLayout;
+                observedLayout = layout;
+                if (prior == 0) return true;
+                // Explorer can reuse both the implicit path and its exact
+                // timestamp. A changed layout requires fresh evidence on
+                // each screen, not a Save. Keep the total write limit.
+                ResetSamples(now);
+                gap = Gap.Covered;
+                attempts = 0;
+                UpdateWake();
+                return false;
+            }
+
+            internal bool TryTake(int reading, int now, object window = null, Func<bool> pressed = null)
+            {
+                if (revision != reading || !CanCheck) return false;
+                AfterWindowChange(window);
+                if ((before.Count == 0 && gap == Gap.None) ||
+                    (window == null && gap == Gap.NoButton)) return false;
+                // For an unknown button, first collect a baseline on the
+                // next pump. Space real retries beyond Explorer's short
+                // coalescing interval. A baseline uses the same total budget.
+                uint delay = !implicitLink ? 4200U << attempts :
+                    before.Count == 0 ? 420U << attempts : 2200U << Math.Max(0, attempts - 1);
+                if (unchecked((uint)(now - since)) < delay || (pressed != null && pressed())) return false;
+                // A busy link or failed lookup counts. A user holding a
+                // button must not spend the entire budget before lookup.
+                previousTick = since;
+                attempts++;
+                if (attempts == 3) wake = false;
+                since = now;
+                return true;
+            }
+
+            // A reserved check found a sharing violation before it could
+            // even read the link. Back off on the regular scan timer. Only
+            // an actual visual check may consume the three attempts.
+            internal void LinkBusy(int now)
+            {
+                ReturnAttempt();
+                since = now;
+                StopWaking();
+            }
+
+            // A press before Save or discovery of a changed shortcut
+            // means the reserved check did not actually run to completion.
+            internal void ReturnAttempt()
+            {
+                if (!previousTick.HasValue) return;
+                attempts--;
+                since = previousTick.Value;
+                previousTick = null;
+                UpdateWake();
+            }
+
+            internal bool CancelOnPress(bool down)
+            {
+                if (down) ReturnAttempt();
+                return down;
+            }
+
+            // A new, different or resized sample can only be a baseline.
+            // It cannot authorize this Save, or the post-Save recheck.
+            internal bool Confirm(PinnedGauge.Reading[] samples, object window)
+            {
+                AfterWindowChange(window);
+                // Save may require a new sample. It belongs to the same
+                // window lifetime, checked by the shortcut worker.
+                learnedWindow = window;
+                return StillOld(samples);
+            }
+
+            internal void Wrote(DateTime stamp)
+            {
+                pendingWrite = stamp;
+                previousTick = null;
+                repairs++;
+                UpdateWake();
+            }
+            internal bool NeedsReadBack(int reading, DateTime stamp)
+            {
+                return revision == reading && pendingWrite == stamp;
+            }
+            internal void Verified() { pendingWrite = null; }
+
+            internal bool StillOld(params PinnedGauge.Reading[] samples)
+            {
+                ObserveAvailability(samples);
+                if (samples == null) { UpdateWake(); return false; }
+                bool stale = false;
+                foreach (var sample in samples)
+                {
+                    PinnedGauge.Reading prior;
+                    if (!before.TryGetValue(sample.Bar, out prior) || prior.Size != sample.Size) continue;
+                    if (sample.Difference == prior.Difference) stale = true;
+                    else
+                    {
+                        before.Remove(sample.Bar);
+                        learned.Remove(sample.Bar);
+                    }
+                }
+                // An alternative image seen after Save also needs a
+                // baseline. Collect it only when this check has stopped
+                // publication. A retry in the same swap cannot use it.
+                if (implicitLink && !stale)
+                {
+                    foreach (var sample in samples)
+                    {
+                        if (sample.Bar == IntPtr.Zero || sample.Size <= 0) continue;
+                        if (sample.Difference == 0)
+                        {
+                            before.Remove(sample.Bar);
+                            learned.Remove(sample.Bar);
+                            continue;
+                        }
+                        learned.Add(sample.Bar);
+                        before[sample.Bar] = sample;
+                    }
+                }
+                UpdateWake();
+                return stale;
+            }
+        }
+
+        private readonly PinConfirmation confirmation = new PinConfirmation();
+
+        private bool PublishPin(string path, string executable, DateTime modified, string linked,
+            string target, string key, string previousKey, int revision, bool confirm, bool fromImplicit, out DateTime verified)
+        {
+            verified = modified;
+            object window = pinnedGauge.VisibleWindow;
+            Func<bool> current = delegate
+            {
+                return gaugeRevision == revision && IsCurrentGauge(key) &&
+                    (!confirm || !fromImplicit || window == pinnedGauge.VisibleWindow);
+            };
+            if (!current()) return false;
+            Func<bool> pressed = PinnedGauge.PointerDown;
+            if (confirm) pressed = delegate { return confirmation.CancelOnPress(PinnedGauge.PointerDown()); };
+            if (pressed()) return false;
+            if (!File.Exists(path) || File.GetLastWriteTimeUtc(path) != modified) return false;
+            FileStream pinnedImage = null;
+            try
+            {
+                // Resolve before touching the link. Explorer can independently
+                // reload it during a slow lookup and beat our own notification.
+                int index = PreparePinImage(target, PinImageIndex, current);
+                if (index <= 0) return false;
+                if (!pinnedGauge.Stage(current, key, previousKey, pressed: pressed) || !current()) return false;
+                PinnedGauge.Reading[] original = pinnedGauge.Observed;
+                if (confirm && !confirmation.Confirm(original, window)) return true;
+                pinnedImage = pinStorage.HoldForPin(target, key);
+                if (pinnedImage == null || !File.Exists(path) || File.GetLastWriteTimeUtc(path) != modified) return false;
+                if (!StagePinImage(target, index, delegate { return current() && pinnedGauge.CanWrite(pressed); }, UpdatePinImage))
+                    return false;
+                bool write = confirm || !String.Equals(target, linked, StringComparison.OrdinalIgnoreCase);
+                if (write && TaskbarIdentity.AccessPin(path, executable, modified, linked, target,
+                        delegate
+                        {
+                            if (!pinnedGauge.AlignForWrite(current, pressed)) return false;
+                            if (confirm && fromImplicit && !confirmation.ObserveLayout(PinLayoutStamp(), Environment.TickCount))
+                                return false;
+                            return true;
+                        }, delegate { return current() && pinnedGauge.CanWrite(pressed); }) == null) return false;
+
+                DateTime stamp = verified = File.GetLastWriteTimeUtc(path);
+                if (confirm) confirmation.Wrote(stamp);
+                else original = confirmation.RememberSave(revision, path, stamp, write, original);
+                if (!TaskbarIdentity.SavedPinMatches(path, executable, target, stamp)) return false;
+                // A cancelled confirmation must not mistake its own verified
+                // write for a new pin and restart the attempt budget.
+                if (confirm) { pinStamp = stamp; confirmation.Verified(); }
+                Func<bool> valid = delegate
+                {
+                    // Also called from the frame thread while Explorer can remove or replace the link.
+                    if (!current()) return false;
+                    try { return File.Exists(path) && File.GetLastWriteTimeUtc(path) == stamp && current(); }
+                    catch (IOException) { return false; }
+                    catch (UnauthorizedAccessException) { return false; }
+                };
+                // A stale sample cannot authorize a repeat after a reflow.
+                Func<PinnedGauge.Reading[], bool> recheck = null;
+                if (confirm) recheck = confirmation.StillOld;
+                bool itemOnly = false;
+                Action<string> refresh = delegate(string file)
+                {
+                    if (itemOnly) RefreshPinItem(file);
+                    else RefreshPinGroup(file);
+                };
+                bool sent = RefreshNativePin(path, valid, refresh,
+                    delegate { return pinnedGauge.PrepareSavedPin(valid, key, recheck); },
+                    delegate
+                    {
+                        if (!pinnedGauge.CommitSavedPin(!confirm)) return false;
+                        // Choose the notice before the last file and window
+                        // check. Reading the layout stamp can block too.
+                        itemOnly = CanUpdateItem(pinnedGauge.PinOnly, confirm, pinPath, pinStamp, path, modified,
+                            linked, target, pinnedGauge.Observed, fromImplicit) &&
+                            SamePinLayout(publishedPinLayout, PinLayoutStamp());
+                        return true;
+                    },
+                    delegate { return pinnedGauge.CanPublish() && current(); });
+                if (sent)
+                {
+                    if (!confirm)
+                    {
+                        confirmation.BeginAfterSwap(revision, Environment.TickCount, original, pinnedGauge.Observed);
+                        confirmation.FollowImplicit(fromImplicit, pinnedGauge.Observed);
+                    }
+                    pinnedGauge.Complete();
+                }
+                return sent;
+            }
+            finally
+            {
+                try { if (pinnedImage != null) pinnedImage.Dispose(); }
+                finally { pinnedGauge.Finish(); }
+            }
+        }
+
+        // An implicit shortcut lives one level below the watched directory.
+        // A transient read failure during (re)pinning must not cache a miss forever.
+        internal static bool CanReusePinScan(bool explicitLink, int now, int scanned)
+        {
+            return explicitLink || unchecked((uint)(now - scanned)) < 15000;
+        }
+
+        private void CheckPinnedShortcut(double p, double s, string plan, string key, int revision)
+        {
+            try
+            {
+                Func<bool> isCurrent = delegate { return gaugeRevision == revision && IsCurrentGauge(key); };
+                if (!isCurrent()) return;
+                confirmation.CheckRevision(revision);
                 DateTime stamp = Directory.GetLastWriteTimeUtc(taskbarFolder);
                 DateTime implicitStamp = Directory.GetLastWriteTimeUtc(implicitFolder);
-                if (pinDirectoryStamp == stamp && implicitDirectoryStamp == implicitStamp && pinKey == key &&
-                    (pinPath == null || (hasPin && File.Exists(pinPath) && File.GetLastWriteTimeUtc(pinPath) == pinStamp))) return;
+                bool same = SamePinReading(pinKey, pinRevision, key, revision);
+                bool due = same && pinPath != null &&
+                    (!implicitPin || confirmation.ObserveLayout(PinLayoutStamp(), Environment.TickCount)) &&
+                    confirmation.TryTake(revision, Environment.TickCount, pinnedGauge.VisibleWindow, PinnedGauge.PointerDown);
+                if (!due && same && pinDirectoryStamp == stamp && implicitDirectoryStamp == implicitStamp &&
+                    CanReusePinScan(pinPath != null && !implicitPin, Environment.TickCount, lastPinScan) &&
+                    (pinPath == null || (File.Exists(pinPath) &&
+                        File.GetLastWriteTimeUtc(pinPath) == pinStamp))) return;
 
                 string executable = Application.ExecutablePath;
-                string path = FindPinnedShortcut(taskbarFolder, executable, HasLiveAppId)
-                    ?? FindImplicitShortcut(implicitFolder, executable, HasLiveAppId);
-                hasPin = path != null;
+                PinFile file;
+                if (!TryFindPin(taskbarFolder, executable, false, implicitPin ? null : pinPath, out file))
+                {
+                    if (due) confirmation.LinkBusy(Environment.TickCount);
+                    return;
+                }
+                bool direct = file != null;
+                if (!direct && !TryFindPin(implicitFolder, executable, true, implicitPin ? pinPath : null, out file))
+                {
+                    if (due) confirmation.LinkBusy(Environment.TickCount);
+                    return;
+                }
+                string path = file == null ? null : file.Path;
+                if (!isCurrent()) return;
+                // An optional check must not discard a known pin when the
+                // shell is locking it. Normal scans still handle removal.
+                if (due && path == null) return;
+                DateTime nextStamp = pinStamp;
+                GaugeImage nextImage = null;
                 if (path == null && (desktopIconKey != key || taskbarIconPath == null))
                 {
                     // Pinning must also work when the user removed the desktop link.
                     if (pinStorage == null) pinStorage = new DesktopIconStorage(root);
-                    string icon = pinStorage.Select(p, s, plan, key, delegate { return !desktopUpdates.IsStopped; });
-                    if (icon == null) return;
-                    taskbarIconPath = icon;
+                    string icon = pinStorage.Select(p, s, plan, key, isCurrent);
+                    if (icon == null || !isCurrent()) return;
+                    nextImage = new GaugeImage(key, icon);
                 }
                 if (path != null)
                 {
-                    DateTime modified = File.GetLastWriteTimeUtc(path);
-                    string linked = AccessDesktopShortcutIcon(path, executable, modified, null, null, HasLiveAppId);
-                    if (linked == null) { hasPin = false; return; }
+                    DateTime modified = file.Stamp;
+                    string linked = file.Icon;
                     if (pinStorage == null) pinStorage = new DesktopIconStorage(root);
                     string icon = desktopIconKey == key && pinStorage.Restore(currentDesktopIco) == key ? currentDesktopIco : null;
                     if (icon == null && pinStorage.Restore(linked) != key)
                     {
-                        icon = pinStorage.Select(p, s, plan, key, delegate { return !desktopUpdates.IsStopped &&
+                        icon = pinStorage.Select(p, s, plan, key, delegate { return isCurrent() &&
                             File.Exists(path) && File.GetLastWriteTimeUtc(path) == modified; });
                         if (icon == null) return;
                     }
-                    if (icon != null && !String.Equals(icon, linked, StringComparison.OrdinalIgnoreCase))
+                    string target = icon ?? linked;
+                    // A previous confirmation saved the same icon but the
+                    // immediate read-back failed. Verify the exact write, not
+                    // just its timestamp, before accepting it without a resend.
+                    if (same && confirmation.NeedsReadBack(revision, modified) &&
+                        String.Equals(pinPath, path, StringComparison.OrdinalIgnoreCase) &&
+                        String.Equals(linked, target, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (AccessDesktopShortcutIcon(path, executable, modified, icon, desktopUpdates, HasLiveAppId) == null) return;
-                        SHChangeNotify(0x2000, 0x0005, path, IntPtr.Zero);
+                        if (!TaskbarIdentity.SavedPinMatches(path, executable, target, modified)) return;
+                        pinStamp = nextStamp = modified;
+                        confirmation.Verified();
                     }
-                    taskbarIconPath = icon ?? linked;
-                    pinStamp = File.GetLastWriteTimeUtc(path);
+                    bool changed = !same || NeedsPinRefresh(pinPath, pinKey, pinStamp, path, key, modified, linked, target);
+                    if (changed || due)
+                    {
+                        // A cancelled A -> B -> A may have saved B even though the
+                        // shell handoff did not complete. Never reuse A's old scan.
+                        long layout = changed ? PinLayoutStamp() : 0;
+                        string previousKey = SamePinLayout(publishedPinLayout, layout) &&
+                            pinDirectoryStamp == stamp && implicitDirectoryStamp == implicitStamp ? pinKey : null;
+                        if (changed)
+                        {
+                            if (due) confirmation.ReturnAttempt();
+                            pinKey = null;
+                        }
+                        if (!PublishPin(path, executable, modified, linked, target, key, previousKey,
+                            revision, !changed, !direct, out nextStamp))
+                        {
+                            if (changed) pinRetry = true;
+                            return;
+                        }
+                        // A scan or a confirmation must not consume a re-pin.
+                        if (changed)
+                        {
+                            publishedPinLayout = layout;
+                            confirmation.ObserveLayout(layout, Environment.TickCount);
+                        }
+                    }
+                    nextImage = new GaugeImage(key, target);
                 }
+                // One worker owns this scan. Keep the stamp and key in the same revision.
+                if (!isCurrent()) return;
+                if (nextImage != null) taskbarImage = nextImage;
+                if (path == null) confirmation.StopWaking();
+                pinStamp = nextStamp;
+                lastPinScan = Environment.TickCount;
+                implicitPin = !direct && path != null;
                 implicitDirectoryStamp = implicitStamp;
                 pinDirectoryStamp = stamp;
                 pinPath = path;
                 pinKey = key;
+                pinRevision = revision;
             }
             catch (Exception ex)
             {
-                hasPin = false;
+                // PublishPin invalidates its cache before a real change.
+                // A failed scan alone must not force a new publication.
                 Log("固定图标同步失败：" + ex.Message);
             }
         }
 
-        internal static bool HasLiveAppId(string path)
+        private const string ImplicitLinkName = "Codex Quota Tray.lnk";
+
+        private static IEnumerable<string> PinCandidates(string folder, bool fromImplicit)
         {
-            Type type = Type.GetTypeFromProgID("Shell.Application");
-            if (type == null) return false;
-            object shell = Activator.CreateInstance(type), folder = null, item = null;
+            if (!fromImplicit)
+            {
+                foreach (string path in Directory.EnumerateFiles(folder, "*.lnk"))
+                    if (String.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase)) yield return path;
+                yield break;
+            }
+            // Explorer creates a child folder for each group. A matching
+            // executable beside the relaunch link is not the group's link.
+            foreach (string directory in Directory.EnumerateDirectories(folder))
+                yield return Path.Combine(directory, ImplicitLinkName);
+        }
+
+        internal sealed class PinFile
+        {
+            internal string Path, Icon;
+            internal DateTime Stamp;
+        }
+
+        // False means the preferred pin is temporarily unreadable. Do not
+        // replace it with an older duplicate or cache an unpinned result.
+        internal static bool TryFindPin(string folder, string executable, bool fromImplicit, string preferred, out PinFile found)
+        {
+            found = null;
             try
             {
-                folder = type.InvokeMember("NameSpace", BindingFlags.InvokeMethod, null, shell, new object[] { Path.GetDirectoryName(path) });
-                if (folder == null) return false;
-                item = folder.GetType().InvokeMember("ParseName", BindingFlags.InvokeMethod, null, folder, new object[] { Path.GetFileName(path) });
-                return item != null && Program.LiveTaskbarId.Equals(item.GetType().InvokeMember("ExtendedProperty",
-                    BindingFlags.InvokeMethod, null, item, new object[] { "System.AppUserModel.ID" }));
+                if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return true;
             }
-            finally
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
+            IEnumerable<string> candidates = PinCandidates(folder, fromImplicit);
+            if (preferred != null)
+                candidates = candidates.OrderByDescending(file => String.Equals(file, preferred, StringComparison.OrdinalIgnoreCase));
+            // The only hint we trust is a path actually enumerated here.
+            // At cold start the newest valid implicit file may be busy.
+            // Do not promote an older copy until its ownership is known.
+            DateTime? unreadable = null;
+            foreach (string path in candidates)
             {
-                if (item != null) Marshal.ReleaseComObject(item);
-                if (folder != null) Marshal.ReleaseComObject(folder);
-                Marshal.ReleaseComObject(shell);
-            }
-        }
-
-        // A window with explicit relaunch properties gets its shell-managed
-        // shortcut in an app-specific folder, even while unpinned.
-        internal static string FindImplicitShortcut(string folder, string executable, Func<string, bool> matchesId)
-        {
-            if (!Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return null;
-            foreach (string directory in Directory.EnumerateDirectories(folder))
-            {
-                if (!File.Exists(Path.Combine(directory, "Codex Quota Tray.lnk"))) continue;
-                string path = FindPinnedShortcut(directory, executable, matchesId);
-                if (path != null) return path;
-            }
-            return null;
-        }
-
-        internal static string FindPinnedShortcut(string folder, string executable, Func<string, bool> matchesId)
-        {
-            if (!Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return null;
-            foreach (string path in Directory.EnumerateFiles(folder, "*.lnk"))
-            {
-                if (!String.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase)) continue;
+                bool priority = String.Equals(preferred, path, StringComparison.OrdinalIgnoreCase);
+                DateTime stamp = DateTime.MaxValue;
                 try
                 {
-                    if (AccessDesktopShortcutIcon(path, executable, File.GetLastWriteTimeUtc(path), null, null, matchesId) != null) return path;
+                    if (fromImplicit && (File.GetAttributes(Path.GetDirectoryName(path)) & FileAttributes.ReparsePoint) != 0)
+                        continue;
+                    if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) continue;
+                    stamp = File.GetLastWriteTimeUtc(path);
+                    if (!priority && found != null && found.Stamp > stamp) continue;
+                    string icon = TaskbarIdentity.AccessPin(path, executable, stamp);
+                    if (icon == null)
+                    {
+                        if (File.GetLastWriteTimeUtc(path) == stamp) continue;
+                    }
+                    else
+                    {
+                        found = new PinFile { Path = path, Stamp = stamp, Icon = icon };
+                        if (priority || !fromImplicit) return true;
+                        continue;
+                    }
                 }
-                catch (TargetInvocationException) { }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException) { continue; }
                 catch (COMException) { }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+                if (priority) return false;
+                if (fromImplicit && (!unreadable.HasValue || unreadable.Value < stamp)) unreadable = stamp;
             }
-            return null;
+            if (!unreadable.HasValue || (found != null && found.Stamp > unreadable.Value)) return true;
+            found = null;
+            return false;
         }
+
+        internal static bool IsGaugeCenter(uint pixel)
+        {
+            if (pixel == UInt32.MaxValue) return false;
+            // GetPixel returns COLORREF (BGR). Allow small compositor rounding.
+            return Math.Abs((int)(pixel & 255) - TrackColor.R) < 12 &&
+                Math.Abs((int)(pixel >> 8 & 255) - TrackColor.G) < 12 &&
+                Math.Abs((int)(pixel >> 16 & 255) - TrackColor.B) < 12;
+        }
+
 
         private void StopDesktopUpdates()
         {
@@ -4270,6 +7715,7 @@ namespace QuotaTrayApp
                 if (desktopUpdates.IsStopped || File.Exists(Path.Combine(root, "disable-desktop-icon.txt"))) return;
                 bool single = (pUsed >= 0) != (sUsed >= 0);
                 string key = DesktopGaugeKey(pUsed, sUsed, single, single && IsProGaugePlan(gaugePlan));
+                if (!IsCurrentGauge(key)) return;
                 if (key == desktopIconKey && File.Exists(desktopIconLink) &&
                     File.GetLastWriteTimeUtc(desktopIconLink) == desktopLinkStampUtc &&
                     desktopIconStorage.Restore(currentDesktopIco) == key) return;
@@ -4283,25 +7729,27 @@ namespace QuotaTrayApp
                 string icoPath = linkedIco;
                 if (linkedKey != key)
                 {
-                    if (desktopUpdates.IsStopped) return;
+                    if (!IsCurrentGauge(key)) return;
                     icoPath = desktopIconStorage.Select(pUsed, sUsed, gaugePlan, key, delegate
                     {
-                        return !desktopUpdates.IsStopped && File.Exists(lnkPath) && File.GetLastWriteTimeUtc(lnkPath) == stamp;
+                        return IsCurrentGauge(key) && File.Exists(lnkPath) && File.GetLastWriteTimeUtc(lnkPath) == stamp;
                     });
                     if (icoPath == null) return;
-                    if (AccessDesktopShortcutIcon(lnkPath, executable, stamp, icoPath, desktopUpdates) == null) return;
-                    if (desktopUpdates.IsStopped) return;
+                    if (AccessDesktopShortcutIcon(lnkPath, executable, stamp, icoPath, desktopUpdates,
+                        delegate { return IsCurrentGauge(key); }) == null) return;
+                    if (!IsCurrentGauge(key)) return;
                     stamp = File.GetLastWriteTimeUtc(lnkPath);
                     if (!String.Equals(AccessDesktopShortcutIcon(lnkPath, executable, stamp, null, null),
-                        icoPath, StringComparison.OrdinalIgnoreCase) || desktopUpdates.IsStopped) return;
+                        icoPath, StringComparison.OrdinalIgnoreCase) || !IsCurrentGauge(key)) return;
                     SHChangeNotify(0x2000, 0x0005, icoPath, IntPtr.Zero);
                     SHChangeNotify(0x2000, 0x0005, lnkPath, IntPtr.Zero);
                     Log("桌面图标已同步：" + key + "（" + Path.GetFileName(icoPath) + "）");
                 }
+                if (!IsCurrentGauge(key)) return;
                 desktopIconKey = key;
                 desktopIconLink = lnkPath;
                 currentDesktopIco = icoPath;
-                taskbarIconPath = icoPath;
+                taskbarImage = new GaugeImage(key, icoPath);
                 desktopLinkStampUtc = stamp;
             }
             catch (Exception ex)
@@ -4363,7 +7811,9 @@ namespace QuotaTrayApp
             }
         }
 
-        private const string DesktopGaugeCachePrefix = "v4:";
+        private const string DesktopGaugeCachePrefix = "v5:";
+        private const string PreviousGaugeCachePrefix = "v4:";
+        private const string ProNotchCachePrefix = "v6:";
 
         internal static string GaugeUsageKey(double used)
         {
@@ -4373,21 +7823,51 @@ namespace QuotaTrayApp
 
         private static string DesktopGaugeKey(double pUsed, double sUsed, bool single, bool mirror)
         {
-            return DesktopGaugeCachePrefix + (mirror ? "M" : single ? "S" : "D")
+            bool notch = mirror && HasProNotch(QuotaWindow.DisplayUsed(pUsed < 0 ? sUsed : pUsed));
+            return (notch ? ProNotchCachePrefix : DesktopGaugeCachePrefix) + (mirror ? "M" : single ? "S" : "D")
                 + GaugeUsageKey(pUsed) + "/" + GaugeUsageKey(sUsed);
+        }
+
+        // Old files still prove ownership and the reading. Only affected Pro
+        // readings need a different cache key for the new cap geometry.
+        private static bool TryParseDesktopGaugeKey(string key, out int primary, out int secondary, out bool mirror)
+        {
+            primary = secondary = -1;
+            mirror = false;
+            if (String.IsNullOrEmpty(key)) return false;
+            bool notch = key.StartsWith(ProNotchCachePrefix, StringComparison.Ordinal);
+            if (!notch && !key.StartsWith(PreviousGaugeCachePrefix, StringComparison.Ordinal) &&
+                !key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal)) return false;
+            if (key.Length <= DesktopGaugeCachePrefix.Length + 1) return false;
+
+            string[] values = key.Substring(DesktopGaugeCachePrefix.Length + 1).Split('/');
+            if (values.Length != 2 || !Int32.TryParse(values[0], out primary) || !Int32.TryParse(values[1], out secondary) ||
+                primary < -1 || primary > 100 || secondary < -1 || secondary > 100) return false;
+            bool single = (primary < 0) != (secondary < 0);
+            mirror = key[DesktopGaugeCachePrefix.Length] == 'M';
+            if (mirror && !single) return false;
+            string current = DesktopGaugeKey(primary, secondary, single, mirror);
+            return notch ? current == key :
+                current.Substring(DesktopGaugeCachePrefix.Length) == key.Substring(DesktopGaugeCachePrefix.Length);
+        }
+
+        internal static Bitmap ReadyFrame(int size, string key)
+        {
+            int primary, secondary;
+            bool mirror;
+            if (!TryParseDesktopGaugeKey(key, out primary, out secondary, out mirror)) return null;
+            bool hasQuota = primary >= 0 || secondary >= 0;
+            bool single = hasQuota && (primary < 0 || secondary < 0);
+            return RenderShortcutGauge(size, Math.Max(0, primary),
+                Math.Max(0, single && secondary < 0 ? primary : secondary), single, hasQuota, mirror, true);
         }
 
         private void RestoreWindowGauge(string key)
         {
-            string[] values = key.Substring(DesktopGaugeCachePrefix.Length + 1).Split('/');
             int primary, secondary;
-            if (values.Length != 2 || !Int32.TryParse(values[0], out primary) || !Int32.TryParse(values[1], out secondary) ||
-                primary < -1 || primary > 100 || secondary < -1 || secondary > 100) return;
-            char kind = key[DesktopGaugeCachePrefix.Length];
-            bool single = (primary < 0) != (secondary < 0);
-            bool mirror = kind == 'M';
-            if ((mirror && !single) || DesktopGaugeKey(primary, secondary, single, mirror) != key) return;
-            UpdateWindowGauge(primary, secondary, mirror ? "pro" : null);
+            bool mirror;
+            if (TryParseDesktopGaugeKey(key, out primary, out secondary, out mirror))
+                UpdateWindowGauge(primary, secondary, mirror ? "pro" : null);
         }
 
         private void UpdateWindowGauge(double pUsed, double sUsed, string plan)
@@ -4398,16 +7878,16 @@ namespace QuotaTrayApp
             string key = DesktopGaugeKey(pUsed, sUsed, single, mirror);
             if (key == windowIconKey) return;
             Icon next;
-            Func<int, Bitmap> render = size => RenderShortcutGauge(size, Math.Max(0, pUsed),
-                Math.Max(0, single && sUsed < 0 ? pUsed : sUsed), single, hasQuota, mirror, true);
-            using (Bitmap frame = render(32)) next = CopyBitmapIcon(frame);
+            using (Bitmap frame = RenderShortcutGauge(32, Math.Max(0, pUsed),
+                Math.Max(0, single && sUsed < 0 ? pUsed : sUsed), single, hasQuota, mirror, true)) next = CopyBitmapIcon(frame);
             if (quotaSettingsForm != null && !quotaSettingsForm.IsDisposed) quotaSettingsForm.Icon = next;
             if (accountForm != null && !accountForm.IsDisposed) accountForm.Icon = next;
             if (windowQuotaIcon != null) windowQuotaIcon.Dispose();
             windowQuotaIcon = next;
+            int revision = unchecked(gaugeRevision + 1);
+            gaugeRevision = revision;
             windowIconKey = key;
-            pinRenderer = render;
-            checkPins = delegate { CheckPinnedShortcut(pUsed, sUsed, plan, key); };
+            checkPins = delegate { CheckPinnedShortcut(pUsed, sUsed, plan, key, revision); };
         }
 
         internal static string WriteDesktopGaugeIfChanged(string path, double pUsed, double sUsed, string plan, string cachedKey)
@@ -4486,10 +7966,14 @@ namespace QuotaTrayApp
                 desktopIconKey = key;
                 desktopIconLink = lnkPath;
                 currentDesktopIco = ico;
-                taskbarIconPath = ico;
                 desktopLinkStampUtc = stamp;
                 RestoreWindowGauge(key);
-                Log("桌面图标沿用上次状态：" + key + "（不重绘）");
+                if (key == windowIconKey)
+                {
+                    taskbarImage = new GaugeImage(key, ico);
+                    Log("桌面图标沿用上次状态：" + key + "（不重绘）");
+                }
+                else Log("已恢复上次读数，等账号确认后更新图标配色。");
             }
             catch (Exception ex)
             {
@@ -4498,7 +7982,8 @@ namespace QuotaTrayApp
         }
 
         internal static string AccessDesktopShortcutIcon(string path, string executable, DateTime stamp,
-            string replacement, DesktopUpdateQueue updates, Func<string, bool> matchesId = null)
+            string replacement, DesktopUpdateQueue updates,
+            Func<bool> beforeSave = null, Func<bool> stillCurrent = null)
         {
             if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
@@ -4512,27 +7997,19 @@ namespace QuotaTrayApp
                 string target = (string)type.InvokeMember("TargetPath", BindingFlags.GetProperty, null, link, null);
                 if (!String.Equals(target, executable, StringComparison.OrdinalIgnoreCase) ||
                     File.GetLastWriteTimeUtc(path) != stamp) return null;
-                if (matchesId != null)
-                {
-                    if (!matchesId(path)) return null;
-                    string args = (string)type.InvokeMember("Arguments", BindingFlags.GetProperty, null, link, null);
-                    if (!String.IsNullOrWhiteSpace(args) && args != "--settings") return null;
-                    string icon = (string)type.InvokeMember("IconLocation", BindingFlags.GetProperty, null, link, null);
-                    if (!String.IsNullOrEmpty(icon) && icon != ",0" &&
-                        !String.Equals(icon, executable + ",0", StringComparison.OrdinalIgnoreCase) &&
-                        !icon.StartsWith(Path.Combine(Path.GetDirectoryName(executable), "quota-icons") + @"\", StringComparison.OrdinalIgnoreCase))
-                        return null;
-                }
                 if (replacement != null)
                 {
                     type.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link, new object[] { replacement + ",0" });
-                    if ((updates != null && updates.IsStopped) || File.GetLastWriteTimeUtc(path) != stamp ||
-                        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+                    // Do not overwrite a concurrent change or a newer reading.
+                    if ((beforeSave != null && !beforeSave()) || (updates != null && updates.IsStopped) ||
+                        File.GetLastWriteTimeUtc(path) != stamp ||
+                        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
+                        (stillCurrent != null && !stillCurrent())) return null;
                     type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
                     return replacement;
                 }
                 string location = (string)type.InvokeMember("IconLocation", BindingFlags.GetProperty, null, link, null);
-                if (String.IsNullOrEmpty(location)) return matchesId != null ? String.Empty : null;
+                if (String.IsNullOrEmpty(location)) return null;
                 int comma = location.LastIndexOf(',');
                 if (comma < 0) return location.Trim().Trim('"');
                 return location.Substring(comma + 1).Trim() == "0" ? location.Substring(0, comma).Trim().Trim('"') : null;
@@ -4555,7 +8032,7 @@ namespace QuotaTrayApp
             private string unpublishedPool;
             private string currentIcon;
 
-            private sealed class Proof
+            internal sealed class Proof
             {
                 internal string Identity;
                 internal string Digest;
@@ -4605,6 +8082,22 @@ namespace QuotaTrayApp
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
                 catch (ArgumentException) { }
+                return null;
+            }
+
+            // The UIA wait can outlive an icon file. Hold it read-only and
+            // recheck the manifest, file identity and digest before saving.
+            internal FileStream HoldForPin(string path, string key)
+            {
+                if (String.IsNullOrEmpty(key) || PoolOf(path) == null) return null;
+                FileStream file = OpenRegular(path);
+                if (file == null) return null;
+                try
+                {
+                    if (Restore(path) == key) return file;
+                }
+                catch { file.Dispose(); throw; }
+                file.Dispose();
                 return null;
             }
 
@@ -4830,15 +8323,9 @@ namespace QuotaTrayApp
 
             private static bool IsIconKey(string key)
             {
-                if (!key.StartsWith(DesktopGaugeCachePrefix, StringComparison.Ordinal) ||
-                    key.Length <= DesktopGaugeCachePrefix.Length + 1) return false;
-                char kind = key[DesktopGaugeCachePrefix.Length];
-                string[] values = key.Substring(DesktopGaugeCachePrefix.Length + 1).Split('/');
                 int primary, secondary;
-                if (values.Length != 2 || !Int32.TryParse(values[0], out primary) || !Int32.TryParse(values[1], out secondary) ||
-                    primary < -1 || primary > 100 || secondary < -1 || secondary > 100) return false;
-                bool single = (primary < 0) != (secondary < 0);
-                return (kind != 'M' || single) && key == DesktopGaugeKey(primary, secondary, single, kind == 'M');
+                bool mirror;
+                return TryParseDesktopGaugeKey(key, out primary, out secondary, out mirror);
             }
 
             private static FileStream OpenRegular(string path)
@@ -4852,7 +8339,7 @@ namespace QuotaTrayApp
                 catch (DirectoryNotFoundException) { return null; }
             }
 
-            private static Proof ReadProof(string path)
+            internal static Proof ReadProof(string path)
             {
                 using (FileStream stream = OpenRegular(path))
                     return stream == null ? null : GetProof(stream);
@@ -5009,15 +8496,10 @@ namespace QuotaTrayApp
         }
 
         private static readonly Color TrackColor = Color.FromArgb(84, 96, 108);    // 冷灰蓝 #54606C
-        private static readonly Color GreenColor = Color.FromArgb(120, 198, 171);  // 玉石绿 #78C6AB
-        private static readonly Color AmberColor = Color.FromArgb(226, 188, 114);  // 暖琥珀 #E2BC72
-        private static readonly Color LowColor = Color.FromArgb(229, 140, 136);    // 柔珊瑚 #E58C88
 
         private static Color LevelColor(double used)
         {
-            if (used <= 25.0) return GreenColor;
-            if (used < 75.0) return AmberColor;
-            return LowColor; // 剩余 <=25%，即已用 >=75%，按用户要求进入红色。
+            return UiTheme.QuotaColor(QuotaWindow.Remaining(used));
         }
 
         private struct GaugeArc
@@ -5121,9 +8603,46 @@ namespace QuotaTrayApp
         }
 
         // ---------- 单额度：整圈一个环 ----------
-        // 线宽、半径、中心菱形、三级配色全部沿用双环那套算式，一个参数都不另设。
+        // 线宽、半径、中心菱形、额度配色全部沿用双环那套算式，一个参数都不另设。
         // 唯一区别：上下两段之间那两条 30° 断口被接上，变成连续的 360° 整圈。
         // 消耗从 12 点开始，Pro 逆时针，其他套餐保留顺时针。灰色为已用，彩色为剩余。
+        private static bool HasProNotch(double used) { return used > 0 && used < 20; }
+
+        private struct ProNotch
+        {
+            private readonly double radius, halfStroke, span, roundness, offset;
+
+            private static double Smooth(double x)
+            {
+                x = Math.Max(0, Math.Min(1, x));
+                return x * x * (3 - 2 * x);
+            }
+
+            internal ProNotch(int size, bool tray, double radius, double halfStroke, double used)
+            {
+                this.radius = radius;
+                this.halfStroke = halfStroke;
+                // The shell receives a 32px tray icon and typically displays it at 16px.
+                int display = tray ? Math.Min(size, 16) : size;
+                double minStep = Math.Max(1, Math.Sqrt(display / 18.0)) * size / display;
+                double percent = 2 * Math.PI / 100;
+                double boost = Math.Max(0, minStep / radius - percent);
+                span = percent * used + boost * Math.Pow(Math.Max(0, (5 - used) / 4), 2);
+                roundness = 0.18 + 0.82 * Smooth((used - 1) / 4);
+                offset = roundness * Math.Asin(halfStroke / radius) * (1 - Smooth((used - 5) / 15));
+            }
+
+            internal bool InGap(double angle, double r)
+            {
+                // Work before mirroring. Only samples near 12 o'clock need cap math.
+                double fromTop = angle + Math.PI / 2;
+                if (fromTop <= -offset || fromTop >= span + offset) return false;
+                double cosine = (radius * radius + r * r - halfStroke * halfStroke) / (2 * radius * r);
+                double corner = roundness * Math.Acos(Math.Min(1, cosine));
+                return fromTop > corner - offset && fromTop < span + offset - corner;
+            }
+        }
+
         internal static Bitmap RenderSingleGauge(int size, double used, bool hasData, bool tray, bool mirror = false, bool roundUsage = false)
         {
             var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
@@ -5134,6 +8653,8 @@ namespace QuotaTrayApp
             double diamond = size * (tray ? 5.4 : 5.1) / 24.0;
             double u = NormalizeUsed(used, hasData);
             if (roundUsage) u = Math.Round(u);
+            bool showNotch = hasData && mirror && HasProNotch(u);
+            ProNotch notch = showNotch ? new ProNotch(size, tray, radius, halfStroke, u) : default(ProNotch);
             // 整圈从 12 点（-90°）顺时针；已用多少度，剩余就从那里开始画多少度。
             GaugeArc remain = MakeGaugeArc(radius, -90.0 + 360.0 * u / 100.0, 360.0 * (1.0 - u / 100.0), 1.0);
             Color levelColor = LevelColor(u);
@@ -5156,8 +8677,8 @@ namespace QuotaTrayApp
                         if (Math.Abs(r - radius) > halfStroke) continue;
                         double angle = Math.Atan2(dy, dx);
                         double radial2 = (r - radius) * (r - radius);
-                        bool colored = hasData && u < 100.0
-                            && ArcDistanceSquared(remain, dx, dy, angle, radial2) <= halfStroke2;
+                        bool colored = showNotch ? !notch.InGap(angle, r) :
+                            hasData && u < 100.0 && ArcDistanceSquared(remain, dx, dy, angle, radial2) <= halfStroke2;
                         color = colored ? levelColor : TrackColor;
                     }
                     coverage++; red += color.R; green += color.G; blue += color.B;
@@ -5170,61 +8691,58 @@ namespace QuotaTrayApp
         }
 
         // 自检：用假数据把三档 × 两种套餐的触发过程跑一遍，写进文本，不弹任何窗口。
-        internal static void WriteNotifySelfTest(string path)
+        internal static bool WriteNotifySelfTest(string path)
         {
-            StringBuilder sb = new StringBuilder();
-            sb.AppendLine("额度提醒自检（只算逻辑，不弹窗）");
-            sb.AppendLine();
-            double[] seq = new double[] { 0, 10, 24, 25, 26, 40, 50, 60, 74, 75, 76, 88, 90, 91, 96 };
-            string[] names = new string[] { "低档", "中档", "高档" };
-            for (int lv = 0; lv <= 2; lv++)
+            var report = new StringBuilder();
+            report.AppendLine("额度提醒自检  " + Program.DisplayVersion + "  仅验证逻辑，不弹窗或播放声音");
+            report.AppendLine("阈值按已用百分比列出，100% 耗尽单独检查。");
+            var names = new[] { "低档", "中档", "高档" };
+            var shortSteps = new[] { new[] { 75, 90 }, new[] { 25, 75, 90 }, new[] { 25, 50, 75, 90 } };
+            var weeklySteps = new[] { new[] { 85, 95 }, new[] { 25, 50, 75, 90 },
+                Enumerable.Range(1, 9).Select(i => i * 10).ToArray(), Enumerable.Range(1, 99).ToArray() };
+            bool ok = true;
+            for (int level = 0; level < 3; ++level)
             {
-                sb.AppendLine("===== " + names[lv] + " =====");
-                sb.AppendLine("-- Plus：5 小时额度（按档位）--");
-                RunNotifySeq(sb, NotifyRules.Tier(lv), seq, 1000);
-                sb.AppendLine("-- Plus：7 天额度（固定，与档位无关）--");
-                RunNotifySeq(sb, NotifyRules.LongFixed(), seq, 2000);
-                sb.AppendLine("-- Pro：7 天额度（按档位）--");
-                RunNotifySeq(sb, NotifyRules.Tier(lv), seq, 3000);
-                sb.AppendLine();
+                report.AppendLine(names[level]);
+                ok &= CheckNotifySteps(report, "Plus 5 小时", 300, NotifyRules.Tier(level), shortSteps[level]);
+                foreach (string plan in new[] { "plus", "pro_100", "pro_200", "pro_500" })
+                {
+                    bool large = plan == "pro_200" || plan == "pro_500";
+                    ok &= CheckNotifySteps(report, PlanNames.Title(plan) + " 7 天", 10080,
+                        NotifyRules.LongTier(level, plan), weeklySteps[level + (large ? 1 : 0)]);
+                }
             }
-
-            sb.AppendLine("===== 抖动：24.9 → 25.1 → 24.9 → 25.2（只能响一次）=====");
-            RunNotifySeq(sb, NotifyRules.Tier(0), new double[] { 24.9, 25.1, 24.9, 25.2, 25.3 }, 4000);
-            sb.AppendLine();
-            sb.AppendLine("===== 重置：30 → 60 → 96 → 0 → 26 → 96（归零后要能重新响）=====");
-            RunNotifySeq(sb, NotifyRules.Tier(0), new double[] { 30, 60, 96, 0, 26, 96 }, 5000);
-            sb.AppendLine();
-            sb.AppendLine("===== 启动基线：直接开机处于 80% 时不应立刻弹 =====");
-            RunNotifySeq(sb, NotifyRules.Tier(0), new double[] { 80, 81, 96 }, 6000);
-
-            sb.AppendLine();
-            sb.AppendLine("===== 耗尽：98 → 100 只响一次，重复 100 不再响，归零后能再响 =====");
-            RunNotifySeq(sb, NotifyRules.Tier(0), new double[] { 98, 100, 100, 100, 0, 100 }, 7000);
-
-            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            report.AppendLine(ok ? "全部通过" : "发现异常");
+            File.WriteAllText(path, report.ToString(), new UTF8Encoding(false));
+            return ok;
         }
 
-        private static void RunNotifySeq(StringBuilder sb, int[] th, double[] seq, double resetsAt)
+        private static bool CheckNotifySteps(StringBuilder report, string name, int minutes, int[] actual, int[] expected)
         {
-            NotifyWindow w = new NotifyWindow();
-            w.thresholds = th;
-            sb.Append("  阈值[");
-            for (int i = 0; i < th.Length; i++)
+            var rule = new NotifyWindow { thresholds = actual, WindowMinutes = minutes };
+            double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), deadline = now + minutes * 60;
+            bool ok = actual.SequenceEqual(expected) && rule.FireAt(0, deadline, false, now) == 0;
+            for (int used = 1; used < 100; used++)
             {
-                if (i > 0) sb.Append(",");
-                sb.Append(th[i]);
+                int step = Array.IndexOf(expected, used) >= 0 ? used : 0;
+                ok &= rule.FireAt(used, deadline, false, ++now) == step && !rule.Exhausted;
+                if (step == 0) continue;
+                // Cross again after a small correction. A delivered step must stay silent.
+                ok &= rule.FireAt(used - 0.1, deadline, false, ++now) == 0 &&
+                    rule.FireAt(used, deadline, false, ++now) == 0;
             }
-            sb.Append("]  ");
-            foreach (double v in seq)
-            {
-                int t = w.Fire(v, resetsAt);
-                sb.Append(v.ToString("0.#"));
-                if (w.Exhausted) sb.Append("★耗尽");
-                else if (t > 0) sb.Append("★响(" + t + "%)");
-                sb.Append("  ");
-            }
-            sb.AppendLine();
+            ok &= rule.FireAt(100, deadline, false, ++now) == 0 && rule.Exhausted;
+            ok &= rule.FireAt(100, deadline, false, ++now) == 0 && !rule.Exhausted;
+            now = deadline + 1;
+            deadline += minutes * 60;
+            ok &= rule.FireAt(0, deadline, true, now) == 0 && rule.Recovered;
+            ok &= rule.FireAt(expected[0], deadline, false, ++now) == expected[0];
+            ok &= rule.FireAt(100, deadline, false, ++now) == 0 && rule.Exhausted;
+            var cold = new NotifyWindow { thresholds = actual, WindowMinutes = minutes };
+            ok &= cold.FireAt(100, deadline, false, now) == 0 && !cold.Exhausted;
+            report.AppendLine("  " + name + "  [" + String.Join(",", actual) + "]  " +
+                "首次静默、跨档去重、耗尽、重置后再提醒  " + (ok ? "通过" : "失败"));
+            return ok;
         }
 
         // 桌面测试脚本用：按类型弹一次，配上对应的提示音
@@ -5249,12 +8767,12 @@ namespace QuotaTrayApp
             string window = weekly ? L.F("{0} 天", 7) : L.T("5 小时");
             if (resetCreditNew)
             {
-                body = NotifyRules.ResetCreditNewBody(2, DateTimeOffset.UtcNow.AddDays(18).ToUnixTimeSeconds());
+                body = NotifyRules.ResetCreditNewBody(DateTimeOffset.UtcNow.AddDays(18).ToUnixTimeSeconds());
                 sound = ResetVoucherSound;
             }
             else if (resetCreditExpiring)
             {
-                body = NotifyRules.ResetCreditExpiringBody(1, DateTimeOffset.UtcNow.AddHours(12).ToUnixTimeSeconds());
+                body = NotifyRules.ResetCreditExpiringBody(DateTimeOffset.UtcNow.AddHours(12).ToUnixTimeSeconds());
                 sound = NoSound;
             }
             else if (dailyPaceDemo)
@@ -5645,6 +9163,12 @@ namespace QuotaTrayApp
             if (left.TotalDays >= 1) return L.F("{0} 天 {1} 小时后恢复", (int)left.TotalDays, left.Hours);
             if (left.TotalHours >= 1) return L.F("{0} 小时 {1} 分后恢复", left.Hours, left.Minutes);
             return L.F("{0} 分钟后恢复", Math.Max(1, (int)left.TotalMinutes));
+        }
+
+        internal static string StartupMessage(string node)
+        {
+            return "启动（pid=" + Process.GetCurrentProcess().Id + "，version=" + Program.DisplayVersion +
+                "，build=" + Program.BuildId + "，node=" + node + "）";
         }
 
         private void Log(string msg)

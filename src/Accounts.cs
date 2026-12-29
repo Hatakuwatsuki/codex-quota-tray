@@ -266,7 +266,7 @@ namespace QuotaTrayApp
         internal bool BindingListDirty { get; private set; }
         private bool arrangingAccounts, layoutQueued;
         private volatile bool cancellationRequested, operationStarted;
-        private string expectedBindingKey, afterListMessage;
+        private string expectedBindingKey, queryVerifiedPlan, afterListMessage;
         private bool exiting;
 
         internal static bool HasBindingStore()
@@ -612,15 +612,25 @@ namespace QuotaTrayApp
         private int CurrentAccountTarget()
         {
             if (discoveredIdentity == null || String.IsNullOrEmpty(discoveredIdentity.userId)) return -1;
-            int empty = -1, previous = -1;
+            int empty = -1, previous = -1, sameUser = -1;
             for (int i = 0; i < slots.Length; i++)
             {
                 ConnectedSlot slot = slots[i];
-                if (slot.pending || (slot.connected && slot.identity != null &&
-                    String.Equals(slot.identity.userId, discoveredIdentity.userId, StringComparison.Ordinal))) return -1;
+                if (slot.pending) return -1;
+                bool replaceable = slot.connected && slot.source == "current" && failedBinding[i];
+                if (slot.connected && slot.identity != null &&
+                    String.Equals(slot.identity.userId, discoveredIdentity.userId, StringComparison.Ordinal))
+                {
+                    // A workspace change must be confirmed in this exact slot.
+                    // Still inspect the other slots for pending or duplicate identities.
+                    if (!replaceable || sameUser >= 0 || !HasIdentity(slot.identity) ||
+                        !HasIdentity(discoveredIdentity) || SameIdentity(slot.identity, discoveredIdentity)) return -1;
+                    sameUser = i;
+                }
                 if (empty < 0 && !slot.connected) empty = i;
-                if (previous < 0 && slot.connected && slot.source == "current" && failedBinding[i]) previous = i;
+                if (previous < 0 && replaceable) previous = i;
             }
+            if (sameUser >= 0) return sameUser;
             return previous >= 0 ? previous : empty;
         }
 
@@ -828,6 +838,11 @@ namespace QuotaTrayApp
                 command == "confirm" || command == "cancel" ? slots[index].candidateIdentity : slots[index].identity;
             bool verifyWrite = command == "confirm" || command == "cancel" || command == "unbind";
             expectedBindingKey = verifyWrite && HasIdentity(expected) ? QuotaReminderHistory.IdentityKey(expected) : null;
+            // Standalone checks have no shared controller. Snapshot only this
+            // binding's last successful plan before handing off to the worker.
+            queryVerifiedPlan = command == "query" && index >= 0 && MatchesBinding(slots[index], latestQuota[index])
+                && latestQuota[index].LastSuccess != DateTime.MinValue ? PlanNames.Store(latestQuota[index].Plan) : null;
+            if (queryVerifiedPlan == "unknown") queryVerifiedPlan = null;
             long previousConfirmation = command == "confirm" ? slots[index].confirmedAt : 0;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -941,9 +956,12 @@ namespace QuotaTrayApp
                     }
                     else if (command == "query")
                     {
+                        string previousPlan = queryVerifiedPlan ?? expected.plan;
                         latestQuota[index] = new SettingsAccount {
                             IdentityKey = QuotaReminderHistory.IdentityKey(result.identity),
-                            LastSuccess = DateTime.UtcNow, Plan = result.identity.plan,
+                            LastSuccess = DateTime.UtcNow,
+                            Plan = (result.planFromBinding || result.genericPro) && !String.IsNullOrEmpty(previousPlan)
+                                ? previousPlan : result.identity.plan,
                             Primary = result.primary, Secondary = result.secondary
                         };
                         failedBinding[index] = false;
@@ -1305,6 +1323,9 @@ namespace QuotaTrayApp
                 if (expectedBindingKey != null && !recoverConfirmation)
                     psi.EnvironmentVariables["QUOTA_EXPECTED_BINDING"] = expectedBindingKey;
                 else psi.EnvironmentVariables.Remove("QUOTA_EXPECTED_BINDING");
+                if (command == "query" && !String.IsNullOrEmpty(queryVerifiedPlan))
+                    psi.EnvironmentVariables["CODEX_QUOTA_VERIFIED_PLAN"] = queryVerifiedPlan;
+                else psi.EnvironmentVariables.Remove("CODEX_QUOTA_VERIFIED_PLAN");
                 if (!string.IsNullOrEmpty(helper)) psi.EnvironmentVariables["CODEX_CLI_PATH"] = helper;
                 else psi.EnvironmentVariables.Remove("CODEX_CLI_PATH");
                 using (var p = new Process())

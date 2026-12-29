@@ -19,11 +19,12 @@ namespace QuotaTrayApp
     internal static class PortableUpgrade
     {
         private static readonly string[] StableNames = { "额度显示器.exe", "CodexQuotaTray.exe" };
+        private static readonly Version FirstBetaSeries = new Version(1, 9, 77, 0);
 
         internal static bool TryRun(string source)
         {
             Version incoming = Assembly.GetExecutingAssembly().GetName().Version;
-            if (!IsReleaseName(Path.GetFileName(source), incoming)) return false;
+            if (!IsReleaseName(Path.GetFileName(source), incoming) || !IsReleaseBuild(source, incoming)) return false;
 
             using (var guard = new Mutex(false, "CodexQuotaTrayPortableUpgrade"))
             {
@@ -100,12 +101,40 @@ namespace QuotaTrayApp
                 ? time : DateTime.MinValue;
         }
 
+        internal static bool IsReleaseVersion(Version version)
+        {
+            // Preserve historical four-part releases, including 1.9.76.1.
+            return version != null && version.Revision >= 0 &&
+                (version.Revision == 0 || version < FirstBetaSeries);
+        }
+
+        internal static bool IsReleaseBuild(string path, Version version)
+        {
+            return IsReleaseVersion(version) && ReadVersion(path) == version &&
+                FileVersionInfo.GetVersionInfo(path).ProductVersion == version.ToString() &&
+                (version < FirstBetaSeries || ReleaseTime(path) != DateTime.MinValue);
+        }
+
+        internal static bool IsBetaBuild(string path, Version version)
+        {
+            if (version == null || version < FirstBetaSeries || version.Revision != 0 || ReadVersion(path) != version ||
+                ReleaseTime(path) != DateTime.MinValue) return false;
+            string product = FileVersionInfo.GetVersionInfo(path).ProductVersion;
+            string prefix = version.ToString(3) + " beta ";
+            int number;
+            return product != null && product.StartsWith(prefix, StringComparison.Ordinal) &&
+                Int32.TryParse(product.Substring(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out number) &&
+                number > 0 && product == prefix + number.ToString(CultureInfo.InvariantCulture);
+        }
+
         internal static bool CanPatch(string target, string source, Version version)
         {
-            if (ReadVersion(target) != version || ReadVersion(source) != version) return false;
+            if (!IsReleaseBuild(source, version) || ReadVersion(target) != version) return false;
             DateTime previous = ReleaseTime(target);
+            // A local Beta has no public stamp. Promotion still requires a stamped
+            // source, and must not opt ordinary unstamped builds into patching.
             return ReleaseTime(source) > previous &&
-                (previous != DateTime.MinValue || IsOriginalBuild(target, version));
+                (previous != DateTime.MinValue || IsBetaBuild(target, version) || IsOriginalBuild(target, version));
         }
 
         internal static bool IsReleaseName(string name, Version version)
@@ -240,7 +269,11 @@ namespace QuotaTrayApp
         private static bool HasStartupSignal(Process process, Version version)
         {
             EventWaitHandle ready;
-            if (!EventWaitHandle.TryOpenExisting(StartupReadyName(process.Id, version), out ready)) return false;
+            try
+            {
+                if (!EventWaitHandle.TryOpenExisting(StartupReadyName(process.Id, version), out ready)) return false;
+            }
+            catch (UnauthorizedAccessException) { return false; }
             using (ready) return ready.WaitOne(0) && !process.HasExited;
         }
 
@@ -300,20 +333,41 @@ namespace QuotaTrayApp
             return true;
         }
 
-        private static void StartTarget(string target, string argument)
+        private sealed class StartupTimeoutException : IOException
+        {
+            internal readonly int ChildId;
+            internal StartupTimeoutException(int childId)
+                : base("The updated executable did not signal startup readiness in time.")
+            { ChildId = childId; }
+        }
+
+        private static void StartTarget(string target, string argument, Version readyVersion = null)
         {
             using (Process process = Process.Start(new ProcessStartInfo(target, argument) {
                 WorkingDirectory = Path.GetDirectoryName(target), UseShellExecute = false }))
             {
+                var elapsed = Stopwatch.StartNew();
+                // Keep the early crash check, including for backups that predate the ready event.
                 if (process == null || (argument == "--startup" && process.WaitForExit(1200)))
                     throw new IOException("Could not restart the updated executable.");
+                if (readyVersion == null) return;
+
+                // Only the launched process can prove its own startup here. A timeout is
+                // not permission to terminate a slow copy or signal the shared exit event.
+                while (!HasStartupSignal(process, readyVersion))
+                {
+                    if (elapsed.ElapsedMilliseconds >= 15000)
+                        throw new StartupTimeoutException(process.Id);
+                    if (process.WaitForExit(50))
+                        throw new IOException("The updated executable exited before it was ready.");
+                }
             }
         }
 
         private static void StartUpdatedTarget(string target, Version version)
         {
             if (WaitForReadyInstance(target, version, 0)) return;
-            try { StartTarget(target, "--startup"); }
+            try { StartTarget(target, "--startup", version); }
             catch (IOException)
             {
                 // A launch from the fixed entry point may have won the single-instance race.
@@ -376,6 +430,11 @@ namespace QuotaTrayApp
                         if (incoming != expected.Version)
                             throw new InvalidDataException("The staged EXE version does not match the release.");
                     }
+                    if (incoming == null || incoming < previous ||
+                        (incoming > previous && !IsReleaseBuild(pending, incoming)) ||
+                        (incoming == previous && !sameVersionPatch &&
+                            FileVersionInfo.GetVersionInfo(pending).ProductVersion != incoming.ToString()))
+                        throw new InvalidDataException("The staged EXE is not an eligible release.");
                     if (sameVersionPatch && (incoming != previous || !CanPatch(target, pending, previous) ||
                         (expected != null && !ReleaseUpdates.SameAsRunningBuild(target))))
                         throw new IOException("The original installation changed before patching.");
@@ -388,10 +447,9 @@ namespace QuotaTrayApp
                 using (var installed = expected == null ? null : new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     if (installed != null) ReleaseUpdates.VerifyAsset(installed, expected);
-                    canAcceptExisting = incoming != null;
+                    canAcceptExisting = true;
                     if (beforeRestart != null) beforeRestart();
-                    if (canAcceptExisting) StartUpdatedTarget(target, incoming);
-                    else StartTarget(target, "--startup");
+                    StartUpdatedTarget(target, incoming);
                 }
             }
             catch (Exception error)
@@ -410,7 +468,15 @@ namespace QuotaTrayApp
                             if (onRollback != null) onRollback();
                         }
                         if (requestedExit && process != null && process.HasExited && File.Exists(target))
+                        {
+                            // A timed-out child may still own the singleton while unwinding.
+                            // Wait only for that launch. Never stop a competing instance.
+                            var timeout = error as StartupTimeoutException;
+                            using (Process child = timeout == null ? null : FindRunning(target, targetPid: timeout.ChildId))
+                                if (child != null && !child.WaitForExit(5000))
+                                    throw new IOException("The previous executable was restored. Reopen it after the pending startup exits.");
                             StartTarget(target, "--startup");
+                        }
                     }
                     catch (Exception restoreError)
                     {
@@ -569,9 +635,17 @@ namespace QuotaTrayApp
 
     internal enum UpdatePhase { Idle, Checking, Current, Available, Downloading, Installing, CheckFailed, InstallFailed }
 
+    internal static class ResultNotice
+    {
+        internal static int RemainingMilliseconds(long createdAt, long now)
+        {
+            double elapsed = Math.Max(0, now - createdAt) * 1000.0 / Stopwatch.Frequency;
+            return (int)Math.Max(0, Math.Ceiling(15000 - elapsed));
+        }
+    }
+
     internal sealed class UpdateStatus
     {
-        private const int CurrentNoticeMilliseconds = 15000;
         private readonly long createdAt = Stopwatch.GetTimestamp();
         internal readonly UpdatePhase Phase;
         internal readonly Version Version;
@@ -583,8 +657,7 @@ namespace QuotaTrayApp
         internal int CurrentNoticeRemaining(long now)
         {
             if (Phase != UpdatePhase.Current || !Manual) return 0;
-            double elapsed = Math.Max(0, now - createdAt) * 1000.0 / Stopwatch.Frequency;
-            return (int)Math.Max(0, Math.Ceiling(CurrentNoticeMilliseconds - elapsed));
+            return ResultNotice.RemainingMilliseconds(createdAt, now);
         }
     }
 
@@ -623,7 +696,8 @@ namespace QuotaTrayApp
         private string lastNotifiedDigest;
         private readonly Func<DateTime> utcNow;
         private DateTime retryAt, serverNotBefore;
-        private int networkFailures;
+        private int networkFailures; // Release checks, independent of package transfers.
+        private int downloadFailures;
         private StagedUpdate staged;
         private bool installRechecked;
         private long installWindow;
@@ -724,7 +798,7 @@ namespace QuotaTrayApp
 
         // Called under gate. A failed download must go through a fresh release
         // check before another attempt, including when the version is unchanged.
-        private void ScheduleRetry(Exception error)
+        private void ScheduleRetry(Exception error, ref int failures)
         {
             var web = error as WebException;
             if (web == null && !(error is EndOfStreamException)) return;
@@ -738,8 +812,8 @@ namespace QuotaTrayApp
                     if (code < 500 && code != 403 && code != 408 && code != 429 && serverNotBefore <= now) return;
                 }
             }
-            networkFailures = Math.Min(4, networkFailures + 1);
-            retryAt = now.AddMinutes(networkFailures == 1 ? 5 : networkFailures == 2 ? 15 : networkFailures == 3 ? 30 : 60);
+            failures = Math.Min(4, failures + 1);
+            retryAt = now.AddMinutes(failures == 1 ? 5 : failures == 2 ? 15 : failures == 3 ? 30 : 60);
             if (retryAt < serverNotBefore) retryAt = serverNotBefore;
         }
 
@@ -773,8 +847,9 @@ namespace QuotaTrayApp
                     StagedUpdate reusable = StagedUpdate.Recover(cache, rolledBack ? null : available);
                     lock (gate)
                     {
-                        if (available == null || !MatchesRelease(asset, available) || forInstall)
-                            networkFailures = 0;
+                        networkFailures = 0;
+                        if (!MatchesRelease(asset, available) || reusable != null)
+                            downloadFailures = 0;
                         staged = reusable;
                         installRechecked = forInstall && checkWindow == installWindow && reusable != null;
                         asset = available;
@@ -787,7 +862,7 @@ namespace QuotaTrayApp
                     Report(error);
                     lock (gate)
                     {
-                        ScheduleRetry(error);
+                        ScheduleRetry(error, ref networkFailures);
                         state = asset == null ? new UpdateStatus(UpdatePhase.CheckFailed)
                             : new UpdateStatus(UpdatePhase.CheckFailed, asset.Version);
                     }
@@ -852,6 +927,8 @@ namespace QuotaTrayApp
         // copy of this binary; a changed installation must not be overwritten.
         private static readonly string RunningFile = typeof(ReleaseUpdates).Assembly.Location;
         private static readonly Lazy<DateTime> BuildTime = new Lazy<DateTime>(() => PortableUpgrade.ReleaseTime(RunningFile));
+        private static readonly Lazy<bool> RunningBeta = new Lazy<bool>(() =>
+            PortableUpgrade.IsBetaBuild(RunningFile, typeof(ReleaseUpdates).Assembly.GetName().Version));
         private static readonly Lazy<string> RunningDigest = new Lazy<string>(delegate
         {
             using (var file = File.OpenRead(RunningFile)) return ComputeDigest(file);
@@ -865,8 +942,9 @@ namespace QuotaTrayApp
 
         private static bool AcceptVersion(Version current, Version offered)
         {
-            return offered > current || (offered == current &&
-                current == typeof(ReleaseUpdates).Assembly.GetName().Version && BuildTime.Value != DateTime.MinValue);
+            return PortableUpgrade.IsReleaseVersion(offered) && (offered > current || (offered == current &&
+                current == typeof(ReleaseUpdates).Assembly.GetName().Version &&
+                (BuildTime.Value != DateTime.MinValue || RunningBeta.Value)));
         }
 
         // The HTML fallback can serve a cached asset without its upload time.
@@ -1039,6 +1117,9 @@ namespace QuotaTrayApp
                 using (var bytes = File.OpenRead(path))
                 {
                     VerifyAsset(bytes, Asset);
+                    // Recovered downloads can predate the current download checks.
+                    if (PortableUpgrade.IsBetaBuild(path, Asset.Version))
+                        throw new InvalidDataException("A Beta cannot be installed from the release channel.");
                     if (Asset.Version == typeof(ReleaseUpdates).Assembly.GetName().Version &&
                         !PortableUpgrade.CanPatch(RunningFile, path, Asset.Version))
                     {
@@ -1118,7 +1199,7 @@ namespace QuotaTrayApp
                     lock (gate)
                     {
                         autoDownloading = false;
-                        networkFailures = 0;
+                        downloadFailures = 0;
                         staged = pending;
                         state = new UpdateStatus(UpdatePhase.Available, selected.Version);
                     }
@@ -1135,7 +1216,7 @@ namespace QuotaTrayApp
                             state = new UpdateStatus(UpdatePhase.Current);
                             return;
                         }
-                        ScheduleRetry(error);
+                        ScheduleRetry(error, ref downloadFailures);
                         state = new UpdateStatus(UpdatePhase.InstallFailed, selected.Version);
                     }
                 }
@@ -1259,7 +1340,7 @@ namespace QuotaTrayApp
                 bool installed = PortableUpgrade.ApplyVerified(fullFile, target, previous, expected, delegate
                 {
                     marked = true;
-                    try { File.WriteAllText(updatedMark, (nextVersion == previous ? "patch " : "") + nextVersion); }
+                    try { File.WriteAllText(updatedMark, (nextVersion == previous && !RunningBeta.Value ? "patch " : "") + nextVersion); }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
                 }, delegate
@@ -1541,7 +1622,7 @@ namespace QuotaTrayApp
         {
             Version version;
             if (String.IsNullOrEmpty(tag) || tag[0] != 'v' ||
-                !Version.TryParse(tag.Substring(1), out version) || version.Revision < 0 || tag != "v" + version)
+                !Version.TryParse(tag.Substring(1), out version) || !PortableUpgrade.IsReleaseVersion(version) || tag != "v" + version)
                 throw new InvalidDataException("The public release has an unexpected version tag.");
             return version;
         }
@@ -1591,7 +1672,7 @@ namespace QuotaTrayApp
                 file.Position = 0;
                 VerifyAsset(file, selected);
             }
-            if (PortableUpgrade.ReadVersion(path) != selected.Version)
+            if (!PortableUpgrade.IsReleaseBuild(path, selected.Version))
                 throw new InvalidDataException("The downloaded EXE version does not match the release.");
             if (progress != null) progress(100);
         }
